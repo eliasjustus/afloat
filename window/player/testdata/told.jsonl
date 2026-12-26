@@ -1,0 +1,22 @@
+{"songs":[{"key":"soundcloud:1","title":"Größe / 大きさ \"x\"","artist":"Someone","length":200,"liked":true,"version":"slowed","by":"soundcloud:@someone","away":true,"lost":"not found"},{"key":"file:///a%20b.mp3","title":"A","preview":true}]}
+{"queue":{"at":1,"ids":[1,2,18446744073709551],"keys":["soundcloud:1","file:///a%20b.mp3","soundcloud:1"],"why":[0,1,3],"from":"Evening","like":"soundcloud:1","here":true,"back":"Mornings"}}
+{"likes":["soundcloud:1"]}
+{"lists":[{"id":"l1","title":"Evening","keys":["soundcloud:1","file:///a%20b.mp3"],"kept":true}]}
+{"played":["file:///a%20b.mp3","soundcloud:1"],"opened":{"id":"l2","title":"Night","keys":["soundcloud:1"],"done":true,"note":"a note"}}
+{"now":{"playing":true,"waiting":false,"position":12.5,"length":200,"note":"a note","volume":110,"louder":true,"even":true,"shuffle":true,"repeat":"all","autoplay":true,"profile":"ana","titles":true,"sound":"Rock","starts":"on","sung":true,"guess":true}}
+{"sounds":["Flat","Rock"],"said":"a word"}
+{"self":{"version":"1.0","line":"1.0, the newest on 24 Dec 2026","keeps":"on","from":"example.org","ready":"1.1","goes":true,"also":"a.example b.example"}}
+{"found":{"for":"one","keys":["list:l2","soundcloud:1"],"lists":[{"key":"list:l2","id":"l2","title":"Night","by":"Ana","count":7,"artist":true}],"done":true,"whole":true,"note":"a note","profile":"someone"}}
+{"people":{"for":"ana","people":[{"key":"person:7","name":"Ana","likes":12,"lists":3}],"note":"a note"}}
+{"words":{"key":"soundcloud:1","lines":[{"at":1.5,"text":"first"},{"at":-1,"text":"second"}],"note":"a note","from":"lrclib.net"}}
+{"wave":{"key":"soundcloud:1","levels":[0,0.25,1]}}
+{"cover":{"key":"soundcloud:1","path":"/covers/1.jpg"},"read":{"text":"somebody: 2 likes","ok":true}}
+{"levels":[[0.1,0.2,0.3],[0,1,0.75]]}
+{"account":{"name":"Ana","ended":true,"step":"other","other":"Ben","note":"a note"},"reading":{"what":"playlists","at":3,"of":12}}
+{"sources":[{"id":"file","name":"Your music","on":true,"fixed":true,"folder":"/a b","chosen":true,"songs":1204},{"id":"soundcloud","name":"SoundCloud","on":true,"asked":true,"who":"ana","trouble":"a note"},{"id":"youtube","name":"YouTube","on":false,"tool":{"name":"yt-dlp","version":"2027.01.05","ours":true,"kept":true},"addon":{"can":true,"here":true,"damaged":true,"later":true,"busy":"adding","note":"a note","from":"example.org"}},{"id":"server","name":"Home server","on":true,"asked":true,"who":"ana","server":{"address":"https://music.example","trying":true,"note":"a note","plain":true}}]}
+{"more":{"can":true,"busy":true,"asks":"Another","note":"a note"}}
+{"offer":{"text":"2 playlists, 30 songs.","busy":true}}
+{"offer":{}}
+{"front":{"token":"a token"}}
+{"feedback":{"due":"back","clicked":true,"arrived":true,"lies":true,"answers":"a \"wish\"\n夜","try":{"id":"0123abcd","text":"a \"text\"\n","over":true,"why":"a note"},"went":{"text":"a \"text\"\n","at":1798160400123},"version":"dcb65225","system":"Linux","failed":3,"name":"“A” by B"}}
+{"ended":true}

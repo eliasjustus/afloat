@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""All tests and vet, offline and in a home of their own. Without a graphics card the river's test takes minutes."""
+
+from concurrent.futures import ThreadPoolExecutor
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+def main():
+    root = Path(__file__).resolve().parent.parent
+    os.chdir(root)
+    go = shutil.which("go")
+    if go is None and Path("/usr/lib/go-1.26/bin/go").is_file():
+        go = "/usr/lib/go-1.26/bin/go"
+    if go is None:
+        sys.exit("preflight: Go 1.26.8 required (PATH or /usr/lib/go-1.26/bin/go)")
+    for tool in ("git", "ffmpeg", "ffprobe", "sh", "bash", "sleep", "cc", "c++", "cmake", "ninja", "pkg-config"):
+        if shutil.which(tool) is None:
+            sys.exit(f"preflight: missing required tool: {tool}")
+    subprocess.run(["pkg-config", "--exists", "alsa", "egl", "glesv2"], check=True)
+
+    # Disable downloads before even discovering caches, then retain them across isolation.
+    offline = dict(GOTOOLCHAIN="local", GOPROXY="off", GOSUMDB="off", GOWORK="off")
+    cache_paths = subprocess.check_output(
+        [go, "env", "GOCACHE", "GOMODCACHE", "GOPATH"],
+        env={**os.environ, **offline}, text=True).splitlines()
+    tracked = subprocess.check_output(["git", "ls-files", "-z", "--", "*.go"])
+    packages = sorted({"./" + str(Path(os.fsdecode(name)).parent)
+                       for name in tracked.split(b"\0") if name})
+    if not packages:
+        sys.exit("preflight: no tracked Go packages found")
+
+    scratch_parent = os.environ.get("TMPDIR")
+    if not scratch_parent:
+        scratch_parent = root / "tmp"
+        scratch_parent.mkdir(exist_ok=True)
+    if not Path(scratch_parent).is_dir() or not os.access(scratch_parent, os.W_OK | os.X_OK):
+        sys.exit(f"preflight: temporary directory is not writable: {scratch_parent}")
+    with tempfile.TemporaryDirectory(prefix="afloat-preflight-", dir=scratch_parent) as scratch:
+        base = Path(scratch)
+        env = {key: value for key, value in os.environ.items()
+               if not key.startswith(("XDG_", "DBUS_", "AFLOAT_", "HYPRLAND_")) and key not in ("DISPLAY", "WAYLAND_DISPLAY")}
+        # Without an address a bus would be started, and with it the desktop's own services.
+        env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=/nonexistent"
+        for key, folder in (("HOME", "home"), ("XDG_CONFIG_HOME", "config"),
+                            ("XDG_CACHE_HOME", "cache"), ("XDG_DATA_HOME", "data"),
+                            ("XDG_STATE_HOME", "state"), ("XDG_RUNTIME_DIR", "run"),
+                            ("TMPDIR", "tmp")):
+            path = base / folder
+            path.mkdir(mode=0o700)
+            env[key] = str(path)
+        env.update(zip(("GOCACHE", "GOMODCACHE", "GOPATH"), cache_paths))
+        env.update(offline)
+        env.update(PATH=str(Path(go).parent) + os.pathsep + os.environ.get("PATH", ""),
+                   GOENV="off", GOFLAGS="-mod=readonly",
+                   CGO_ENABLED="1", PYTHONDONTWRITEBYTECODE="1")
+
+        def run(label, command):
+            print(f"preflight: {label}", flush=True)
+            subprocess.run(command, env=env, check=True)
+
+        # The engine's tests take as long as the others together, so they run
+        # beside them. Verbose output exposes intentional subprocess-helper skips.
+        print("preflight: Go tests (the engine's beside the others')", flush=True)
+        parts = [["./engine"], [name for name in packages if name != "./engine"]]
+        running = []
+        for number, part in enumerate(parts):
+            output = open(base / f"tests-{number}", "w+", encoding="utf-8", errors="replace")
+            command = [go, "test", "-count=1", "-p=1", "-failfast", "-v", *part]
+            running.append((command, output, subprocess.Popen(command, env=env, stdout=output, stderr=subprocess.STDOUT)))
+        failed = None
+        for command, output, process in running:
+            code = process.wait()
+            output.seek(0)
+            shutil.copyfileobj(output, sys.stdout)
+            output.close()
+            if code:
+                failed = subprocess.CalledProcessError(code, command)
+        sys.stdout.flush()
+        if failed:
+            raise failed
+        run("Go vet", [go, "vet", *packages])
+        # The ready-made download has SoundCloud and YouTube come from outside.
+        run("Go vet, as built for the download", [go, "vet", "-tags", "download", "./cmd/afloat"])
+        run("the player of the download", [go, "test", "-count=1", "-tags", "download", "./cmd/afloat"])
+        env.update(GOOS="windows", CGO_ENABLED="0")
+        run("Go vet, as built for Windows", [go, "vet", *(name for name in packages if name != "./tools/bring")])
+        env.update(GOOS="linux", CGO_ENABLED="1")
+        window = str(base / "window")
+        run("the window's parts", ["cmake", "-S", "window", "-B", window, "-G", "Ninja"])
+        run("the window's parts are built", ["cmake", "--build", window, "-j", "4"])
+        run("the window's end of the line", [window + "/player_test"])
+        run("what the window remembers", [window + "/kept_test"])
+        run("a file dropped on it", [window + "/drop_test"])
+        run("what it does on a slow computer", [window + "/strain_test"])
+        run("what lies in the river", [window + "/things_test"])
+        # Its parts don't need each other: three at a time, the long ones first.
+        print("preflight: the player in the river", flush=True)
+        scene = window + "/scene_test"
+        names = subprocess.check_output([scene, "list"], env=env, text=True).split()
+        if len(names) < 50:
+            sys.exit(f"preflight: only {len(names)} parts of the window's tests are listed")
+        long = ("sources", "sings", "keeps", "server", "settings", "stays", "arrives", "adds")
+        names.sort(key=lambda name: name not in long)
+
+        def part(name):
+            done = subprocess.run([scene, name], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+            good = done.returncode == 0 and done.stdout.split()[-1:] == ["passed"]
+            print(done.stdout if not good else f"{name}: passed", flush=True)
+            return good
+
+        with ThreadPoolExecutor(3) as pool:
+            if not all(list(pool.map(part, names))):
+                sys.exit("preflight: the player in the river failed")
+        run("the river on a graphics card, drawn to nowhere", [window + "/world_test"])
+    print("preflight: passed", flush=True)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except subprocess.CalledProcessError as error:
+        print(f"preflight: command failed (exit {error.returncode}): {error.cmd}", file=sys.stderr)
+        sys.exit(error.returncode if error.returncode > 0 else 1)

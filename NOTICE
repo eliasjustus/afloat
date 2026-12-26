@@ -1,0 +1,37 @@
+Afloat is under the GNU General Public License, version 3, see LICENSE. This page is about the parts that come from others.
+
+Afloat uses code from cliamp (https://github.com/bjarneo/cliamp), release v2.3.0
+(commit d0501a3709200efdd7b130596187665459897591). What is still derived from it:
+
+- mpris/mpris.go, adapted from cliamp's mediactl/service_linux.go and mediactl/metadata.go;
+- the EQ presets in engine/eq.go, copied from cliamp's ui/model/eq_presets.go;
+- engine/chain.go: the gapless streamer, the equaliser (its band centres and peaking filters) and
+  the volume, adapted from cliamp's player/gapless.go, player/eq.go and player/volume.go;
+- engine/backend.go: the player's rules (one generation per load, the wanted pause, the natural end's
+  tail, gapless preparation with its record, retried seeks, the look-ahead), adapted from cliamp's
+  player/player.go;
+- engine/helpers.go: yt-dlp's format choice, from cliamp's player/ytdl.go.
+
+These parts keep cliamp's licence, which follows.
+
+MIT License
+
+Copyright (c) Bjarne Øverli
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

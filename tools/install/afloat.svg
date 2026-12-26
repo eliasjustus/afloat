@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="24 21 214 214">
+  <linearGradient id="above" gradientUnits="userSpaceOnUse" x1="70" y1="44" x2="170" y2="170">
+    <stop offset="0" stop-color="#FFBE78"/>
+    <stop offset="0.55" stop-color="#FA7F6C"/>
+    <stop offset="1" stop-color="#E4527F"/>
+  </linearGradient>
+  <linearGradient id="below" gradientUnits="userSpaceOnUse" x1="150" y1="118" x2="110" y2="212">
+    <stop offset="0" stop-color="#8A55DC"/>
+    <stop offset="1" stop-color="#3F56D6"/>
+  </linearGradient>
+  <!-- the cover above the water -->
+  <g transform="translate(5.4 -8) rotate(-12 128 128)">
+    <path fill="url(#above)" d="M84 44C98.7 43 113.3 42.5 128 42.5C142.7 42.5 157.3 43 172 44C196 45.6 210.4 60 212 84C213 98.7 213.5 113.3 213.5 128C213.5 136.67 213.33 145.3 212.98 153.99A5.5 5.5 0 0 1 209.32 158.98C176.01 170.83 153.71 165.52 128 140C103.1 115.29 81.41 109.53 49.83 119.93A5.5 5.5 0 0 1 42.63 114.65C42.85 104.45 43.3 94.25 44 84C45.6 60 60 45.6 84 44Z"/>
+  </g>
+  <!-- the same cover below it: same wave, sides displaced by 11 -->
+  <g transform="translate(5.4 6) rotate(-12 128 128)">
+    <path fill="url(#below)" d="M34.8 125.75C74.93 108.22 99.34 111.56 128 140C149.73 161.56 169.01 168.7 194.56 163.25A5.5 5.5 0 0 1 201.2 168.95L201 172C199.4 196 185 210.4 161 212C146.3 213 131.7 213.5 117 213.5C102.3 213.5 87.7 213 73 212C49 210.4 34.6 196 33 172C32.06 158.2 31.53 144.5 31.5 130.8A5.5 5.5 0 0 1 34.8 125.75Z"/>
+  </g>
+</svg>
