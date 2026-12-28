@@ -27,7 +27,7 @@ func TestLoudnessMeter(t *testing.T) {
 		{"a pause is not counted", append(tone(997, .1, 5), make([][2]float64, 20*sampleRate)...), -20},
 		{"nor a much quieter part", append(tone(997, .1, 5), tone(997, .001, 20)...), -20},
 	} {
-		m := newLoudnessMeter()
+		var m loudnessMeter
 		for p := c.p; len(p) > 0; p = p[min(1000, len(p)):] {
 			m.add(p[:min(1000, len(p))])
 		}
@@ -35,7 +35,7 @@ func TestLoudnessMeter(t *testing.T) {
 			t.Errorf("%s: %.2f LUFS, want %.2f", c.name, got, c.want)
 		}
 	}
-	m := newLoudnessMeter()
+	var m loudnessMeter
 	m.add(make([][2]float64, sampleRate))
 	if _, ok := m.integrated(); ok {
 		t.Error("silence has a loudness")

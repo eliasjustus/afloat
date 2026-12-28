@@ -16,11 +16,7 @@ func (g *giver) was() int             { g.mu.Lock(); defer g.mu.Unlock(); return
 
 func (r *trial) soon(what string, is func() bool) {
 	r.Helper()
-	for end := time.Now().Add(10 * time.Second); !is(); time.Sleep(5 * time.Millisecond) {
-		if time.Now().After(end) {
-			r.Fatal("not in time: " + what)
-		}
-	}
+	waitFor(r.T, what, 10*time.Second, 5*time.Millisecond, is)
 }
 
 // A newer one comes by itself, for the next start; not where that is turned

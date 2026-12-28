@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/text/unicode/norm"
 )
@@ -25,10 +26,6 @@ func SameRecording(a, b Place) bool {
 	return sameNames(a, b)
 }
 
-// Again says that one of them after the other is the same song twice for who
-// listens: the same recording, or one of that name that is about as long.
-func Again(a, b Place) bool { return SameRecording(a, b) || sameNamed(a, b) }
-
 // Those are songs that another can be compared with, however many they are.
 type Those struct {
 	near  map[int64][]Place
@@ -43,7 +40,7 @@ func (t *Those) Add(p Place) {
 	t.named[plain(p.Title)] = append(t.named[plain(p.Title)], p)
 }
 
-// Again says that one of them is that song, as the other Again does.
+// Again says that one of them is the same recording or has the same name and a similar length.
 func (t *Those) Again(p Place) bool {
 	for _, o := range t.named[plain(p.Title)] {
 		if sameNamed(o, p) {
@@ -166,6 +163,15 @@ func sameNames(a, b Place) bool {
 		(names(a.Title, a.Artist, b.Artist) || names(b.Title, b.Artist, a.Artist))
 }
 
+// needed are the words of a song's title that the same recording is called by
+// everywhere, whatever else sameNames asks. They are quickly looked for, and
+// nearly every other song of that length lacks one.
+func needed(p Place) []string {
+	return slices.DeleteFunc(words(unmastered(p.Title)), func(w string) bool {
+		return saysNothing[w] || utf8.RuneCountInString(w) == 1 // spelled may leave out such a one
+	})
+}
+
 // remastered is the note that a recording was mastered anew, and when. It is
 // the same recording. A year without that word is part of the title.
 var remastered = func() *regexp.Regexp {
@@ -247,18 +253,31 @@ func words(text string) []string {
 		switch {
 		case unicode.IsLetter(r) || unicode.IsDigit(r):
 			b.WriteRune(unicode.ToLower(r))
+		case unicode.IsMark(r) && !accent(r): // a letter of its own, or a part of one: が is not か
+			b.WriteRune(r)
 		case unicode.IsMark(r) || r == '\'' || r == '’' || unicode.Is(unicode.Cf, r):
 		default:
 			b.WriteByte(' ')
 		}
 	}
-	out := strings.Fields(b.String())
+	out := strings.Fields(norm.NFC.String(b.String()))
 	for i, w := range out {
+		if strings.ContainsFunc(w, func(r rune) bool { return unicode.Is(unicode.Hangul, r) }) { // 사랑 is found by 사라, too
+			w = norm.NFD.String(w)
+			out[i] = w
+		}
 		if one, ok := oneSpelling[w]; ok {
 			out[i] = one
 		}
 	}
 	return out
+}
+
+// accent says that a mark only colours a letter, or may as well be left out, as
+// Hebrew and Arabic do with their vowels.
+func accent(r rune) bool {
+	const voiced, half = '\u3099', '\u309a' // of Japanese
+	return r != voiced && r != half && unicode.In(r, unicode.Inherited, unicode.Hebrew, unicode.Arabic, unicode.Syriac)
 }
 
 var oneSpelling = map[string]string{"reverbed": "reverb", "slow": "slowed", "speed": "sped", "remastered": "remaster"}

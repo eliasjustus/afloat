@@ -62,10 +62,6 @@ func (c *Client) Open(ctx context.Context, id string) (library.List, []library.P
 		if err != nil {
 			return l, nil, err // half a playlist is none
 		}
-		found, err := parse(raw)
-		if err != nil {
-			return l, nil, err
-		}
 		var whole any
 		if json.Unmarshal(raw, &whole) != nil {
 			return l, nil, errors.New("YouTube: unreadable answer")
@@ -76,7 +72,7 @@ func (c *Client) Open(ctx context.Context, id string) (library.List, []library.P
 		if page > 0 && !goesOn(whole) {
 			return l, nil, errCut
 		}
-		places = append(places, found...)
+		places = append(places, songsIn(whole)...)
 		next := nextPage(whole)
 		if next == "" {
 			break

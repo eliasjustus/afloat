@@ -111,7 +111,7 @@ func (s *shelf) came(id library.Source) {
 
 // remove is "sources remove <name>". What came from it stays, but for
 // what only its sign-in showed.
-func (s *shelf) remove(ctx context.Context, name string) (string, error) {
+func (s *shelf) remove(name string) (string, error) {
 	defer s.again()
 	a, err := s.find(name)
 	if err != nil {

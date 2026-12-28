@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"afloat/engine"
+	"afloat/internal/childproc"
 	"afloat/source"
 )
 
@@ -20,6 +21,7 @@ const (
 	silent                 // the sound output is gone
 	away                   // a file whose folder isn't there
 	lacking                // it needs a program that isn't on this computer
+	full                   // this computer has no room left for it
 )
 
 var (
@@ -86,6 +88,8 @@ func classify(err error) failure {
 		return false
 	}
 	switch {
+	case has(childproc.Full...):
+		return full
 	case has("drm protected", "drm-protected"):
 		return locked
 	case has("http error 429"):

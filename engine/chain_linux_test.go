@@ -63,7 +63,7 @@ func TestRealChain(t *testing.T) {
 	}
 	defer b.Close()
 
-	const length = 3*speakerBuf + 777
+	const length = 3*deviceFrames + 777
 	b.SetGeneration(200)
 	b.commit(codedTrack(b, &coded{track: 11, length: length}), 200)
 	await(t, "the track to run out", b.Drained)
@@ -74,7 +74,7 @@ func TestRealChain(t *testing.T) {
 	const nextTrack = 14
 	a := &coded{track: nextTrack}
 	b.commit(codedTrack(b, a), 201)
-	await(t, "the next track", func() bool { return len(framesOf(got(), nextTrack)) >= 3*speakerBuf })
+	await(t, "the next track", func() bool { return len(framesOf(got(), nextTrack)) >= 3*deviceFrames })
 	h := got()
 	ks := framesOf(h, 11)
 	for i, k := range ks {
@@ -103,6 +103,6 @@ func TestRealChain(t *testing.T) {
 	b.SetPauseWanted(false)
 	b.TogglePause()
 	n := len(framesOf(got(), nextTrack))
-	await(t, "the track to play on", func() bool { return len(framesOf(got(), nextTrack)) >= n+speakerBuf })
+	await(t, "the track to play on", func() bool { return len(framesOf(got(), nextTrack)) >= n+deviceFrames })
 	noneOf(t, "paused", got(), nextTrack, from, to)
 }

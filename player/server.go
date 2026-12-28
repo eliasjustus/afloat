@@ -34,35 +34,115 @@ const serverWait = time.Minute // for a try to connect
 type home struct {
 	*Control
 	told   toldServer
-	trying *int  // the try to connect that is under way
-	wanted nudge // its likes and lists are to be read
-	stale  bool  // whatever was read before
+	trying *context.CancelFunc // the try to connect that is under way
+	wanted nudge               // its likes and lists are to be read
+	stale  bool                // whatever was read before
 }
 
 func (h *home) begin(c *Control) { h.Control, h.wanted = c, make(nudge, 1) }
 
+// RestoreServer runs before the loop. A quit can fall between changing
+// the connection file and saving the library with the new account.
+func (c *Control) RestoreServer(server Server, openErr error) {
+	c.Server = server
+	if openErr != nil || server.Kept() {
+		return
+	}
+	account := server.Account()
+	for _, part := range c.Library.Parts() {
+		if part.From == library.Server && (account == 0 || part.Account != account) {
+			c.Note += c.home.keepAccount(account)
+			c.Asked()
+			return
+		}
+	}
+	c.home.checkQueue(false)
+}
+
+// Queue and library can come from different saves. Two accounts on
+// the same server may even have lists with the same ID.
+func (h *home) checkQueue(removed bool) {
+	serverList := func(id string) bool { return strings.HasPrefix(id, string(library.Server)+":") }
+	if o := h.Queue.Origin(); serverList(o.ID) {
+		if list, ok := h.Library.List(o.ID); !ok || list.Title != o.Name {
+			h.Queue.Unname()
+			h.unsaved.queue = true
+		}
+	}
+	a := h.Queue.Away()
+	if a == nil {
+		return
+	}
+	list, ok := h.Library.List(a.ID)
+	if !serverList(a.ID) {
+		if removed && !ok {
+			h.Forget()
+		}
+		return
+	}
+	if !ok || list.Title != a.Name {
+		h.Forget()
+		return
+	}
+	// Shuffling and removing entries can change the order and length.
+	available := make(map[library.Key]bool, len(list.Songs))
+	for _, k := range list.Songs {
+		available[k] = true
+	}
+	for _, k := range a.Songs {
+		if !available[k] {
+			h.Forget()
+			return
+		}
+	}
+}
+
+func (h *home) keepAccount(account int64) string {
+	change := func(l *library.Library) {
+		l.Leave(library.Server, func(p library.Part) bool { return account == 0 || p.Account != account })
+	}
+	was := len(h.Library.Parts())
+	h.Hide(change)
+	h.checkQueue(len(h.Library.Parts()) < was)
+	return h.inCopies(change)
+}
+
 // connect connects a server. The password is in no answer, no log and no file.
-func (h *home) connect(ctx context.Context, address, user, password string, plain bool) {
+func (h *home) connect(ctx context.Context, address, user, password string, plain bool, start func(func())) {
+	// Register in window request order. Only the network wait runs beside it.
 	var known []library.Place
-	mine := new(int)
+	ctx, stop := context.WithTimeout(ctx, serverWait)
 	if _, err := h.on(func() (string, error) {
 		if h.Server == nil {
 			return "", problem("There are no home servers here.")
 		}
 		known = h.Library.At(library.Server)
-		h.trying, h.told = mine, toldServer{Trying: true}
+		if h.trying != nil {
+			(*h.trying)()
+		}
+		h.trying, h.told = &stop, toldServer{Trying: true}
 		return "", nil
 	}); err != nil {
+		stop()
 		return
 	}
-	ctx, stop := context.WithTimeout(ctx, serverWait)
-	defer stop()
-	err := h.Server.Connect(ctx, address, user, password, plain, known)
+	start(func() {
+		defer stop()
+		err := h.Server.Connect(ctx, address, user, password, plain, known)
+		h.finish(ctx, &stop, err)
+	})
+}
+
+func (h *home) finish(ctx context.Context, attempt *context.CancelFunc, err error) {
+	connected := false
 	h.on(func() (string, error) {
-		if h.trying != mine { // another try, or it was called off
+		if h.trying == attempt {
+			h.trying, h.told = nil, toldServer{}
+		} else if err != nil || h.Server.Account() == 0 {
 			return "", nil
 		}
-		h.trying, h.told = nil, toldServer{}
+		// A stop can arrive after the server was saved. Its account then
+		// still needs its own lists, without changing a later try's message.
 		if err != nil {
 			h.told.Note, h.told.Plain = err.Error(), source.Has(err, source.Plain)
 			if ctx.Err() != nil {
@@ -75,12 +155,8 @@ func (h *home) connect(ctx context.Context, address, user, password string, plai
 			o.Switch.Anew()
 		}
 		// Another one's likes and lists aren't this one's.
-		account := h.Server.Account()
-		theirs := func(l *library.Library) {
-			l.Leave(library.Server, func(p library.Part) bool { return p.Account != account })
-		}
-		h.leaves(theirs)
-		if note := strings.TrimSpace(h.inCopies(theirs)); note != "" {
+		connected = true
+		if note := strings.TrimSpace(h.keepAccount(h.Server.Account())); note != "" {
 			h.windows.sayAll(message{Said: note})
 		}
 		h.stale = true
@@ -89,7 +165,7 @@ func (h *home) connect(ctx context.Context, address, user, password string, plai
 		h.wanted.now()
 		return "", nil
 	})
-	if err == nil {
+	if connected {
 		if o, ok := h.from.Source(library.Server); ok && !o.On() {
 			h.turn(library.Server, true)
 		}
@@ -98,10 +174,16 @@ func (h *home) connect(ctx context.Context, address, user, password string, plai
 
 // stop ends a try to connect, and forgets what became of the last.
 func (h *home) stop() {
-	if h.Server != nil {
+	h.on(func() (string, error) { h.cancelTry(); return "", nil })
+}
+
+// Cancel on the loop even if Connect has not registered with the server yet.
+func (h *home) cancelTry() {
+	if h.trying != nil {
+		(*h.trying)()
 		h.Server.CallOff()
 	}
-	h.on(func() (string, error) { h.trying, h.told = nil, toldServer{}; return "", nil })
+	h.trying, h.told = nil, toldServer{}
 }
 
 // leave forgets the server. Its songs stay where the listener put them;
@@ -110,19 +192,17 @@ func (h *home) leave() (string, error) {
 	if h.Server == nil {
 		return "", problem("There are no home servers here.")
 	}
-	h.stop()
-	at, _, _ := h.Server.State()
-	kept := h.Server.Kept()
-	if at == "" && !kept {
-		return "", problem("No home server is connected.")
-	}
-	return h.on(func() (string, error) { // both in one turn, or neither
+	return h.on(func() (string, error) {
+		h.cancelTry()
+		at, _, _ := h.Server.State()
+		kept := h.Server.Kept()
+		if at == "" && !kept {
+			return "", problem("No home server is connected.")
+		}
 		if err := h.Server.Leave(); err != nil {
 			return "", err
 		}
-		gone := func(l *library.Library) { l.Leave(library.Server, func(library.Part) bool { return true }) }
-		h.leaves(gone)
-		note := h.inCopies(gone)
+		note := h.keepAccount(0)
 		h.Switched(library.Server, false)
 		h.Asked()
 		if kept {

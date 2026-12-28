@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -34,7 +35,7 @@ func playingCoded(t *testing.T) (*backend, *fakeDevice, *coded) {
 	if err := b.commit(codedTrack(b, a), 0); err != nil {
 		t.Fatal(err)
 	}
-	await(t, "A to play", func() bool { return len(framesOf(f.heard(), 8)) >= 3*speakerBuf })
+	await(t, "A to play", func() bool { return len(framesOf(f.heard(), 8)) >= 3*deviceFrames })
 	return b, f, a
 }
 
@@ -89,7 +90,7 @@ func TestStalledReadNotHeardAfterPause(t *testing.T) {
 			}
 			b.SetPauseWanted(false)
 			b.TogglePause()
-			await(t, "A to play on", func() bool { return audible(f.heard()[applied:]) >= speakerBuf })
+			await(t, "A to play on", func() bool { return audible(f.heard()[applied:]) >= deviceFrames })
 			if after := f.heard()[applied:]; !eq {
 				noneOf(t, "resumed", after, 8, from, to)
 				ks := framesOf(after, 8)
@@ -106,7 +107,6 @@ func TestStalledReadNotHeardAfterPause(t *testing.T) {
 	}
 }
 
-// TestSleepExpiryDuringStallSkipsNothingOfTheFade.
 func TestSleepExpiryDuringStallSkipsNothingOfTheFade(t *testing.T) {
 	t.Parallel() // touches nothing shared: it may run beside the others
 	b, f, a := playingCoded(t)
@@ -140,7 +140,7 @@ func TestTrackChangeDuringStall(t *testing.T) {
 	if err := b.commit(codedTrack(b, &coded{track: 16}), 2); err != nil {
 		t.Fatal(err)
 	}
-	await(t, "B to play", func() bool { return len(framesOf(f.heard(), 16)) >= speakerBuf })
+	await(t, "B to play", func() bool { return len(framesOf(f.heard(), 16)) >= deviceFrames })
 	heard := f.heard()
 	noneOf(t, "changed", heard, 8, from, to)
 	if ks := framesOf(heard[stopped:], 8); len(ks) != 0 {
@@ -181,13 +181,13 @@ func TestNoChainTailAfterReplacement(t *testing.T) {
 	}
 	tone := codedTrack(b, &coded{})
 	tone.r.rd.Reset(&waveform{amp: 16000})
-	if b.commit(tone, 0); audible(pull(8*speakerBuf)) == 0 {
+	if b.commit(tone, 0); audible(pull(8*deviceFrames)) == 0 {
 		t.Fatal("the chain under test plays nothing")
 	}
 	quiet := codedTrack(b, &coded{})
 	quiet.r.rd.Reset(&waveform{})
 	b.commit(quiet, 0)
-	if n := audible(pull(speakerBuf)); n != 0 {
+	if n := audible(pull(deviceFrames)); n != 0 {
 		t.Fatalf("%d frames of the old track's tail after the replacement", n)
 	}
 }
@@ -197,7 +197,7 @@ func TestNoChainTailAfterReplacement(t *testing.T) {
 func TestGaplessSwitchAddsNoSilence(t *testing.T) {
 	t.Parallel() // touches nothing shared: it may run beside the others
 	b, f := chainBackend(t)
-	const length = 3*speakerBuf + 1000
+	const length = 3*deviceFrames + 1000
 	b.SetPauseWanted(true) // A starts paused, so that B is armed before it plays
 	b.commit(codedTrack(b, &coded{track: 8, length: length}), 0)
 	next := codedTrack(b, &coded{track: 16})
@@ -209,13 +209,13 @@ func TestGaplessSwitchAddsNoSilence(t *testing.T) {
 	}
 	b.SetPauseWanted(false)
 	b.TogglePause()
-	await(t, "B to play", func() bool { return len(framesOf(f.heard(), 16)) >= 2*speakerBuf })
+	await(t, "B to play", func() bool { return len(framesOf(f.heard(), 16)) >= 2*deviceFrames })
 	heard := f.heard()
 	first := 0
 	for heard[first] == [2]float64{} {
 		first++
 	}
-	for i, s := range heard[first : first+length+2*speakerBuf] {
+	for i, s := range heard[first : first+length+2*deviceFrames] {
 		want, wk := 8, int64(i)
 		if i >= length {
 			want, wk = 16, int64(i-length)
@@ -233,6 +233,13 @@ func TestGaplessSwitchAddsNoSilence(t *testing.T) {
 // frames are that track's in order.
 func unbroken(t *testing.T, what string, heard [][2]float64, track, n int) {
 	t.Helper()
+	if why := broken(heard, track, n); why != "" {
+		t.Fatalf("%s: %s", what, why)
+	}
+}
+
+// broken says where what unbroken asks for ends, "" for nowhere.
+func broken(heard [][2]float64, track, n int) string {
 	start := 0
 	for start < len(heard) {
 		if tr, _, ok := decodeFrame(heard[start]); ok && tr == track {
@@ -241,37 +248,79 @@ func unbroken(t *testing.T, what string, heard [][2]float64, track, n int) {
 		start++
 	}
 	if len(heard)-start < n {
-		t.Fatalf("%s: too little of the track heard", what)
+		return "too little of the track heard"
 	}
 	_, k0, _ := decodeFrame(heard[start])
 	for i, s := range heard[start : start+n] {
 		if tr, k, ok := decodeFrame(s); !ok || tr != track || k != k0+int64(i) {
-			t.Fatalf("%s: frame %d after the start is %v, not the track's frame %d", what, i, s, k0+int64(i))
+			return fmt.Sprintf("frame %d after the start is %v, not the track's frame %d", i, s, k0+int64(i))
 		}
 	}
+	return ""
+}
+
+// kept is how long the threads of this process were ready and got no
+// processor so far, all together. 0 where the system doesn't say.
+func kept() (all time.Duration) {
+	threads, _ := filepath.Glob("/proc/self/task/*/schedstat")
+	for _, name := range threads {
+		var ran, waited int64
+		raw, _ := os.ReadFile(name) // it may have ended meanwhile
+		fmt.Sscan(string(raw), &ran, &waited)
+		all += time.Duration(waited)
+	}
+	return all
 }
 
 // TestFreshPlayerStartsWithoutDropout. A start, a resume and a skip,
-// each with the device run dry meanwhile, play on without a gap.
+// each with the device run dry meanwhile, play on without a gap. It begins to
+// play once half full. Where the computer kept this process waiting for longer
+// than that lasts, a gap can come from it alone and says nothing of the output:
+// it is tried again, and then three tries in a row have to be without.
 func TestFreshPlayerStartsWithoutDropout(t *testing.T) {
 	t.Parallel() // touches nothing shared: it may run beside the others
+	const lasts = time.Second * deviceFrames / 2 / sampleRate
+	for try, needs := 1, 1; needs > 0; try++ {
+		before := kept()
+		why := freshStarts(t)
+		waited := kept() - before
+		if why == "" {
+			needs--
+			continue
+		}
+		needs = 3
+		if waited < lasts || try >= 10 {
+			t.Fatalf("%s (kept waiting for %v, try %d)", why, waited, try)
+		}
+		t.Logf("tried again, kept waiting for %v: %s", waited, why)
+	}
+}
+
+func freshStarts(t *testing.T) string {
 	dry := func() { time.Sleep(100 * time.Millisecond) }
 	b, f, _ := playingCoded(t)
-	unbroken(t, "start", f.heard(), 8, 2*speakerBuf)
+	if why := broken(f.heard(), 8, 2*deviceFrames); why != "" {
+		return "start: " + why
+	}
 	b.SetPauseWanted(true)
 	b.TogglePause()
 	dry()
 	from := f.count()
 	b.SetPauseWanted(false)
 	b.TogglePause()
-	await(t, "the resume", func() bool { return len(framesOf(f.heard()[from:], 8)) >= 2*speakerBuf })
-	unbroken(t, "resume", f.heard()[from:], 8, 2*speakerBuf)
+	await(t, "the resume", func() bool { return len(framesOf(f.heard()[from:], 8)) >= 2*deviceFrames })
+	if why := broken(f.heard()[from:], 8, 2*deviceFrames); why != "" {
+		return "resume: " + why
+	}
 	b.Stop()
 	dry()
 	from = f.count()
 	b.commit(codedTrack(b, &coded{track: 16}), 0)
-	await(t, "the skip", func() bool { return len(framesOf(f.heard()[from:], 16)) >= 2*speakerBuf })
-	unbroken(t, "skip", f.heard()[from:], 16, 2*speakerBuf)
+	await(t, "the skip", func() bool { return len(framesOf(f.heard()[from:], 16)) >= 2*deviceFrames })
+	if why := broken(f.heard()[from:], 16, 2*deviceFrames); why != "" {
+		return "skip: " + why
+	}
+	return ""
 }
 
 // TestNaturalEndPlaysOutBeforeTheNextTrack. A load right after a
@@ -279,13 +328,13 @@ func TestFreshPlayerStartsWithoutDropout(t *testing.T) {
 func TestNaturalEndPlaysOutBeforeTheNextTrack(t *testing.T) {
 	t.Parallel() // touches nothing shared: it may run beside the others
 	b, f := chainBackend(t)
-	const length = 3*speakerBuf + 777
+	const length = 3*deviceFrames + 777
 	b.commit(codedTrack(b, &coded{track: 8, length: length}), 0)
 	await(t, "A to run out", b.Drained)
 	b.AdvanceGeneration(2)
 	b.Stop()
 	b.commit(codedTrack(b, &coded{track: 16}), 2)
-	await(t, "B to play", func() bool { return len(framesOf(f.heard(), 16)) >= speakerBuf })
+	await(t, "B to play", func() bool { return len(framesOf(f.heard(), 16)) >= deviceFrames })
 	lastA, firstB, seen := -1, -1, 0
 	for i, s := range f.heard() {
 		switch tr, k, ok := decodeFrame(s); {
@@ -316,7 +365,7 @@ func TestStoppedTrackIsNotHeardAfterTheNextOpens(t *testing.T) {
 			stopped := f.count()
 			settle()
 			b.commit(codedTrack(b, &coded{track: 16}), 0)
-			await(t, "B to play", func() bool { return len(framesOf(f.heard(), 16)) >= 2*speakerBuf })
+			await(t, "B to play", func() bool { return len(framesOf(f.heard(), 16)) >= 2*deviceFrames })
 			if n := len(framesOf(f.heard()[stopped:], 8)); n != 0 {
 				t.Fatalf("%d frames of the stopped track heard after the stop", n)
 			}
@@ -359,13 +408,13 @@ func TestLostDeviceIsFoundAgain(t *testing.T) {
 			}
 			t.Cleanup(b.Close)
 			b.commit(codedTrack(b, &coded{track: 8}), 0)
-			await(t, "the track to play", func() bool { return len(framesOf(old.heard(), 8)) >= 2*speakerBuf })
+			await(t, "the track to play", func() bool { return len(framesOf(old.heard(), 8)) >= 2*deviceFrames })
 			lose(old)
-			await(t, "the track to play on", func() bool { return len(framesOf(again.heard(), 8)) >= 2*speakerBuf })
-			unbroken(t, "found again", again.heard(), 8, 2*speakerBuf)
+			await(t, "the track to play on", func() bool { return len(framesOf(again.heard(), 8)) >= 2*deviceFrames })
+			unbroken(t, "found again", again.heard(), 8, 2*deviceFrames)
 			was, now := framesOf(old.heard(), 8), framesOf(again.heard(), 8)
-			if lost := now[0] - was[len(was)-1] - 1; lost < 0 || lost > speakerBuf {
-				t.Fatalf("%d frames lost, want at most the %d the old device held", lost, speakerBuf)
+			if lost := now[0] - was[len(was)-1] - 1; lost < 0 || lost > deviceFrames {
+				t.Fatalf("%d frames lost, want at most the %d the old device held", lost, deviceFrames)
 			}
 			if err := b.OutputErr(); err != nil || !b.IsPlaying() {
 				t.Fatalf("playing %v, error %v after it was found", b.IsPlaying(), err)
@@ -520,7 +569,7 @@ func TestDeviceLostWhilePaused(t *testing.T) {
 			}
 			t.Cleanup(b.Close)
 			b.commit(codedTrack(b, &coded{track: 8}), 0)
-			await(t, "the track to play", func() bool { return len(framesOf(old.heard(), 8)) >= 2*speakerBuf })
+			await(t, "the track to play", func() bool { return len(framesOf(old.heard(), 8)) >= 2*deviceFrames })
 			if first == "pause" {
 				b.TogglePause()
 				old.fail(errGone)
@@ -539,8 +588,8 @@ func TestDeviceLostWhilePaused(t *testing.T) {
 				t.Fatal(err)
 			}
 			b.TogglePause()
-			await(t, "the track to play on", func() bool { return len(framesOf(again.heard(), 8)) >= 2*speakerBuf })
-			unbroken(t, "resumed", again.heard(), 8, 2*speakerBuf)
+			await(t, "the track to play on", func() bool { return len(framesOf(again.heard(), 8)) >= 2*deviceFrames })
+			unbroken(t, "resumed", again.heard(), 8, 2*deviceFrames)
 		})
 	}
 }

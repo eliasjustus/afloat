@@ -1,5 +1,6 @@
 #include "folds.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <thread>
@@ -180,6 +181,15 @@ Folds foldsOf(const Cover &cover, int w, int h)
     const float angle = lean < 0 ? -.48f : .48f, span = std::max(.07f, spread.width), mean = float(spread.mean);
     const float texture = unit(std::min(dx, dy) * 255 / (span * 255 * 26)), bend = .62f + .38f * texture;
 
+    const auto folded = [&](float a, float b) {
+        float u = .10f + .73f * a + angle * .65f * (b - .5f), v = .08f + .83f * b - angle * .72f * (a - .5f);
+        const float base = mass.at(u, v), fold = std::tanh((base - mean) / span * 1.25f) * bend;
+        u += .150f * fold;
+        v += .150f * fold;
+        u = .5f + .49f * std::tanh(2.4f * (u - .5f));
+        v = .5f + .49f * std::tanh(2.5f * (v - .5f));
+        return std::array{u, v, base, fold};
+    };
     Folds out;
     out.w = w;
     out.h = h;
@@ -188,12 +198,7 @@ Folds foldsOf(const Cover &cover, int w, int h)
         const float b = (y + .5f) / h * (1 + 2 * beyondY) - beyondY, t = (b - (artY + artH / 2)) / artH;
         for (int x = 0; x < w; ++x) {
             const float a = (x + .5f) / w * (1 + 2 * beyondX) - beyondX, s = (a - (artX + artW / 2)) / artW;
-            float u = .10f + .73f * a + angle * .65f * (b - .5f), v = .08f + .83f * b - angle * .72f * (a - .5f);
-            const float base = mass.at(u, v), fold = std::tanh((base - mean) / span * 1.25f) * bend;
-            u += .150f * fold;
-            v += .150f * fold;
-            u = .5f + .49f * std::tanh(2.4f * (u - .5f));
-            v = .5f + .49f * std::tanh(2.5f * (v - .5f));
+            const auto [u, v, base, fold] = folded(a, b);
             const float near = unit(.45f + .40f * t + .10f * s + .18f * fold);
             const float wide = strand.at(u, v), thin = thread.at(u, v);
             const float rx = unit(.82f - v * .75f + .19f * u), ry = unit(.1f + .76f * u + .19f * (v - .5f)); // read across
@@ -215,12 +220,6 @@ Folds foldsOf(const Cover &cover, int w, int h)
     });
     const float px = w / 1902.f / (1 + 2 * beyondX); // a usual window's pixel
     blur(out.light, w, h, .8f * px, .8f * px, 1);
-    out.soft = out.light;
-    blur(out.soft, w, h, 10 * px, 10 * px, 3);
-    double sum = 0;
-    for (float v : out.light)
-        sum += v;
-    out.mean = float(sum / out.light.size());
 
     Grey colour[3];
     const std::vector<float> *from[] = {&cover.r, &cover.g, &cover.b};
@@ -240,10 +239,7 @@ Folds foldsOf(const Cover &cover, int w, int h)
     for (int y = 0; y < out.toneH; ++y)
         for (int x = 0; x < out.toneW; ++x) {
             const float a = (x + .5f) / out.toneW * (1 + 2 * beyondX) - beyondX, b = (y + .5f) / out.toneH * (1 + 2 * beyondY) - beyondY;
-            float u = .10f + .73f * a + angle * .65f * (b - .5f), v = .08f + .83f * b - angle * .72f * (a - .5f);
-            const float fold = std::tanh((mass.at(u, v) - mean) / span * 1.25f) * bend;
-            u = .5f + .49f * std::tanh(2.4f * (u + .15f * fold - .5f));
-            v = .5f + .49f * std::tanh(2.5f * (v + .15f * fold - .5f));
+            const auto [u, v, base, fold] = folded(a, b);
             const float r = colour[0].at(u, v) + .04f, g = colour[1].at(u, v) + .04f, bl = colour[2].at(u, v) + .04f, l = light(r, g, bl);
             float *o = &out.tone[(y * out.toneW + x) * 3];
             o[0] = std::min(r / l, 2.5f);

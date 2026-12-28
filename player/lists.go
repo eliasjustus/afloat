@@ -57,6 +57,13 @@ func (c *Control) drop(what string) (string, error) {
 	if !c.Library.Kept(l.ID) {
 		return "", problem("That one isn't kept here, it is read from elsewhere.")
 	}
+	if c.Library.Own(l.ID) { // nobody else has it
+		said, _, err := c.change(func() (library.Edited, string) {
+			e, _ := c.Library.Discard(l.ID)
+			return e, "Deleted: " + l.Title + "\nTo have it back: afloat undo"
+		})
+		return said, err
+	}
 	c.Library.DropList(l.ID)
 	c.Asked()
 	return "No longer kept: " + l.Title, nil
@@ -101,12 +108,11 @@ type set struct {
 	read      bool // with its songs
 }
 
-func (w *window) put(s set) library.Key {
+func (w *window) put(s set) {
 	if w.sets == nil {
 		w.sets = map[string]set{}
 	}
 	w.sets[s.ID] = s
-	return library.Key(listKey + s.ID)
 }
 
 func (s set) told() toldSet {
@@ -140,15 +146,7 @@ func (c *Control) listsNamed(text string) (out []set) {
 func (c *Control) playlists() []library.List {
 	all := c.Library.Lists()
 	slices.SortStableFunc(all, func(a, b library.List) int {
-		switch {
-		case a.ID == b.ID:
-			return 0
-		case a.ID == musicList:
-			return -1
-		case b.ID == musicList:
-			return 1
-		}
-		return 0
+		return rank(a.ID == musicList) - rank(b.ID == musicList)
 	})
 	return all
 }
@@ -241,7 +239,7 @@ func (ws *windows) windowKeep(w *window, id string, on bool) {
 		ws.keepList(s.List, nil)
 		return
 	}
-	if l, ok := ws.Library.List(id); !on && ok && ws.Library.Kept(id) {
+	if l, ok := ws.Library.List(id); !on && ok && ws.Library.Kept(id) && !ws.Library.Own(id) { // of the listener's own the window has the only other copy
 		s := set{List: l, read: true}
 		w.put(s)
 		ws.windowOpened(w, s, "")

@@ -227,19 +227,6 @@ func (f *Fake) idle() bool {
 	return true
 }
 
-// Waiting is how many set timers are waited on.
-func (f *Fake) Waiting() int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	n := 0
-	for t := range f.timers {
-		if t.armed && t.waits {
-			n++
-		}
-	}
-	return n
-}
-
 // AwaitTimer waits, at most Grace, until every owner waits on its timer and
 // one of them is set to fire within d from now; it reports whether that
 // came.
@@ -266,11 +253,4 @@ func (f *Fake) due(d time.Duration) bool {
 		}
 	}
 	return false
-}
-
-// Changed is closed at the next change of the clock or its timers.
-func (f *Fake) Changed() <-chan struct{} {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.changed
 }

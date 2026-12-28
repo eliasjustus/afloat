@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"afloat/internal/patient"
 	"afloat/internal/testpath"
 )
 
@@ -142,7 +143,7 @@ func TestOwnCloseLeavesNoNetworkWork(t *testing.T) {
 	r.want(t, Started)
 	select {
 	case <-stalled:
-	case <-time.After(10 * time.Second):
+	case <-patient.Context(t, 10*time.Second).Done():
 		t.Fatal("no request stalled")
 	}
 	closed := time.Now()
@@ -160,9 +161,23 @@ func TestOwnCloseLeavesNoNetworkWork(t *testing.T) {
 	}
 }
 
-// 4: a seek does not wait for the recovery it replaces.
+// 4: a seek does not wait for the recovery it replaces: it sounds within 1.5 s,
+// on a busy computer in one of five tries.
 func TestOwnSeekDuringStalledRecovery(t *testing.T) {
-	r := newRig(t, nil)
+	t.Parallel()
+	for try := 1; ; try++ {
+		d := seekDuringStalledRecovery(t)
+		if d <= 1500*time.Millisecond {
+			return
+		}
+		if try == 5 {
+			t.Fatalf("the seek sounded %v after it was asked for, and not within 1.5 s in %d tries", d, try)
+		}
+	}
+}
+
+func seekDuringStalledRecovery(t *testing.T) time.Duration {
+	r := makeRig(t, false, nil)
 	var stall atomic.Bool
 	probing := make(chan struct{}, 1)
 	r.s.setHook(func(w http.ResponseWriter, req *http.Request) bool {
@@ -190,16 +205,16 @@ func TestOwnSeekDuringStalledRecovery(t *testing.T) {
 	}
 	select { // the recovery waits on the network
 	case <-probing:
-	case <-time.After(10 * time.Second):
+	case <-patient.Context(t, 10*time.Second).Done():
 		t.Fatal("no recovery")
 	}
 	stall.Store(false)
 	n0, asked := r.f.count(), time.Now()
 	r.seek(t, gen, 5*time.Second)
 	r.f.awaitFind(t, "the seek to sound", n0, fix.ref, framesAt(5*time.Second), 1024)
-	if d := time.Since(asked); d > 1500*time.Millisecond {
-		t.Fatalf("the seek sounded %v after it was asked for", d)
-	}
+	d := time.Since(asked)
+	r.p.Close()
+	return d
 }
 
 // 5: a fresh lookup after a refused piece that gives a shorter list
@@ -229,8 +244,16 @@ func TestOwnRefreshWithAnotherList(t *testing.T) {
 // than it; byte ranges that overflow are refused.
 func TestOwnPartialAnswersAreChecked(t *testing.T) {
 	t.Parallel()
-	if _, err := parsePlaylist(&source{}, "#EXTM3U\n#EXT-X-BYTERANGE:9223372036854775807@9223372036854775807\n#EXTINF:1,\na.ts\n",
-		&url.URL{Scheme: "https", Host: "a", Path: "/"}); err == nil {
+	base := &url.URL{Scheme: "https", Host: "a", Path: "/"}
+	playlist := func(n, off int64) error {
+		text := fmt.Sprintf("#EXTM3U\n#EXT-X-BYTERANGE:%d@%d\n#EXTINF:1,\na.ts\n#EXT-X-ENDLIST\n", n, off)
+		_, err := parsePlaylist(&source{}, text, base)
+		return err
+	}
+	if err := playlist(1, math.MaxInt64-1); err != nil {
+		t.Fatalf("valid range rejected: %v", err)
+	}
+	if playlist(1, math.MaxInt64) == nil || playlist(math.MaxInt64, math.MaxInt64) == nil {
 		t.Fatal("an overflowing range was accepted")
 	}
 	body := func(name string, from int64) []byte {
@@ -311,8 +334,15 @@ func TestOwnAESKeysAndPadding(t *testing.T) {
 			t.Errorf("%s: decrypted", name)
 		}
 	}
-	if _, err := parsePlaylist(&source{}, "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\"\n#EXT-X-MAP:URI=\"i.mp4\"\n#EXTINF:1,\na.m4s\n",
-		&url.URL{Scheme: "https", Host: "a", Path: "/"}); err == nil {
+	playlist := func(iv string) error {
+		text := "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\"" + iv + "\n#EXT-X-MAP:URI=\"i.mp4\"\n#EXTINF:1,\na.m4s\n#EXT-X-ENDLIST\n"
+		_, err := parsePlaylist(&source{}, text, &url.URL{Scheme: "https", Host: "a", Path: "/"})
+		return err
+	}
+	if err := playlist(",IV=0x00000000000000000000000000000001"); err != nil {
+		t.Fatalf("header piece with IV rejected: %v", err)
+	}
+	if playlist("") == nil {
 		t.Error("an encrypted header piece without its IV was accepted")
 	}
 }
@@ -320,14 +350,22 @@ func TestOwnAESKeysAndPadding(t *testing.T) {
 // 9: a playlist is bounded: entries, and the bytes of its addresses.
 func TestOwnPlaylistIsBounded(t *testing.T) {
 	t.Parallel()
-	base := &url.URL{Scheme: "https", Host: "a", Path: "/" + strings.Repeat("p", 2000) + "/"}
-	for name, text := range map[string]string{
-		"entries":   "#EXTM3U\n" + strings.Repeat("#EXTINF:1,\na\n", maxPieces+1),
-		"addresses": "#EXTM3U\n" + strings.Repeat("#EXTINF:1,\na\n", 9000),
-	} {
-		src := &source{}
-		if _, err := parsePlaylist(src, text, base); err == nil {
-			t.Errorf("%s: %d pieces accepted", name, len(src.pieces))
+	for name, path := range map[string]string{"entries": "/", "addresses": "/" + strings.Repeat("p", 2000) + "/"} {
+		base := &url.URL{Scheme: "https", Host: "a", Path: path}
+		limit := maxPieces
+		if name == "addresses" {
+			limit = smallLimit / len(base.String()+"a")
+		}
+		playlist := func(n int) error {
+			text := "#EXTM3U\n" + strings.Repeat("#EXTINF:1,\na\n", n) + "#EXT-X-ENDLIST\n"
+			_, err := parsePlaylist(&source{}, text, base)
+			return err
+		}
+		if err := playlist(limit); err != nil {
+			t.Errorf("%s: %d pieces rejected: %v", name, limit, err)
+		}
+		if playlist(limit+1) == nil {
+			t.Errorf("%s: %d pieces accepted", name, limit+1)
 		}
 	}
 }
@@ -336,6 +374,7 @@ func TestOwnPlaylistIsBounded(t *testing.T) {
 // decoder it stopped.
 func TestOwnOpeningTimeoutIsTheCause(t *testing.T) {
 	r := newRig(t, func(r *rig, c *Commands) {
+		c.audioWait = 3 * time.Second
 		decoderSays(r, c, "", "cat >/dev/null; sleep 30 # its output stays open, empty")
 	})
 	r.load("src.wav", 0, false)
@@ -350,7 +389,8 @@ func TestOwnOpeningTimeoutIsTheCause(t *testing.T) {
 // longer than a network read may wait; the resume plays on, on the same
 // request, with no recovery.
 func TestOwnPauseIsNoNetworkStall(t *testing.T) {
-	r := newRig(t, nil)
+	const readWait = 2 * time.Second
+	r := newRig(t, func(_ *rig, c *Commands) { c.readWait = readWait })
 	r.load("norange/src.wav", 0, false) // one whole answer: any other request is a recovery
 	r.want(t, Started)
 	r.sound(t, 0, sampleRate/2)
@@ -571,18 +611,23 @@ func TestFailureGivesItsReason(t *testing.T) {
 		"HTTP Error 401: Unauthorized":        Unclear,
 		"HTTP Error 503: Service Unavailable": Passing,
 		"<urlopen error [Errno 101] Network is unreachable>": Passing,
-		"Read timed out":                                                       Passing,
-		"Connection reset by peer":                                             Passing,
-		"Temporary failure in name resolution":                                 Passing,
-		"HTTP Error 429: Too Many Requests":                                    Limited,
-		"HTTP Error 403: Forbidden":                                            Refused,
-		"HTTP Error 403: Forbidden; Connection reset by peer":                  Refused,
-		"Requested format is not available":                                    Refused,
-		"HTTP Error 404: Not Found":                                            Gone,
-		"HTTP Error 410: Gone; Read timed out":                                 Gone,
-		"This video is DRM protected":                                          Locked,
-		"HTTP Error 404: Not Found; the song is DRM-protected":                 Locked,
-		"HTTP Error 429: Too Many Requests; Requested format is not available": Limited,
+		"Read timed out":                                                        Passing,
+		"Connection reset by peer":                                              Passing,
+		"Temporary failure in name resolution":                                  Passing,
+		"HTTP Error 429: Too Many Requests":                                     Limited,
+		"HTTP Error 403: Forbidden":                                             Refused,
+		"HTTP Error 403: Forbidden; Connection reset by peer":                   Refused,
+		"Requested format is not available":                                     Refused,
+		"HTTP Error 404: Not Found":                                             Gone,
+		"HTTP Error 410: Gone; Read timed out":                                  Gone,
+		"Video unavailable. This video has been removed by the uploader":        Gone,
+		"Video unavailable. This content isn't available, try again later.":     Refused,
+		"Video unavailable. Try again later. The session has been rate-limited": Limited,
+		"Sign in to confirm you’re not a bot. Use --cookies":                    Limited,
+		"Sign in to confirm your age. This video may be inappropriate":          Refused,
+		"This video is DRM protected":                                           Locked,
+		"HTTP Error 404: Not Found; the song is DRM-protected":                  Locked,
+		"HTTP Error 429: Too Many Requests; Requested format is not available":  Limited,
 	} {
 		h := &helper{err: exit, stderr: &tailBuffer{}}
 		fmt.Fprintf(h.stderr, "ERROR: [soundcloud] https://x.example/a?sig=CANARY: %s (CANARY-TOKEN)\n", said)
@@ -837,7 +882,9 @@ func (r *rig) sigs(name string) []string {
 // resume at its place, the next, the previous, a jump and the prepared
 // next track, and yt-dlp never runs; a seek that opens looks nothing up,
 // one whose request is refused looks up afresh and opens the fresh address
-// at its target; an open refused at its first request does the same.
+// at its target; an open refused at its first request does the same. A page
+// opened again within lookAheadLifetime of its lookup is not looked up again,
+// but on the address found then; one looked up longer ago is, afresh.
 func TestOwnLookupServesEveryOpening(t *testing.T) {
 	t.Parallel()
 	check := func(t *testing.T, r *rig, asked func() []string, want ...string) {
@@ -848,26 +895,63 @@ func TestOwnLookupServesEveryOpening(t *testing.T) {
 			t.Fatalf("own lookup asked for %v, want %v; programs %v", got, want, r.programs)
 		}
 	}
-	t.Run("queue openings", func(t *testing.T) {
-		r, asked := lookupsRig(t)
-		first, second, last := "src.wav", "fm.m3u8", "short.wav"
-		r.load(first, 20*time.Second, false)
-		r.want(t, Started)
-		r.lands(t, 0, fix.ref, framesAt(20*time.Second), 0, 1) // the chirp is silent at 20 s, a frame lands takes for leading silence
-		check(t, r, asked, first)
-		r.load(second, 0, false)
-		r.want(t, Started)
-		check(t, r, asked, first, second)
-		r.load(first, 0, false)
-		r.want(t, Started)
-		check(t, r, asked, first, second, first)
-		gen := r.p.Load(r.source(last, 3*time.Second), 0, false)
-		r.want(t, Started)
-		check(t, r, asked, first, second, first, last)
-		r.p.Prepare(&Plan{Gen: gen, Entry: 1, Src: r.source(first, 24*time.Second)})
-		r.want(t, Advanced)
-		check(t, r, asked, first, second, first, last, first)
-	})
+	for _, c := range []struct {
+		name  string
+		age   time.Duration // of what was looked up, whenever a page is opened again
+		again bool          // that is too old
+	}{
+		{"queue openings", lookAheadLifetime + time.Second, true},
+		{"queue openings, remembered", lookAheadLifetime - time.Minute, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r, asked := lookupsRig(t)
+			r.f.speed = 2 // unhurried
+			first, second, last := "src.wav", "fm.m3u8", "short.wav"
+			var want []string
+			opens := func(page string, afresh bool) { // on its latest address
+				t.Helper()
+				if afresh {
+					want = append(want, page)
+				}
+				check(t, r, asked, want...)
+				sig := ""
+				for i, p := range want {
+					if p == page {
+						sig = fmt.Sprint(i + 1)
+					}
+				}
+				if sigs := r.sigs(page); len(sigs) == 0 || sigs[len(sigs)-1] != sig {
+					t.Fatalf("%s asked with %v, want %s last", page, sigs, sig)
+				}
+			}
+			ages := func() {
+				r.b.recentMu.Lock()
+				defer r.b.recentMu.Unlock()
+				for _, s := range r.b.recent {
+					s.at = time.Now().Add(-c.age)
+				}
+			}
+			r.load(first, 20*time.Second, false)
+			r.want(t, Started)
+			r.lands(t, 0, fix.ref, framesAt(20*time.Second), 0, 1) // the chirp is silent at 20 s, a frame lands takes for leading silence
+			opens(first, true)
+			r.load(second, 0, false)
+			r.want(t, Started)
+			opens(second, true)
+			ages()
+			r.load(first, 0, false)
+			r.want(t, Started)
+			opens(first, c.again)
+			r.f.standsAt(r.f.count() + sampleRate)
+			gen := r.p.Load(r.source(last, 3*time.Second), 0, false)
+			r.want(t, Started)
+			opens(last, true)
+			ages()
+			r.prepares(t, gen, 1, r.source(first, 24*time.Second))
+			r.want(t, Advanced)
+			opens(first, c.again)
+		})
+	}
 	t.Run("seek", func(t *testing.T) {
 		r, asked := lookupsRig(t)
 		gen := r.load("src.wav", 0, false)
@@ -1157,11 +1241,13 @@ func TestOwnListRefusedAgainFails(t *testing.T) {
 	t.Run("while playing, a successor prepared", func(t *testing.T) {
 		var expired atomic.Bool
 		r := versionsRig(t, func(v int, name string) bool { return v == 1 && expired.Load() || v > 1 && name == "fm.m3u8" })
+		r.f.standsAt(sampleRate)
 		gen := r.p.Load(r.source("fm.m3u8", 6*time.Second), 0, false)
 		r.want(t, Started)
 		r.p.Prepare(&Plan{Gen: gen, Entry: 2, Src: r.source("short.wav", 3*time.Second)})
 		await(t, "the preparation", func() bool { r.b.mu.Lock(); defer r.b.mu.Unlock(); return r.b.next != nil })
 		expired.Store(true)
+		r.f.goesOn()
 		e := r.want(t, Ended) // a load that breaks off while playing ends with its cause, never advances
 		if e.Err == nil || !strings.Contains(strings.ToLower(e.Err.Error()), "http error 403") {
 			t.Fatalf("end %+v (%v), want the refusal's words", e, e.Err)

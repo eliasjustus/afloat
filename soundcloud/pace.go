@@ -51,6 +51,9 @@ func (c *Client) ReadPace(file string) {
 		return
 	}
 	now := time.Now()
+	if p.LeftAt.After(now.Add(quietMax + time.Minute)) { // the clock was ahead when it was written
+		p.Quiet, p.NoID = time.Time{}, time.Time{}
+	}
 	if p.Quiet.Before(now.Add(24 * time.Hour)) {
 		c.notBefore = p.Quiet
 	}

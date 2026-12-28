@@ -62,7 +62,7 @@ func TestClientIDLiveWaiterRetriesCancelledStarter(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	starter := make(chan error, 1)
-	go func() { _, err := c.id(ctx, ""); starter <- err }()
+	go func() { _, err := c.id(ctx); starter <- err }()
 	select {
 	case <-started:
 	case <-time.After(2 * time.Second):
@@ -76,7 +76,7 @@ func TestClientIDLiveWaiterRetriesCancelledStarter(t *testing.T) {
 		err error
 	}
 	waiter := make(chan result, 1)
-	go func() { id, err := c.id(waiterCtx, ""); waiter <- result{id, err} }()
+	go func() { id, err := c.id(waiterCtx); waiter <- result{id, err} }()
 	select {
 	case <-waiterCtx.waiting:
 	case <-waitCtx.Done():
@@ -159,7 +159,8 @@ func TestClientIDLiveWaiterSurvivesTwoCancelledStarters(t *testing.T) {
 				starterCtx, cancel := context.WithCancel(ctx)
 				t.Cleanup(cancel)
 				done := make(chan error, 1)
-				go func() { _, err := c.id(starterCtx, oldID); done <- err }()
+				c.reject(oldID, http.StatusUnauthorized)
+				go func() { _, err := c.id(starterCtx); done <- err }()
 				wait(started, "starter discovery")
 				return cancel, done
 			}
@@ -173,7 +174,8 @@ func TestClientIDLiveWaiterSurvivesTwoCancelledStarters(t *testing.T) {
 				err error
 			}
 			resultCh := make(chan result, 1)
-			go func() { id, err := c.id(waitCtx, oldID); resultCh <- result{id, err} }()
+			c.reject(oldID, http.StatusUnauthorized)
+			go func() { id, err := c.id(waitCtx); resultCh <- result{id, err} }()
 			wait(waitCtx.waiting, "waiter joining first discovery")
 			cancelFirst()
 			if err := <-first; !errors.Is(err, context.Canceled) {
@@ -206,7 +208,7 @@ func TestClientIDLiveWaiterSurvivesTwoCancelledStarters(t *testing.T) {
 			if status == http.StatusOK && cached != newID {
 				t.Errorf("waiter's discovered id was not cached: %q", cached)
 			}
-			nextID, nextErr := c.id(ctx, "")
+			nextID, nextErr := c.id(ctx)
 			if nextID != got.id || (nextErr == nil) != (got.err == nil) {
 				t.Errorf("next lookup: id %q, error %v; previous id %q, error %v", nextID, nextErr, got.id, got.err)
 			}
@@ -243,7 +245,7 @@ func TestClientIDSuccessfulLookupIsNotCancelled(t *testing.T) {
 	})
 	done := make(chan error, 1)
 	go func() {
-		id, err := c.id(ctx, "")
+		id, err := c.id(ctx)
 		if id != newID && err == nil {
 			err = errors.New("successful lookup returned the wrong id")
 		}
@@ -276,7 +278,7 @@ func TestClientIDFailureCooldown(t *testing.T) {
 				return idResponse(status, "")
 			})
 			for range 3 {
-				if _, err := c.id(context.Background(), ""); err == nil || Passing(err) != (status > 403) {
+				if _, err := c.id(context.Background()); err == nil || Passing(err) != (status > 403) {
 					t.Fatalf("lookup error: %v", err)
 				}
 			}
@@ -286,7 +288,7 @@ func TestClientIDFailureCooldown(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(c.Cache, "client-id"), []byte(newID), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if got, err := c.id(context.Background(), ""); err != nil || got != newID {
+			if got, err := c.id(context.Background()); err != nil || got != newID {
 				t.Fatalf("helper recovery: %q, %v", got, err)
 			}
 		})
@@ -294,30 +296,28 @@ func TestClientIDFailureCooldown(t *testing.T) {
 }
 
 func TestClientIDNoAnswerCanRetryAtOnce(t *testing.T) {
-	for _, failure := range []string{"network"} {
-		t.Run(failure, func(t *testing.T) {
-			var hits int
-			c := idClient(t, func(r *http.Request) (*http.Response, error) {
-				if r.URL.Path == "/" {
-					hits++
-					if hits == 1 {
-						return nil, errors.New("connection refused")
-					}
-					return idResponse(200, `<script src="https://soundcloud.com/id.js"></script>`)
+	t.Run("network", func(t *testing.T) {
+		var hits int
+		c := idClient(t, func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/" {
+				hits++
+				if hits == 1 {
+					return nil, errors.New("connection refused")
 				}
-				return idResponse(200, `client_id:"`+newID+`"`)
-			})
-			if _, err := c.id(context.Background(), ""); !Passing(err) {
-				t.Fatalf("initial discovery: %v", err)
+				return idResponse(200, `<script src="https://soundcloud.com/id.js"></script>`)
 			}
-			if got, err := c.id(context.Background(), ""); err != nil || got != newID {
-				t.Fatalf("retry after no answer: %q, %v", got, err)
-			}
-			if hits != 2 {
-				t.Fatalf("discovery made %d attempts, want 2", hits)
-			}
+			return idResponse(200, `client_id:"`+newID+`"`)
 		})
-	}
+		if _, err := c.id(context.Background()); !Passing(err) {
+			t.Fatalf("initial discovery: %v", err)
+		}
+		if got, err := c.id(context.Background()); err != nil || got != newID {
+			t.Fatalf("retry after no answer: %q, %v", got, err)
+		}
+		if hits != 2 {
+			t.Fatalf("discovery made %d attempts, want 2", hits)
+		}
+	})
 }
 
 func TestClientIDWaiterCanLeave(t *testing.T) {
@@ -328,13 +328,32 @@ func TestClientIDWaiterCanLeave(t *testing.T) {
 		return idResponse(200, "")
 	})
 	found := make(chan struct{})
-	go func() { defer close(found); c.id(context.Background(), "") }()
+	go func() { defer close(found); c.id(context.Background()) }()
 	<-started
 	defer func() { close(release); <-found }()
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if _, err := c.id(ctx, ""); !errors.Is(err, context.Canceled) {
-		t.Fatalf("left with %v", err)
+	gone, stop := context.WithCancel(t.Context())
+	stop()
+	if _, err := c.id(gone); !errors.Is(err, context.Canceled) {
+		t.Fatalf("already cancelled: %v", err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	waiter := &idWaitContext{Context: ctx, waiting: make(chan struct{})}
+	left := make(chan error, 1)
+	go func() { _, err := c.id(waiter); left <- err }()
+	select {
+	case <-waiter.waiting:
+		cancel()
+	case <-time.After(2 * time.Second):
+		t.Fatal("second request did not join the lookup")
+	}
+	select {
+	case err := <-left:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("left with %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("waiter did not leave")
 	}
 }
 
@@ -353,7 +372,8 @@ func TestClientIDConcurrentRefresh(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 12 {
 		wg.Go(func() {
-			if got, err := c.id(context.Background(), oldID); err != nil || got != newID {
+			c.reject(oldID, http.StatusUnauthorized)
+			if got, err := c.id(context.Background()); err != nil || got != newID {
 				t.Errorf("refresh: %q, %v", got, err)
 			}
 		})
@@ -374,7 +394,10 @@ func TestClientIDRejectedFileDoesNotBypassCooldown(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, rejected := range []string{oldID, "", oldID} {
-		if _, err := c.id(context.Background(), rejected); err == nil || Passing(err) {
+		if rejected != "" {
+			c.reject(rejected, http.StatusUnauthorized)
+		}
+		if _, err := c.id(context.Background()); err == nil || Passing(err) {
 			t.Fatalf("rejected id reused during cooldown: %v", err)
 		}
 	}
@@ -398,10 +421,42 @@ func TestClientIDCancelledDiscoveryCanRetry(t *testing.T) {
 		}
 		return idResponse(200, `client_id:"`+newID+`"`)
 	})
-	if _, err := c.id(ctx, ""); !errors.Is(err, context.Canceled) {
+	if _, err := c.id(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled discovery: %v", err)
 	}
-	if got, err := c.id(context.Background(), ""); err != nil || got != newID {
+	if got, err := c.id(context.Background()); err != nil || got != newID {
 		t.Fatalf("retry after cancellation: %q, %v", got, err)
+	}
+}
+
+// One song that is refused, while soundcloud.com gives no client id, doesn't
+// take the good one from all the others.
+func TestClientIDStaysAfterOneRefusal(t *testing.T) {
+	for name, page := range map[string]func() (*http.Response, error){
+		"refused": func() (*http.Response, error) { return idResponse(403, "") }, "no answer": func() (*http.Response, error) { return nil, errors.New("no network") }} {
+		pages, refused := 0, 0
+		c := idClient(t, func(r *http.Request) (*http.Response, error) {
+			switch {
+			case r.URL.Host == "soundcloud.com":
+				pages++
+				return page()
+			case r.URL.Path == "/playlists/10":
+				refused++
+				return idResponse(403, "")
+			}
+			return idResponse(200, `{"collection":[`+track(1, public)+`]}`)
+		})
+		c.clientID = newID
+		for range 3 {
+			var h *HTTPError
+			if err := c.ask(t.Context(), "/playlists/10", nil, new(any)); !errors.As(err, &h) || h.Status != 403 {
+				t.Errorf("%s: %v", name, err)
+			}
+			got, err := c.Search(t.Context(), "x")
+			want(t, got, err, "1")
+		}
+		if pages != 1 || refused != 4 {
+			t.Errorf("%s: soundcloud.com asked %d times, the list %d times", name, pages, refused)
+		}
 	}
 }

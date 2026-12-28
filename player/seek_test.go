@@ -372,7 +372,7 @@ func TestNextIsFoundOnlyLocked(t *testing.T) {
 		r.Jump(0)
 		r.run()
 		r.starts()
-		r.Locked("https://www.youtube.com/watch?v=yB")
+		r.NotWhole("https://www.youtube.com/watch?v=yB", false)
 		r.run()
 		if r.s.plan == nil || r.s.plan.Src.Location != page(library.KeyOf(library.YouTube, "zB")) {
 			t.Errorf("next is %+v", r.s.plan)

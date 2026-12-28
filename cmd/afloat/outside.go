@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -101,7 +102,7 @@ func (o *outsiders) program(id library.Source, path, cache, kept string, more ..
 		Log: func(_ library.Source, line string) { o.log.Info("add-on", "of", id, "says", line) },
 		Command: func() *exec.Cmd {
 			c := exec.Command(path)
-			c.Env = append(append(os.Environ(), "AFLOAT_CACHE="+cache, "AFLOAT_KEPT="+kept), more...)
+			c.Env = append(append(os.Environ(), "AFLOAT_CACHE="+cache, "AFLOAT_KEPT="+kept, "AFLOAT_SONGS="+strconv.Itoa(source.SongsMax)), more...)
 			return c
 		}}
 	return p
@@ -179,10 +180,15 @@ func (o *outsiders) start(id library.Source, wait time.Duration) (s source.Sourc
 		here, _ := o.shelf.Here(id)
 		ctx, stop := context.WithTimeout(o.ctx, wait)
 		s, err = p.Load(ctx)
+		late := ctx.Err() != nil
 		stop()
+		if err != nil && o.ctx.Err() != nil { // Afloat ends, which says nothing of the program
+			p.Close()
+			return source.Source{}, false, context.Canceled
+		}
 		if ran = err == nil; ran {
 			o.shelf.Answered(id, p.Said())
-		} else if o.log.Error("a source doesn't start", "of", id, "err", err); o.shelf.Failed(id) {
+		} else if o.log.Error("a source doesn't start", "of", id, "err", err); o.shelf.Failed(id, late) {
 			p.Close()
 			continue
 		} else if s, err = p.As(here.Said); err != nil {
@@ -367,7 +373,8 @@ func (o *outsiders) begin(a outside.Added, anew bool) (player.Added, error) {
 				o.log.Error("it isn't gone", "of", a.ID, "err", err)
 			}
 			os.RemoveAll(o.cache(a.ID))
-		} else if o.shelf.Broken(a.ID); true { // it was damaged, and still is
+		} else { // it was damaged, and still is
+			o.shelf.Broken(a.ID)
 			o.start(a.ID, startIn)
 		}
 		return player.Added{}, inWords(outside.ErrMute)

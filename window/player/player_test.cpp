@@ -37,7 +37,7 @@ class PlayerTest : public QObject {
         p.open(server.fullServerName());
         QVERIFY(QTest::qWaitFor([&] { return server.hasPendingConnections(); }));
         end = server.nextPendingConnection();
-        QCOMPARE(QJsonDocument::fromJson(line()).object(), QJsonDocument::fromJson(R"({"Folder":"/","Words":["window","19"]})").object());
+        QCOMPARE(QJsonDocument::fromJson(line()).object(), QJsonDocument::fromJson(R"({"Folder":"/","Words":["window","23"]})").object());
         const QByteArray here = line();
         QVERIFY2(here.startsWith(R"({"do":"here","screen":[)"), here);
         QVERIFY(p.isOpen());
@@ -65,14 +65,16 @@ private slots:
     {
         Player p;
         open(p);
-        QSignalSpy opened(&p, &Player::opened), read(&p, &Player::profileRead), heard(&p, &Player::heard), covers(&p, &Player::coverCame);
+        QSignalSpy opened(&p, &Player::opened), read(&p, &Player::profileRead), heard(&p, &Player::heard), struck(&p, &Player::struck), covers(&p, &Player::coverCame);
         const auto told = lines("told.jsonl");
         QSignalSpy ended(&p, &Player::ended), said(&p, &Player::said);
         QStringList offers;
         connect(&p, &Player::offerChanged, &p, [&] { offers << p.offer().text + (p.offer().busy ? "…" : ""); });
         QStringList front;
         connect(&p, &Player::wantedInFront, &p, [&](const QString &token) { front << token; });
-        QCOMPARE(told.size(), 22);
+        QCOMPARE(told.size(), 23);
+        QStringList changes;
+        connect(&p, &Player::changed, &p, [&](const Player::Change &c) { changes << c.id + " " + c.text + (c.undo ? " undo" : "") + (c.there ? " there" : ""); });
         const QByteArray all = told.join('\n') + '\n';
         for (qsizetype i = 0; i < all.size(); i += 7) { // in pieces, also through the middle of a letter
             tell(all.mid(i, 7));
@@ -90,6 +92,7 @@ private slots:
         QCOMPARE(p.song("soundcloud:1").length, 200.);
         QVERIFY(p.song("soundcloud:1").liked && !p.song("file:///a%20b.mp3").liked);
         QCOMPARE(p.song("unknown").title, "");
+        QCOMPARE(changes, QStringList{"l1 In “Evening” now undo there"});
         QCOMPARE(p.queue().size(), 3);
         QCOMPARE(p.queue()[2].id, 18446744073709551ULL);
         QCOMPARE(p.at(), 1);
@@ -102,6 +105,7 @@ private slots:
         QCOMPARE(p.lists()[1].id, "l1");
         QCOMPARE(p.lists()[1].title, "Evening");
         QCOMPARE(p.lists()[1].keys.size(), 2);
+        QVERIFY(p.lists()[1].own && p.lists()[1].since == 1798160400 && p.nowCalled("l0") == "l1" && p.nowCalled("l1") == "l1");
         const auto &n = p.now();
         QVERIFY(n.playing && !n.waiting && n.even && n.shuffle && n.autoplay);
         QCOMPARE(n.length, 200.);
@@ -126,7 +130,6 @@ private slots:
         QCOMPARE(p.foundList("list:l2")->by, "Ana");
         QCOMPARE(p.foundList("list:l2")->count, 7);
         QVERIFY(!p.foundList("soundcloud:1"));
-        QCOMPARE(p.from(), "Evening");
         QCOMPARE(p.lists().size(), 2);
         QCOMPARE(p.lists()[0].title, "Played");
         QCOMPARE(p.lists()[0].keys.size(), 2);
@@ -209,6 +212,14 @@ private slots:
         QCOMPARE(read.at(0).at(0).toString(), "somebody: 2 likes");
         QVERIFY(read.at(0).at(1).toBool());
         QCOMPARE(heard.at(1).at(2).toFloat(), .75f);
+        QCOMPARE(struck.count(), 2);
+        QCOMPARE(struck.at(0).at(0).toDouble(), .085);
+        QCOMPARE(struck.at(1).at(1).toFloat(), -.5f);
+        QCOMPARE(p.drop().to, -1.25);
+        QCOMPARE(p.drop().hard, .8f);
+        tell("{\"levels\":[[1,1,1]]}\n");
+        QTRY_COMPARE(heard.count(), 3);
+        QCOMPARE(p.drop().hard, 0.f);
     }
 
     void asksAll()
@@ -224,6 +235,7 @@ private slots:
         p.setAutoplay(true);
         p.setRepeat("all");
         p.add({"soundcloud:4"});
+        p.point({"soundcloud:5", "soundcloud:4"});
         p.playNow("soundcloud:5");
         p.next();
         p.previous();
@@ -251,6 +263,14 @@ private slots:
         p.openList("l2");
         p.keepList("l2", true);
         p.keepList("l2", false);
+        p.makeList("a \"list\"", {"soundcloud:1", "soundcloud:2"});
+        p.putIn("own:1", {"soundcloud:3"});
+        p.putIn("own:1", {"soundcloud:3"}, true);
+        p.renameList("own:1", "夜");
+        p.takeOut("own:1", 2, "soundcloud:3");
+        p.shift("own:1", 2, "soundcloud:3", 0);
+        p.discard("own:1");
+        p.undo();
         for (const char *name : {"WAYLAND_DISPLAY", "XAUTHORITY", "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP", "DESKTOP_SESSION"})
             qunsetenv(name);
         qputenv("DISPLAY", ":7");
@@ -286,7 +306,7 @@ private slots:
         QCOMPARE(p.cover("soundcloud:2"), "");
         QCOMPARE(p.cover("soundcloud:1"), "");
         const auto asked = lines("asked.jsonl");
-        QCOMPARE(asked.size(), 65);
+        QCOMPARE(asked.size(), 74);
         for (const QByteArray &want : asked)
             QCOMPARE(line(), want);
     }

@@ -8,6 +8,8 @@ import (
 // Writer writes files beside the player, each time only the newest of what
 // waits. What could not be written is tried again with the next write.
 type Writer struct {
+	Changed func() // called when writing begins to fail, and when it no longer does; set before the first Save
+
 	log    *slog.Logger
 	one    sync.Mutex // one write at a time, so that nothing older comes last
 	mu     sync.Mutex
@@ -73,8 +75,12 @@ func (w *Writer) write() {
 		w.mu.Unlock()
 	}
 	w.mu.Lock()
+	changed := (failed == nil) != (w.failed == nil)
 	w.failed = failed
 	w.mu.Unlock()
+	if changed && w.Changed != nil {
+		w.Changed()
+	}
 }
 
 // Err is why the last write failed, nil if it didn't.

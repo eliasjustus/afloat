@@ -311,7 +311,10 @@ func TestDoesntConnect(t *testing.T) {
 	if n := plain.told(); len(n) != 0 {
 		t.Errorf("it was asked %v", n)
 	}
-	c.secret("t=")
+	c.secret()
+	if strings.Contains(c.said.String(), "t=") {
+		t.Error("request token parameter in log")
+	}
 }
 
 // secret fails where the log or a text holds what opens the server.
@@ -536,7 +539,7 @@ func TestAnotherServerThere(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := made()
-			s := serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { f.ServeHTTP(w, r) }), true)
+			s := serve(t, f, true)
 			a := client(t, s)
 			if err := a.connect(s.URL, false); err != nil {
 				t.Fatal(err)
@@ -614,7 +617,7 @@ func fetch(t *testing.T, address, span string) (int, []byte, error) {
 // A server that refuses every song without saying why isn't another one for it.
 func TestServerRefusesWithoutAReason(t *testing.T) {
 	f := made()
-	s := serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { f.ServeHTTP(w, r) }), true)
+	s := serve(t, f, true)
 	a := client(t, s)
 	if err := a.connect(s.URL, false); err != nil {
 		t.Fatal(err)
@@ -881,5 +884,279 @@ func TestStrangeAnswers(t *testing.T) {
 	f.mu.Unlock()
 	if _, err := c.Search(ctx, "x"); !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("%v", err)
+	}
+}
+
+// What stands before the server (a proxy, a guard against too many tries, or a
+// device that has the server's address in another network) answers once with a
+// page of its own. The server itself never refused the sign-in, and is asked
+// again.
+func TestOnePageFromSomebodyElse(t *testing.T) {
+	for _, status := range []int{http.StatusForbidden, http.StatusUnauthorized, http.StatusBadGateway} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			f := made()
+			s := serve(t, f, true)
+			c := client(t, s)
+			if err := c.connect(s.URL, false); err != nil {
+				t.Fatal(err)
+			}
+			f.mu.Lock()
+			f.answer = func(w http.ResponseWriter, _ *http.Request) bool {
+				w.Header().Set("Content-Type", "text/html")
+				w.WriteHeader(status)
+				io.WriteString(w, "<html><title>"+http.StatusText(status)+"</title></html>")
+				return true
+			}
+			f.mu.Unlock()
+			_, err := c.Search(context.Background(), "harbour")
+			t.Logf("then: %v", err)
+			f.mu.Lock()
+			f.answer = nil // it was a moment
+			f.mu.Unlock()
+			f.told()
+			got, err := c.Search(context.Background(), "harbour")
+			if err != nil || len(got) != 2 {
+				t.Errorf("the server is there again and takes the sign-in, but: %v (asked %d times)", err, len(f.told()))
+			}
+			again, _ := Open(c.file, c.log)
+			if _, _, why := again.State(); why != "" {
+				t.Errorf("after a restart: %q", why)
+			}
+		})
+	}
+}
+
+func TestSuccessfulJSONIsNotMedia(t *testing.T) {
+	f := made()
+	s := serve(t, f, true)
+	c := client(t, s)
+	if err := c.connect(s.URL, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, media := range []string{"application/json", "application/problem+json", "text/csv", "application/problem+xml", "application/pdf", "application/javascript", "empty"} {
+		f.mu.Lock()
+		f.answer = func(w http.ResponseWriter, _ *http.Request) bool {
+			if media == "empty" {
+				w.WriteHeader(http.StatusNoContent)
+				return true
+			}
+			w.Header().Set("Content-Type", media)
+			io.WriteString(w, `{"subsonic-response":{"status":"ok"}}`)
+			return true
+		}
+		f.mu.Unlock()
+		for _, kind := range []string{"song", "cover"} {
+			resp, err := c.raw(t.Context(), address(c.now.Number, kind, "1a"), "")
+			if resp != nil || err != errOdd {
+				t.Errorf("%s %s: got response %v, error %v", kind, media, resp != nil, err)
+			}
+		}
+	}
+}
+
+// A reply can be the last one received before a different server connects.
+// Its playlist identifiers must never go to that second server.
+type onPlaylists func()
+
+func (f onPlaylists) Write(b []byte) (int, error) {
+	if bytes.Contains(b, []byte("asked=getPlaylists ")) {
+		f()
+	}
+	return len(b), nil
+}
+
+func TestSwitchDuringPlaylistRead(t *testing.T) {
+	a, b := made(), made()
+	first, second := serve(t, a, true), serve(t, b, true)
+	c := client(t, first, second)
+	if err := c.connect(first.URL, false); err != nil {
+		t.Fatal(err)
+	}
+	old := c.now
+	c.log = slog.New(slog.NewTextHandler(onPlaylists(func() {
+		if err := c.connect(second.URL, false); err != nil {
+			t.Fatal(err)
+		}
+	}), nil))
+	parts, _, _ := c.Library(t.Context())
+	if c.now == old {
+		t.Fatal("did not switch during read")
+	}
+	if got := b.told(); !slices.Equal(got, []string{"ping"}) || len(parts) > 0 {
+		t.Errorf("other server was asked %q, returned %d old parts", got, len(parts))
+	}
+	c.learned(old, "stream", errSignIn)
+	if err := c.Leave(); err != nil {
+		t.Fatal(err)
+	}
+	c.learned(old, "stream", errSignIn)
+	if again, err := Open(c.file, c.log); err != nil || c.Connected() || again.Connected() {
+		t.Errorf("disconnect did not stick: %v", err)
+	}
+}
+
+func TestFailedLeaveKeepsConnection(t *testing.T) {
+	s := serve(t, made(), true)
+	c := client(t, s)
+	if err := c.connect(s.URL, false); err != nil {
+		t.Fatal(err)
+	}
+	left := filepath.Join(filepath.Dir(c.file), ".server.json.interrupted.tmp")
+	if err := os.Mkdir(left, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(left, "still here"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Leave(); err == nil {
+		t.Fatal("did not report an incomplete deletion")
+	}
+	if again, err := Open(c.file, c.log); err != nil || !c.Connected() || !again.Connected() {
+		t.Errorf("failure lost the saved connection: %v", err)
+	}
+}
+
+// A directory sync can fail after the file has already been replaced.
+func TestConnectionPublishedAfterRename(t *testing.T) {
+	a, b := serve(t, made(), true), serve(t, made(), true)
+	c := client(t, a, b)
+	if err := c.connect(a.URL, false); err != nil {
+		t.Fatal(err)
+	}
+	c.write = func(file string, raw []byte) error {
+		if err := os.WriteFile(file, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return errors.New("directory sync failed")
+	}
+	err := c.connect(b.URL, false)
+	again, openErr := Open(c.file, c.log)
+	live, _, _ := c.State()
+	saved, _, _ := again.State()
+	if openErr != nil || live != saved || live != b.URL || err != nil {
+		t.Errorf("live %q saved %q connect %v open %v", live, saved, err, openErr)
+	}
+}
+
+func TestRefusalWhenWriteFails(t *testing.T) {
+	f := made()
+	s := serve(t, f, true)
+	c := client(t, s)
+	if err := c.connect(s.URL, false); err != nil {
+		t.Fatal(err)
+	}
+	c.write = func(string, []byte) error { return errors.New("no space") }
+	f.mu.Lock()
+	f.answer = func(w http.ResponseWriter, _ *http.Request) bool {
+		io.WriteString(w, `{"subsonic-response":{"status":"failed","error":{"code":40}}}`)
+		return true
+	}
+	f.mu.Unlock()
+	if _, err := c.Search(t.Context(), "x"); !errors.Is(err, errSignIn) {
+		t.Fatal(err)
+	}
+	again, err := Open(c.file, c.log)
+	if _, _, why := again.State(); err != nil || (why == "" && again.Connected()) {
+		t.Fatalf("restart would try refused sign-in again: %v", err)
+	}
+}
+
+func TestRefusalInReadOnlyFolder(t *testing.T) {
+	for _, fileWritable := range []bool{true, false} {
+		s := serve(t, made(), true)
+		c := client(t, s)
+		if err := c.connect(s.URL, false); err != nil {
+			t.Fatal(err)
+		}
+		dir := filepath.Dir(c.file)
+		defer os.Chmod(dir, 0700)
+		if !fileWritable {
+			if err := os.Chmod(c.file, 0400); err != nil {
+				t.Fatal(err)
+			}
+			defer os.Chmod(c.file, 0600)
+		}
+		if err := os.Chmod(dir, 0500); err != nil {
+			t.Fatal(err)
+		}
+		if f, err := os.CreateTemp(dir, "writable"); err == nil {
+			f.Close()
+			os.Remove(f.Name())
+			t.Skip("folder permissions not enforced")
+		}
+		c.learned(c.now, "search3", errSignIn)
+		_, _, trouble := c.State()
+		if fileWritable {
+			again, err := Open(c.file, c.log)
+			if _, _, why := again.State(); err != nil || why == "" {
+				t.Errorf("refusal lost: %v", err)
+			}
+		} else if !strings.Contains(trouble, "retry after restart") {
+			t.Errorf("no warning about the unsaved refusal: %q", trouble)
+		}
+	}
+}
+
+// A connection that broke off and goes on: the song came whole, so nothing is
+// wrong at its end.
+func TestMendedConnectionIsNoFailure(t *testing.T) {
+	again = time.Millisecond
+	f := made()
+	s := serve(t, f, true)
+	c := client(t, s)
+	if err := c.connect(s.URL, false); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := c.Search(context.Background(), "night")
+	r, err := c.Relay()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	a, failed, err := r.Lend(t.Context(), got[0].Address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.cutAfter = 70001
+	f.mu.Unlock()
+	if _, b, err := fetch(t, a, ""); err != nil || !bytes.Equal(b, f.sound) || failed() != nil {
+		t.Errorf("%d of %d bytes, %v, and it says: %v", len(b), len(f.sound), err, failed())
+	}
+}
+
+// One playlist that is larger than is read doesn't hide the others, and says
+// so itself.
+func TestOnePlaylistTooLong(t *testing.T) {
+	f := made()
+	f.lists["long"] = []string{"3"}
+	s := serve(t, f, true)
+	c := client(t, s)
+	if err := c.connect(s.URL, false); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.answer = func(w http.ResponseWriter, r *http.Request) bool {
+		if !strings.Contains(r.URL.Path, "getPlaylist") || r.URL.Query().Get("id") != "long" {
+			return false
+		}
+		io.WriteString(w, `{"subsonic-response":{"status":"ok","version":"1.16.1","playlist":{"id":"long","name":"Everything","entry":[{"id":"s"}`)
+		one := `,{"id":"s","title":"` + strings.Repeat("x", 1<<20) + `"}`
+		for range answerLimit>>20 + 1 {
+			io.WriteString(w, one)
+		}
+		io.WriteString(w, `]}}}`)
+		return true
+	}
+	f.mu.Unlock()
+	parts, _, err := c.Library(context.Background())
+	said := map[string]int{}
+	for _, p := range parts {
+		for _, l := range p.Lists {
+			said[l.Title] = len(l.Songs)
+		}
+	}
+	if n, there := said["x (too long for Afloat)"]; err != nil || len(said) != 2 || said["Evening"] != 2 || !there || n != 0 {
+		t.Errorf("%v, %v", said, err)
 	}
 }

@@ -151,6 +151,10 @@ func signs(about []byte) []byte { return slices.Concat([]byte(first+"\n"), about
 // site is a name of a site that is read as it is, in any sentence.
 var site = regexp.MustCompile(`^[a-zA-Z0-9.-]{1,60}(:[0-9]{1,5})?$`)
 
+func sourceID(id library.Source) bool {
+	return id == library.SoundCloud || id == library.YouTube || library.Outside(id) && id != library.Server && id != "lock"
+}
+
 func (a About) sound() bool {
 	if a.From != "" {
 		u, err := url.Parse(a.From)
@@ -158,8 +162,7 @@ func (a About) sound() bool {
 			return false
 		}
 	}
-	id := a.ID == library.SoundCloud || a.ID == library.YouTube || library.Outside(a.ID) && a.ID != library.Server && a.ID != "lock" // a file of the shelf's
-	return id && numbers(a.Version) != nil && a.Line > 0 && a.Size > 0 && a.Size <= fileLimit && len(a.Sum) == 64
+	return sourceID(a.ID) && numbers(a.Version) != nil && a.Line > 0 && a.Size > 0 && a.Size <= fileLimit && len(a.Sum) == 64
 }
 
 // Make puts program into a file as somebody who gives out a source does, and

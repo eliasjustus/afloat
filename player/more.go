@@ -378,10 +378,7 @@ func (p *Player) noMore(r *refill) {
 		if classify(r.err) == limited {
 			p.quiet = time.Now().Add(quietFor)
 		}
-		p.cancelRefill()
-		if p.waiting {
-			p.finishRefill()
-		}
+		fallthrough
 	default:
 		p.cancelRefill()
 		if p.waiting {

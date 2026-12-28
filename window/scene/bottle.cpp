@@ -38,6 +38,14 @@ std::pair<float, float> swell(float x, double t)
 }
 bool passed(float was, float is, float at) { return (was < at) != (is < at); }
 bool meet(const Box &a, const Box &b) { return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h; }
+int lineAt(const std::vector<std::pair<qsizetype, qsizetype>> &lines, int caret)
+{
+    int on = 0;
+    while (on + 1 < int(lines.size()) && lines[size_t(on + 1)].first <= caret)
+        ++on;
+    return on;
+}
+
 Face byHand(float size) { return {Face::Serif, size, 400, true, .004}; }
 
 } // namespace
@@ -136,8 +144,6 @@ void Bottle::swims(float dt, float pull, float calm)
 
 void Bottle::floatBy(Afloat::Kind kind)
 {
-    if (is_.phase != Afloat::Away)
-        return;
     on_.wake();
     is_.kind = kind;
     is_.phase = Afloat::Floats;
@@ -216,10 +222,8 @@ void Bottle::stow()
 // them again later, wherever one is by then.
 void Bottle::settleComposed()
 {
-    if (!is_.composing.isEmpty()) {
-        look();
+    if (!is_.composing.isEmpty()) // settle on the paper in view: another window's words mustn't go along unseen
         add(std::exchange(is_.composing, {}));
-    }
     if (place_ == Place::Home) // else the next page has begun already
         on_.drop();
 }
@@ -228,8 +232,9 @@ void Bottle::settleComposed()
 void Bottle::look()
 {
     looked_ = time_;
+    const auto news = draft_.news();
     const bool safe = draft_.safe();
-    if (const auto news = draft_.news()) {
+    if (news) {
         if (safe && *news != is_.own())
             replace(*news);
         else if (!safe && !news->isEmpty() && *news != is_.own())
@@ -365,9 +370,9 @@ void Bottle::advance(double dt)
     pose();
 }
 
-void Bottle::paint() { glass_.paint(world_, bottle_, on_.ink_, on_.colour_, l_.s, time_); }
+void Bottle::paint() { glass_.paint(world_, bottle_, on_.colour_, l_.s, time_); }
 
-void Bottle::paintPaper() { glass_.paint(world_, sheet_, on_.ink_, on_.colour_, l_.s); }
+void Bottle::paintPaper() { glass_.paint(world_, sheet_, on_.colour_, l_.s); }
 
 void Bottle::drift(double seconds)
 {
@@ -397,7 +402,7 @@ void Bottle::drift(double seconds)
     is_.t += dt;
     // A hand that goes over its neck takes it along, one that rests there holds it.
     const float handed = inside_ ? 1 : 0, hx = std::clamp((px_ - is_.handX) / dt / is_.along, -12.f, 12.f);
-    is_.handX = px_, is_.handY = py_;
+    is_.handX = px_;
     if (handed > 0 && !still && dt > 0 && std::abs(px_ - is_.x) < .16f * is_.along && py_ > is_.y - .55f * is_.along && py_ < is_.line && is_.water < .5f)
         is_.va += (std::clamp(hx, -3.f, 3.f) - is_.va) * toward(dt, 5);
     const Box p = page();
@@ -474,7 +479,7 @@ void Bottle::drift(double seconds)
             is_.phase = Afloat::Writes;
             is_.since = time_;
         }
-        if (is_.phase == Afloat::Rolls && (is_.u -= still ? 9 : dt * 1.15f) <= 0) {
+        if (is_.phase == Afloat::Rolls && (is_.u -= still ? 9 : dt * (place_ == Place::Home ? 1.15f : 4)) <= 0) { // out of the way of whoever has gone on
             is_.u = 0;
             is_.phase = Afloat::Leaves;
             is_.t = is_.air = 0;
@@ -531,9 +536,8 @@ void Bottle::drift(double seconds)
 }
 
 // What the paper's lines come to in this room: where each begins.
-std::vector<std::pair<qsizetype, qsizetype>> Bottle::written(float size, float room) const
+std::vector<std::pair<qsizetype, qsizetype>> Bottle::written(const QString &text, float size, float room)
 {
-    const QString text = is_.text.left(is_.caret) + is_.composing + is_.text.mid(is_.caret);
     static thread_local struct { QString text; float size = 0, room = 0; std::vector<std::pair<qsizetype, qsizetype>> all; } last; // a long text is measured once, not in every picture
     if (!last.all.empty() && last.text == text && last.size == size && last.room == room)
         return last.all;
@@ -548,6 +552,8 @@ std::vector<std::pair<qsizetype, qsizetype>> Bottle::written(float size, float r
             if (n >= near)
                 n = broken(rest, byHand(size), room);
             n = rest.isEmpty() ? 0 : std::max<qsizetype>(1, n);
+            if (n < rest.size() && rest[n].isLowSurrogate())
+                ++n;
             all.push_back({at, n});
             at += n;
             if (!n)
@@ -687,13 +693,10 @@ void Bottle::arrangePage(const Box &p)
     bool adds = is_.kind == Afloat::Wrong && !is_.named && !told.name.isEmpty();
     const bool above = adds && wide("Send it on", {Face::Serif, 20 * s, 600, false, .01}) + wide("Not now", {Face::Serif, 18 * s, 600, false, .01}) + 68 * s + its >= room;
     adds = adds && !(above && small - 38 * s - y < 2 * high);
-    const auto lines = written(size, room);
     const QString text = is_.text.left(is_.caret) + is_.composing + is_.text.mid(is_.caret);
+    const auto lines = written(text, size, room);
     const int caret = is_.caret + int(is_.composing.size()), most = std::max(1, int((small - (adds && above ? 24 * s : 0) - 14 * s - y) / high));
-    int on = 0;
-    for (int i = 0; i < int(lines.size()); ++i)
-        if (lines[size_t(i)].first <= caret)
-            on = i;
+    const int on = lineAt(lines, caret);
     const int from = std::clamp(on - most + 1, 0, std::max(0, int(lines.size()) - most));
     for (int i = from; i < std::min(int(lines.size()), from + most); ++i) {
         const auto [at, n] = lines[size_t(i)];
@@ -724,7 +727,7 @@ void Bottle::arrangePage(const Box &p)
         }
     } else if (!(is_.text + is_.composing).trimmed().isEmpty())
         next = offers(16, "Send it on", 20 * s, x, foot, 10);
-    next = offers(17, "Not now", 18 * s, next, foot, 11);
+    offers(17, "Not now", 18 * s, next, foot, 11);
     if (adds) {
         const float left = above ? x : x + room - its, high_ = above ? small - 24 * s : foot;
         Want &w = put(15, add, little, left, high_, room, 1, true);
@@ -893,15 +896,15 @@ bool Bottle::key(int k, const QString &text)
     case Qt::Key_Down:
     case Qt::Key_Home:
     case Qt::Key_End: {
-        const auto lines = written(20 * l_.s, page().w - 68 * l_.s);
-        int on = 0;
-        for (int i = 0; i < int(lines.size()); ++i)
-            if (lines[size_t(i)].first <= is_.caret)
-                on = i;
+        // The caret moves in the draft. What is still being composed moves with it.
+        const auto lines = written(is_.text, 20 * l_.s, page().w - 68 * l_.s);
+        const int on = lineAt(lines, is_.caret);
         const int column = is_.caret - int(lines[size_t(on)].first), to = std::clamp(on + (k == Qt::Key_Up ? -1 : k == Qt::Key_Down ? 1 : 0), 0, int(lines.size()) - 1);
         const auto [at, n] = lines[size_t(to)];
         const int end = int(at + n) - (to + 1 < int(lines.size()) && lines[size_t(to) + 1].first == at + n ? 1 : 0); // else it stands on the next line
         is_.caret = k == Qt::Key_Home ? int(at) : k == Qt::Key_End ? end : std::min(int(at) + column, end);
+        if (is_.caret > 0 && is_.text[is_.caret - 1].isHighSurrogate())
+            --is_.caret;
         return true;
     }
     }

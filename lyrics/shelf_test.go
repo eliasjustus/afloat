@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -29,7 +30,10 @@ func TestShelf(t *testing.T) {
 	if f, ok := s.Get("a:3"); !ok || f.Kind != None {
 		t.Error("it isn't known that there are none")
 	}
-	s.Write(file(s.Found, "a:3", ".json"), []byte(`{"kind":0,"when":"`+time.Now().Add(-15*24*time.Hour).Format(time.RFC3339)+`"}`))
+	expired := fmt.Sprintf(`{"kind":0,"when":%q,"way":%d}`, time.Now().Add(-15*24*time.Hour).Format(time.RFC3339), way)
+	if err := s.Write(file(s.Found, "a:3", ".json"), []byte(expired)); err != nil {
+		t.Fatal(err)
+	}
 	if _, ok := s.Get("a:3"); ok {
 		t.Error("it is never asked again")
 	}
@@ -39,7 +43,12 @@ func TestShelf(t *testing.T) {
 		os.WriteFile(dir+"/"+name, []byte(text), 0o600)
 		return dir + "/" + name
 	}
-	for name, text := range map[string]string{"none": "Hello", "bad": "[00:01.00]\xff", "much": "[00:01.00]" + string(make([]byte, mostText))} {
+	const stamp = "[00:01.00]"
+	full := stamp + strings.Repeat("a", mostText-len(stamp))
+	if _, err := s.Take("a:1", put("full", full)); err != nil {
+		t.Fatal(err)
+	}
+	for name, text := range map[string]string{"none": "Hello", "bad": "[00:01.00]\xff\x00", "much": full + "a"} {
 		if _, err := s.Take("a:1", put(name, text)); err != ErrNotTimed {
 			t.Errorf("%s: %v", name, err)
 		}
@@ -93,5 +102,43 @@ func TestOlderMissesAreAskedAgain(t *testing.T) {
 	s.Keep("miss", Found{})
 	if f, ok := s.Get("miss"); !ok || f.Kind != None {
 		t.Error("a miss is asked for each time")
+	}
+}
+
+// Words come from other programs, which write files in their own ways.
+func TestWordsOfOtherPrograms(t *testing.T) {
+	wide := func(low, high int) string {
+		b := []byte{0, 0}
+		b[low], b[high] = 0xff, 0xfe
+		for _, c := range "[00:01.00]Schön\r\n" {
+			two := []byte{0, 0}
+			two[low], two[high] = byte(c), byte(c>>8)
+			b = append(b, two...)
+		}
+		return string(b)
+	}
+	s, dir := shelf(t), t.TempDir()
+	for name, text := range map[string]string{"UTF-8": "[00:01.00]Schön", "UTF-8 with a mark": "\ufeff[00:01.00]Schön",
+		"UTF-16": wide(0, 1), "UTF-16, the other way": wide(1, 0), "Windows": "[00:01.00]Sch\xf6n"} {
+		os.WriteFile(dir+"/words.lrc", []byte(text), 0o600)
+		s.Take("a:1", dir+"/words.lrc")
+		f, _ := s.Get("a:1")
+		if l := Lines(f.Text); len(l) != 1 || l[0] != (Line{time.Second, "Schön"}) {
+			t.Errorf("%s: %v", name, l)
+		}
+		s = shelf(t)
+	}
+	os.WriteFile(dir+"/words.lrc", []byte("[ti:x]\n[00:01.00]\xcf\xf0\xe8\xe2\xe5\xf2"), 0o600) // Привет, as Windows once wrote it
+	if _, err := s.Take("a:1", dir+"/words.lrc"); err != ErrWriting {
+		t.Errorf("letters that can't be read: %v", err)
+	}
+}
+
+// What was kept as words with times and has none is looked for again.
+func TestKeptWithoutTimes(t *testing.T) {
+	s := shelf(t)
+	s.Keep("a:1", Found{Kind: Timed, Text: "[ar:One]\nla la"})
+	if f, ok := s.Get("a:1"); ok {
+		t.Errorf("%+v", f)
 	}
 }

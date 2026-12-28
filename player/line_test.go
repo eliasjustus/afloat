@@ -27,9 +27,10 @@ func TestWhatTheWindowIsTold(t *testing.T) {
 		{Songs: []toldSong{{one, "Größe / 大きさ \"x\"", "Someone", 200, true, "slowed", false, "soundcloud:@someone", true, "not found"}, {Key: file, Title: "A", Preview: true}}},
 		{Queue: &toldQueue{1, []uint64{1, 2, 18446744073709551}, []library.Key{one, file, one}, []library.Why{library.Chosen, library.Added, library.Similar}, "Evening", one, true, &left}},
 		{Likes: &[]library.Key{one}},
-		{Lists: &[]toldList{{"l1", "Evening", []library.Key{one, file}, true}}},
+		{Lists: &[]toldList{{"l1", "Evening", []library.Key{one, file}, true, true, 1798160400, "l0"}}},
+		{Changed: &toldChange{"l1", "In “Evening” now", true, true}},
 		{Played: &[]library.Key{file, one}, Opened: &toldOpened{"l2", "Night", []library.Key{one}, true, "a note"}},
-		{Now: &toldNow{true, false, 12.5, 200, "a note", 110, true, true, true, "all", true, "ana", true, "Rock", "on", true, true}},
+		{Now: &toldNow{true, false, 12.5, 200, "a note", 110, true, true, true, "all", true, "ana", true, "Rock", "on", true, false, true}},
 		{Sounds: []string{"Flat", "Rock"}, Said: "a word"},
 		{Self: &toldSelf{"1.0", "1.0, the newest on 24 Dec 2026", "on", "example.org", "1.1", true, "a.example b.example"}},
 		{Found: &toldFound{"one", []library.Key{"list:l2", one}, []toldSet{{"list:l2", "l2", "Night", "Ana", 7, true}}, true, true, "a note", "someone"}},
@@ -37,7 +38,7 @@ func TestWhatTheWindowIsTold(t *testing.T) {
 		{Words: &toldWords{one, []toldLine{{1.5, "first"}, {-1, "second"}}, "a note", "lrclib.net"}},
 		{Wave: &toldWave{one, []float64{0, .25, 1}}},
 		{Cover: &toldCover{one, "/covers/1.jpg"}, Read: &toldRead{"somebody: 2 likes", true}},
-		{Levels: [][3]float64{{.1, .2, .3}, {0, 1, .75}}},
+		{Levels: [][3]float64{{.1, .2, .3}, {0, 1, .75}}, Strokes: [][2]float64{{.085, .8}, {-.01, -.5}}, Drop: &[2]float64{-1.25, .8}},
 		{Account: &toldAccount{"Ana", true, "other", "Ben", "a note"}, Reading: &toldReading{"playlists", 3, 12}},
 		{Sources: &[]toldSource{{ID: library.File, Name: "Your music", On: true, Fixed: true, Folder: "/a b", Chosen: true, Songs: 1204},
 			{ID: library.SoundCloud, Name: "SoundCloud", On: true, Asked: true, Who: "ana", Trouble: "a note"}, {ID: library.YouTube, Name: "YouTube", Tool: toldTool{"yt-dlp", "2027.01.05", true, true}, AddOn: toldAddOn{true, true, true, true, "adding", "a note", "example.org"}},
@@ -85,7 +86,7 @@ func TestWhatTheWindowAsks(t *testing.T) {
 			}
 		}
 		time.Sleep(time.Second)
-		if n != 65 || v.over {
+		if n != 74 || v.over {
 			t.Fatalf("%d asks, over %v", n, v.over)
 		}
 		q := v.queue

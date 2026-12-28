@@ -6,7 +6,7 @@ import (
 )
 
 // TestAutoplayIsRuleFour: with autoplay on, a queue that runs out asks for a
-// refill (after repeat one and repeat all), for a natural end, n and a
+// refill (after repeat one and repeat all), for a natural end, Next and a
 // failure alike; Continue then moves to the first new track.
 func TestAutoplayIsRuleFour(t *testing.T) {
 	for name, op := range map[string]func(q *Queue) Outcome{

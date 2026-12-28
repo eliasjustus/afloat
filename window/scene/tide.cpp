@@ -43,7 +43,7 @@ void Tide::advance(float dt, const Pull &p, const world::River &river)
         reach[i] = std::exp(-d * d / (lies_ ? .9f : .62f));
         const float along = s * p.cover / river.cell, over = parts_[i].at * p.cover / river.cell; // what the river does there
         const int c = std::clamp(int((lies_ ? along : over) + .5f), 0, river.columns - 1), r = std::clamp(int((lies_ ? over : along) + .5f), 0, river.rows - 1);
-        flow[i] = std::clamp((lies_ ? river.vy : river.vx)[size_t(r * river.columns + c)], -1.f, 1.f);
+        flow[i] = std::clamp((lies_ ? river.vy : river.vx)[size_t(r * river.columns + c)] * river.cover() * per, -1.f, 1.f);
     }
     const float c2 = std::pow(std::min(1.05f, .8f * dx / step), 2.f) / (dx * dx); // how fast one part tells the next
     due_ = std::min(due_ + dt, .1f);

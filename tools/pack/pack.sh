@@ -3,34 +3,14 @@
 # KEY is the public one that newer versions and the add-ons are signed with, ADDRESS the folder that has them. Without them it never looks
 # for newer ones and has SoundCloud and YouTube in itself: only for trying it.
 set -eu
-fail() { printf 'pack: %s\n' "$*" >&2; exit 1; }
-version=${1-}
-printf '%s' "$version" | grep -qxE '(0|[1-9][0-9]{0,3})(\.(0|[1-9][0-9]{0,3})){1,2}' || fail "usage: sh tools/pack/pack.sh 0.1 [KEY ADDRESS]"
-key=${2-} from=${3-}
-if [ -n "$key$from" ]; then
-	printf '%s' "$key" | grep -qxE '[A-Za-z0-9+/]{43}=' || fail "that is no public key."
-	printf '%s' "$from" | grep -qxE '(https://[A-Za-z0-9.-]+|http://127\.0\.0\.1:[0-9]+)/([A-Za-z0-9._~/-]*/)?' || fail "the address has to begin with https:// and end with a slash."
-fi
 repo=$(cd "$(dirname "$0")/../.." && pwd -P)
 cd "$repo"
-[ -z "$(git status --porcelain)" ] || fail "there are changes that aren't committed."
-PATH=$PATH:/usr/lib/go-1.26/bin
-for tool in bwrap curl go gpgv; do command -v $tool >/dev/null || fail "$tool is needed."; done
+. ./tools/pack/common.sh
+pack_inputs tools/pack/pack.sh "$@"
+for tool in bwrap curl go; do command -v $tool >/dev/null || fail "$tool is needed."; done
 work=$repo/tmp/pack
 mkdir -p "$work/get" "$work/out"
-
-# get FILE SHA256 ADDRESS [HEADER]
-get() {
-	if [ ! -f "$work/get/$1" ] || ! printf '%s  %s\n' "$2" "$work/get/$1" | sha256sum -c --status; then
-		curl -fsSL --proto '=https' ${4:+-H "$4"} -o "$work/get/$1.part" "$3"
-		printf '%s  %s\n' "$2" "$work/get/$1.part" | sha256sum -c --status || fail "$1 isn't what it should be."
-		mv "$work/get/$1.part" "$work/get/$1"
-	fi
-}
-ffmpeg=8.0.3
-get "ffmpeg-$ffmpeg.tar.xz" 6136812ea6d4e68bdba27e33c2a94382711cdf4f8602ffef056ff792bd6f9818 "https://ffmpeg.org/releases/ffmpeg-$ffmpeg.tar.xz"
-get plex-6.1.1.zip ba04ca9b46686a2ebb305576a77897b61c88ba0c85237ab4a1e0581d01be9cd4 https://github.com/IBM/plex/releases/download/v6.1.1/TrueType.zip
-get plex-licence.txt 7e6b2818edbd8f6a01ae80641cc8f16a51080d08fb4e532be3a0b6f74adb07da https://raw.githubusercontent.com/IBM/plex/v6.1.1/LICENSE.txt
+get_common
 
 # Debian 12 as Debian gives it to Docker, 18 December 2026. All else comes with apt, which checks Debian's signatures.
 debian=4f533ded413922a274cb1da49863b31e97ccade8007d1238b7644a7534bc3200
@@ -50,7 +30,7 @@ box() { # network or -, then the command
 rm -rf "$work/source"
 mkdir "$work/source"
 git archive HEAD | tar -xf - -C "$work/source"
-packages="g++ cmake ninja-build make nasm pkg-config patchelf xz-utils zlib1g-dev libasound2-dev libgles-dev libegl-dev qt6-base-dev qt6-wayland fonts-inter unzip"
+packages="g++ cmake ninja-build make nasm pkg-config patchelf xz-utils zlib1g-dev libasound2-dev libgles-dev libegl-dev qt6-base-dev qt6-wayland icu-devtools fonts-inter unzip"
 # shellcheck disable=SC2086
 if [ ! -f "$work/box/made" ]; then
 	token=$(curl -fsS --proto '=https' 'https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/debian:pull' | sed -E 's/.*"token": ?"([^"]+)".*/\1/')
@@ -71,7 +51,7 @@ else # its repairs since then
 fi
 (cd "$work/source" && go mod download)
 box - sh /src/tools/pack/inside.sh
-mv "$work/out/afloat-$version-x86_64.tar.gz" "$work/"
+mv "$work/out/afloat-$version-x86_64.tar.gz" "$work/out/afloat-$version-x86_64.tar.xz" "$work/"
 if [ -n "$key" ]; then mv "$work/out/soundcloud-linux-amd64" "$work/out/youtube-linux-amd64" "$work/"; fi
-(cd "$work" && sha256sum "afloat-$version-x86_64.tar.gz" ${key:+soundcloud-linux-amd64 youtube-linux-amd64} | tee made && echo "commit $(git -C "$repo" rev-parse HEAD)" >>made)
+(cd "$work" && sha256sum "afloat-$version-x86_64.tar.gz" "afloat-$version-x86_64.tar.xz" ${key:+soundcloud-linux-amd64 youtube-linux-amd64} | tee made && echo "commit $(git -C "$repo" rev-parse HEAD)" >>made)
 [ -n "$key" ] || echo "It was made without a key: it never looks for newer versions, and holds SoundCloud and YouTube itself."

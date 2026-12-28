@@ -48,20 +48,26 @@ func (s *Slot) here() (Source, error) {
 // lacks is said by one that can't do what its place is known for.
 func (s *Slot) lacks(o Source) error { return Fail(Unclear, string(o.ID)+": it can't do that") }
 
-// Place is a place for o, who answers there until somebody else is put there.
-func Place(o Source) (*Slot, Source) {
+// capabilities lists source operations. The server advertises account
+// operations separately, while Place keeps the account it was given.
+func (o Source) capabilities() []string {
 	var can []string
 	for _, w := range []struct {
 		word string
 		does bool
 	}{{"search", o.Search != nil}, {"open", o.Open != nil}, {"after", o.After != nil}, {"further", o.Further != nil}, {"ask", o.Ask != nil}, {"stream", o.Stream != nil},
-		{"again", o.Again != nil}, {"played", o.Played != nil}, {"drawn", o.Drawn != nil}, {"songs", o.Songs != nil}, {"lists", o.Lists != nil}} {
+		{"again", o.Again != nil}, {"played", o.Played != nil}, {"songs", o.Songs != nil}, {"drawn", o.Drawn != nil}, {"lists", o.Lists != nil}} {
 		if w.does {
 			can = append(can, w.word)
 		}
 	}
+	return can
+}
+
+// Place is a place for o, who answers there until somebody else is put there.
+func Place(o Source) (*Slot, Source) {
 	s := &Slot{}
-	at := s.Source(o, can...)
+	at := s.Source(o, o.capabilities()...)
 	s.Put(&o)
 	return s, at
 }
@@ -69,7 +75,7 @@ func Place(o Source) (*Slot, Source) {
 // Says is what a program that Afloat knows says who it is, for one that
 // didn't yet or whose word is lost; see Program.As.
 func (o Source) Says(can ...string) []byte {
-	h := hello{Afloat: contract, ID: string(o.ID), Name: o.Name, Pictures: o.Pictures, Needs: o.Needs, Can: can}
+	h := hello{Afloat: Line, ID: string(o.ID), Name: o.Name, Pictures: o.Pictures, Needs: o.Needs, Can: can}
 	if o.Account != nil && o.Account.SignIn != nil {
 		h.SignIn = &o.Account.SignIn.Page
 	}

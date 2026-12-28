@@ -15,6 +15,7 @@ public:
     struct Ink {
         int layer = -1;
         float w = 0; // of the width above
+        float top = 0, foot = 1; // between these, of the height above, is all its ink
     };
 
     void open();
@@ -29,7 +30,6 @@ private:
     struct Kept { Ink ink; long used = 0; };
     GLuint texture_ = 0;
     QImage sheet_;
-    int used_ = 0; // of the sheet, by the last one
     long now_ = 1;
     QHash<QString, Kept> all_;
     QString keys_[most]; // by layer
@@ -53,6 +53,8 @@ qreal wide(const QString &text, const Face &);
 qreal fitted(Face &, qreal &room);
 // Whether a line of text is drawn whole in this room, by the same measure as it is drawn.
 bool whole(const QString &text, Face, qreal room);
+// Keep both ends of a name in view, including the part that tells two names apart.
+QString bothEnds(const QString &text, Face face, qreal room);
 // Where a second line begins when the text is wider than this; its length when it isn't. Between words, if they aren't very long.
 qsizetype broken(const QString &text, const Face &, qreal widest);
 // One line of text, its base line at y; what is wider than widest ends in "…". Returns how far right it goes.

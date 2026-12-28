@@ -31,10 +31,13 @@ Want &Shared::byline(int64_t id, const Player::Song &s, Face face, float x, floa
 {
     if (s.version.isEmpty() || s.artist.isEmpty())
         return line(id, s.artist + s.version, face, x, y, room, scale, deep, show);
+    qreal most = room;
+    scale *= float(fitted(face, most)); // drawn in whole pixels, as line does it
+    room = float(most);
     Want &w = line(id, {}, face, x, y, room, scale, deep, show);
     w.ink = things_.inks.get("b" + num(float(face.size)) + num(room) + num(float(face.kind)) + s.artist + '\n' + s.version, [&](QPainter &p) {
         Face less = face;
-        less.size = std::max(8., face.size * .87);
+        less.size = std::round(std::max(8., face.size * .87));
         const qreal gap = face.size * .75, base = Inks::height / 2. + lower(face), needs = std::min(wide(s.version, less) + 1, std::max(room * .6, room - gap - wide(s.artist, face)));
         const qreal to = letters(p, s.artist, 2, base, face, room - gap - needs);
         return letters(p, s.version, to + gap, base, less, needs, .82);

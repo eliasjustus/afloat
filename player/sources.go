@@ -156,7 +156,7 @@ func (s Sources) Find(ctx context.Context, p library.Place) (found []library.Pla
 	own, _ := s.Source(p.Key.Source())
 	asked := false
 	for _, o := range s.All {
-		if !o.Asks() || o.ID == own.ID || asked && !library.Outside(o.ID) {
+		if !maySearch(p, o) || o.ID == own.ID || asked && !library.Outside(o.ID) {
 			continue
 		}
 		got, failed := o.Search(ctx, words)
@@ -178,9 +178,16 @@ func (s Sources) Find(ctx context.Context, p library.Place) (found []library.Pla
 	return found, same, err
 }
 
-// Seek looks for a song that is known by name only: at YouTube, which has the
-// most, then at the others, until enough says so. An error says that not all
-// of them could be asked, or none.
+// A playlist import permits automatic matching only at the two sites
+// named in the confirmation. An explicit search has its own recipients.
+func maySearch(p library.Place, o source.Source) bool {
+	if p.Key.Source() == library.Name && (!p.Public || o.ID != library.YouTube && o.ID != library.SoundCloud) {
+		return false
+	}
+	return o.Asks()
+}
+
+// Seek tries YouTube then SoundCloud for a song known by name only.
 func (s Sources) Seek(ctx context.Context, name library.Place, enough func([]library.Place) bool) (found []library.Place, err error) {
 	all := slices.Clone(s.All)
 	slices.SortStableFunc(all, func(a, b source.Source) int {
@@ -188,7 +195,7 @@ func (s Sources) Seek(ctx context.Context, name library.Place, enough func([]lib
 	})
 	asked := false
 	for _, o := range all {
-		if !o.Asks() {
+		if !maySearch(name, o) {
 			continue
 		}
 		got, failed := o.Search(ctx, library.Words(name))

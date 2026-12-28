@@ -1,8 +1,10 @@
 #pragma once
 #include "card.h"
 #include "current.h"
+#include "folds.h"
 #include "paper.h"
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <future>
 #include <memory>
@@ -11,7 +13,7 @@
 
 namespace world {
 
-// The world the player lies in: a river that streams out of the cover of the song that plays. Whoever owns a window (or a
+// The world the player lies in: a river that flows around the cover in the colours of the song. Whoever owns a window (or a
 // desktop) gives it the cover's place, the music and what a hand does, lets time pass and has it painted. Whatever lies in
 // the river is drawn by its owner, in the same light (see fragment and share).
 //
@@ -20,7 +22,7 @@ namespace world {
 class World {
 public:
     // age: as if it had run for so many seconds, to see that it is the same river after weeks.
-    explicit World(double age = 0) : pace_(age), river_(age), time_(age), stirred_(age), fed_(4.5 + age * .1) {}
+    explicit World(double age = 0) : river_(age), time_(age), stirred_(age) {}
     ~World() = default; // close comes first, the card can't be reached here
 
     // Says what is wrong, or nothing.
@@ -37,7 +39,7 @@ public:
     };
     void detail(const Detail &); // before open too
 
-    // The cover, every time before advance. Where there is none, nothing comes out of it.
+    // The obstacle in window coordinates, every time before advance.
     void place(Box cover);
     void hide(bool);
 
@@ -48,7 +50,8 @@ public:
     void finish(); // waits for it
 
     void hear(const Music &);
-    void pour(float strength);
+    void strike(double in, float hard); // in so many seconds something is struck: more than 0 the bass, less than 0 what lies above it, up to 1
+    void pour(); // the current surges for a moment
 
     // A hand on the water, in pixels.
     void stroke(float x0, float y0, float x1, float y1, float press); // waves where it went
@@ -58,7 +61,7 @@ public:
     void lamp(float x, float y, float lit);
     void calm(float c) { river_.calm = c; } // 0 lively and curling, 1 broad and slow to turn
     void answers(float waves, float light); // how much of these is seen
-    // What a hand is on gives off its colours like the cover does: a picture (a layer of small ones), or one colour.
+    // What a hand is on gives off its colours: a picture (a layer of small ones), or one colour.
     void leak(Box, float much, GLuint pictures, int layer, const Colour &);
 
     // Light covers make a light river, in their own colours. day says what that comes to in this moment, for whatever is
@@ -76,17 +79,23 @@ public:
     void stand(double dt); // in place of it: nothing moves, and where the cover or the view is another one the river has run on already
     void paint();
 
+    void carry(bool words) { pace_.carry(words); } // it runs more slowly then
     const Pace &pace() const { return pace_; }
     const River &river() const { return river_; }
 
     // For what lies in the river: a text with main(), after which look, metal, waked and the like are known, and what these
     // read. Texture units up to 7 are taken.
-    static std::string fragment(const std::string &text);
+    static std::string fragment(const std::string &text, bool told = false);
     static const char *const vertex; // a whole view, uv from its upper left corner
     void share(Program &);
+    // Coarse water tells what it is like at each place when it is painted. Whatever lies in it then needn't work that out
+    // for each of its own pixels: its text is made with told, uses lookHere and the like, and is given this. Not under the
+    // wave of a bar that is pulled: that bends the water by itself.
+    bool tells() const { return told_[0] && roam_ <= 0; }
+    void shareTold(Program &);
 
 private:
-    struct Source { // what comes out of a cover
+    struct Source { // material sampled from the artwork
         GLuint folds = 0, tone = 0, rim = 0;
         float vivid = 0;
         Paper paper;
@@ -100,27 +109,28 @@ private:
     bool hidden_ = false;
     Pace pace_;
     River river_;
+    Box inRiver(Box a) const { return {a.x + w_ * .5f, a.y + h_ * .5f, a.w, a.h}; } // whose middle the window shows
     Music music_;
     double time_;
 
-    Program folds_, colour_, waves_, water_, slopes_, smooth_;
-    Sheet bath_[2], colours_[2], wakes_[2], leaning_, smoothed_, coarse_;
+    Program folds_, colour_, waves_, water_, tells_, slopes_, smooth_, apart_;
+    Sheet bath_[2], colours_[2], wakes_[2], leaning_, smoothed_, coarse_, past_, gap_;
     int bath = 0, colour = 0, wake = 0; // which of two holds the last
+    GLuint told_[3] = {0, 0, 0}; // beside coarse_: its look, its ink, its waves
+    GLuint pastInk_ = 0, gapInk_ = 0; // beside past_ and gap_: the picture before a stirring, and what that changed
+    bool gaps_ = false; // there is one
     GLuint flow_ = 0, quiet_ = 0, prow_ = 0, points_ = 0;
-    std::vector<float> rows_;
 
     Source is_, was_;
-    Folds ground_; // of what the river turned to last, for its bed
     std::future<Made> coming_;
     std::shared_ptr<const Cover> next_; // brought while that was worked out
     bool wanted_ = false;
     double turned_ = 99, inlet_ = 1; // since it turned; how much of the new colours
 
     int part_ = 0, parts_ = 1; // of one stirring
-    double due_ = 0, stirred_, fed_; // fed: the thread that has come out of the cover
+    double due_ = 0, stirred_;
     float moved_ = 0, moving_ = 0;
-    bool fresh_ = true, begun_ = false;
-    double path_ = 0, bank_ = 0; // the way the river had run at the last stirring; how far the folds have come in over the banks
+    bool fresh_ = true, begun_ = false, seen_ = false; // seen_: the cover is let be seen through, as in a pause
     int stains_ = 0;
     bool stands_ = true; // nothing has changed since it stood still
     double rested_ = 0;
@@ -130,7 +140,13 @@ private:
     struct { float x = 0, y = 0, press = 0; } drop_;
     struct { float x = 0, y = 0, lit = 0; } lamp_;
     float answerWaves_ = 1, answerLight_ = 0;
-    struct { bool on = false, lies = false; float at = 0, hand = 0; } pulled_;
+    struct { bool on = false, lies = false; float at = 0, hand = 0, wide = 1; } pulled_;
+    // A stroke of the music plucks a strand of the river like a string: it lights up and trembles, and that runs along it.
+    struct Pluck { float strand = 0, x = 0, since = 99, hard = 0; bool fine = false; }; // x: in covers from the river's left end
+    std::array<Pluck, 8> plucks_;
+    int plucked_ = 0;
+    std::array<int, 2> struck_{}; // the bass, and the others
+    void strum(); // several, one after another
     float roam_ = 0; // how much further waves run and how much more is seen of them: while a bar is pulled, and for a while after
     struct { Box box; float much = 0; GLuint pictures = 0; int layer = -1; Colour colour{}; } leak_;
     bool lights_ = false;
@@ -147,6 +163,7 @@ private:
     void stain(double dt);
     void swell(int k, int n);
     void lean();
+    void seen(bool after);
     void upload();
     void dawn(double dt);
     void use(Program &);

@@ -79,8 +79,8 @@ func throughAddOn(t *testing.T, c *Commands, script string) {
 		return "", nil, "", exec.ErrNotFound
 	}
 	c.Lookup = func(ctx context.Context, w Want) (Found, error) {
-		s, err := yt.Stream(ctx, line.Want{Address: w.Page, CutOff: w.CutOff, Way: way(ctx)})
-		return Found{URL: s.URL, Plain: s.Plain, HLS: s.HLS, Length: s.Length, Headers: s.Headers, Cookies: s.Cookies, By: s.By}, err
+		s, err := yt.Stream(ctx, line.Want{Address: w.Page, CutOff: w.CutOff, Way: way(ctx), Early: w.Early})
+		return Found{URL: s.URL, Plain: s.Plain, HLS: s.HLS, Length: s.Length, Headers: s.Headers, Cookies: s.Cookies, Quiet: s.Quiet, By: s.By}, err
 	}
 	c.Again = func(ctx context.Context, by string, failed error) (context.Context, bool) {
 		w, err := yt.Again(ctx, by, way(ctx), failed)

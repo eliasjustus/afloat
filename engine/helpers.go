@@ -4,13 +4,10 @@ package engine
 // the own lookup does not understand an answer, yt-dlp. Each runs in a
 // process group of its own, owned by a context, recorded through
 // Commands.Started before the program runs, and reaped by one goroutine.
-// yt-dlp's format choice is cliamp's (ytdl.go, MIT, © Bjarne Øverli; see
-// NOTICE).
 
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -30,6 +27,7 @@ import (
 	"time"
 
 	"afloat/internal/childproc"
+	"afloat/internal/ytdlp/query"
 
 	"golang.org/x/net/publicsuffix"
 )
@@ -52,16 +50,6 @@ func commands(ctx context.Context) Commands {
 		return *c
 	}
 	return Commands{}
-}
-
-// waitOwn waits up to d for every helper the own backend started to be
-// reaped, and every fetch to end, and returns how many still run.
-func waitOwn(d time.Duration) int {
-	left := func() int64 { return ownRunning.Load() + ownFetching.Load() }
-	for deadline := time.Now().Add(d); left() > 0 && time.Now().Before(deadline); {
-		time.Sleep(10 * time.Millisecond)
-	}
-	return int(left())
 }
 
 // Missing is that a track needs a program that isn't on this computer.
@@ -122,7 +110,7 @@ func startHelper(ctx context.Context, path string, pre, args []string, stdin io.
 	if cfg.Env != nil {
 		var err error
 		if env, release, err = cfg.Env(); err != nil {
-			return nil, errors.New("helper: its environment could not be made")
+			return nil, errors.New("helper: its environment could not be made" + childproc.Why(err))
 		}
 	}
 	forget := func() {}
@@ -145,12 +133,12 @@ func startHelper(ctx context.Context, path string, pre, args []string, stdin io.
 		}
 		dir, err := os.MkdirTemp(root, "afloat-input-")
 		if err != nil {
-			return nil, errors.New("helper: its private input could not be written")
+			return nil, errors.New("helper: its private input could not be written" + childproc.Why(err))
 		}
 		forget = func() { os.RemoveAll(dir) }
 		file, _ := filepath.Abs(filepath.Join(dir, "input"))
 		if err := os.WriteFile(file, []byte(input), 0o600); err != nil {
-			return nil, errors.New("helper: its private input could not be written")
+			return nil, errors.New("helper: its private input could not be written" + childproc.Why(err))
 		}
 		args[len(args)-1] = file
 	}
@@ -158,17 +146,20 @@ func startHelper(ctx context.Context, path string, pre, args []string, stdin io.
 	if cfg.Started != nil {
 		var err error
 		if group, err = childproc.Held(path, args); err != nil {
-			return nil, errors.New("helper: it could not be started")
+			return nil, errors.New("helper: it could not be started" + childproc.Why(err))
 		}
 	}
-	group.First = input == "" // the decoder
+	if input == "" {
+		most, _ := ctx.Value(memoryKey{}).(int64)
+		group.First, group.Most = true, cmp.Or(most, decoderMemory)
+	}
 	cmd := group.Cmd
 	cmd.Env, cmd.Dir, cmd.Stdin, cmd.Stdout = env, cfg.Dir, stdin, stdout
 	h := &helper{group: group, stderr: &tailBuffer{}, done: make(chan struct{})}
 	cmd.Stderr = h.stderr
 	cmd.WaitDelay = 2 * time.Second
 	if err := group.Start(true); err != nil {
-		return nil, errors.New("helper: it could not be started")
+		return nil, errors.New("helper: it could not be started" + childproc.Why(err))
 	}
 	started = true
 	ownRunning.Add(1)
@@ -177,21 +168,21 @@ func startHelper(ctx context.Context, path string, pre, args []string, stdin io.
 	if cfg.Started != nil {
 		done, recordErr = cfg.Started(cmd.Process.Pid)
 	}
-	h.stopCtx = context.AfterFunc(ctx, h.kill)
+	h.stopCtx = context.AfterFunc(ctx, h.group.Kill)
 	go h.reap(forget, done, release)
 	if recordErr != nil {
-		h.kill()
+		h.group.Kill()
 		<-h.done
-		return nil, errors.New("helper: recording its process group failed")
+		return nil, errors.New("helper: recording its process group failed" + childproc.Why(recordErr))
 	}
 	if cfg.Started != nil {
 		if err := group.Release(); err != nil {
-			h.kill()
+			h.group.Kill()
 			<-h.done
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			return nil, errors.New("helper: it could not be started")
+			return nil, errors.New("helper: it could not be started" + childproc.Why(err))
 		}
 	}
 	return h, nil
@@ -212,9 +203,6 @@ func (h *helper) reap(after ...func()) {
 	ownRunning.Add(-1)
 	close(h.done)
 }
-
-// kill stops the helper's group without waiting.
-func (h *helper) kill() { h.group.Kill() }
 
 // wait reaps the helper and returns Wait's result.
 func (h *helper) wait() error { <-h.done; return h.err }
@@ -269,7 +257,9 @@ var whyMarks = []struct {
 	why   Why
 	words []string
 }{
-	{Refused, []string{"requested format is not available"}},
+	{Refused, []string{"requested format is not available", "sign in to confirm your age"}},
+	{Gone, []string{"video unavailable", "private video", "this video is not available", "this video has been removed"}},
+	{Limited, []string{"not a bot", "rate-limited"}}, // YouTube says so of any song, for a while
 	{Locked, []string{"drm protected", "drm-protected"}},
 	{Unclear, []string{"encrypted-only", "only encrypted"}},
 	{Passing, []string{"urlopen error", "timed out", "timeout", "name resolution",
@@ -287,7 +277,7 @@ var sortedMarks = func() (all []string) {
 }()
 
 // ytdlMarks are what yt-dlp says that an error keeps.
-var ytdlMarks = slices.Concat(sortedMarks, []string{"unsupported url"})
+var ytdlMarks = slices.Concat(sortedMarks, childproc.Full, []string{"unsupported url", "try again"})
 
 // whySaid is why a helper failed, from what the helper said, in lower case,
 // and the HTTP status in it ("": none).
@@ -303,11 +293,11 @@ func whySaid(said, status string) Why {
 	switch {
 	case has(Locked):
 		return Locked
-	case status == "429":
+	case status == "429", has(Limited):
 		return Limited
-	case status == "404", status == "410":
+	case status == "404", status == "410", has(Gone) && !strings.Contains(said, "try again"):
 		return Gone
-	case status == "403", has(Refused):
+	case status == "403", has(Refused), has(Gone):
 		return Refused
 	case strings.HasPrefix(status, "5"), has(Passing):
 		return Passing
@@ -322,6 +312,7 @@ type source struct {
 	relay   func(ctx context.Context) (address string, failed func() error, err error) // likewise, but the length
 	address string
 	own     bool    // https only, whatever a redirect or a list names
+	quiet   bool    // Found.Quiet
 	by      *string // what found it (Found.By, or the yt-dlp of Commands.YTDL)
 	hls     bool
 	length  time.Duration // as looked up (0: unknown)
@@ -356,7 +347,7 @@ func lookup(ctx context.Context, page string) (*source, error) {
 	}
 	if cmds := commands(ctx); cmds.Lookup != nil {
 		cutOff, _ := ctx.Value(cutOffKey{}).(bool)
-		found, err := cmds.Lookup(ctx, Want{Page: page, CutOff: cutOff})
+		found, err := cmds.Lookup(ctx, Want{Page: page, CutOff: cutOff, Early: early(ctx)})
 		if found.By != "" {
 			wasAsked(ctx, &found.By)
 		}
@@ -386,7 +377,7 @@ func (f Found) source(now time.Time) (*source, error) {
 		}
 		return nil, errors.New("lookup: not an http(s) address")
 	}
-	src := &source{address: f.URL, own: !f.Plain, hls: f.HLS, length: usable(f.Length), header: validHeaders(f.Headers), cookies: scopedCookies(f.Cookies, u, now)}
+	src := &source{address: f.URL, own: !f.Plain, quiet: f.Quiet, hls: f.HLS, length: usable(f.Length), header: validHeaders(f.Headers), cookies: scopedCookies(f.Cookies, u, now)}
 	if f.By != "" {
 		src.by = &f.By
 	}
@@ -401,16 +392,17 @@ func usable(length time.Duration) time.Duration {
 }
 
 func lookupYTDL(ctx context.Context, page string) (*source, error) {
-	ways := []way{{}}
-	if onYouTube(page) {
-		ways = []way{youTubeFile, youTubePieces, {}}
-		if cutOff, _ := ctx.Value(cutOffKey{}).(bool); cutOff {
-			ways = []way{youTubePieces, youTubeFile, {}}
-		}
-	}
+	cutOff, _ := ctx.Value(cutOffKey{}).(bool)
+	ways := query.Ways(page, cutOff)
+	quiet := false
 	for try := 1; ; try++ {
 		src, err := runYTDL(ctx, page, ways[0])
-		if err == nil || ctx.Err() != nil || errors.As(err, &Missing{}) {
+		if err != nil {
+			quiet = quiet || wantsQuiet(err)
+		} else {
+			src.quiet = quiet
+		}
+		if err == nil || ctx.Err() != nil || errors.As(err, &Missing{}) || early(ctx) { // nobody asked yet: once is enough
 			return src, err
 		}
 		if len(ways) > 1 {
@@ -428,27 +420,9 @@ func hasControl(s string) bool {
 	return strings.IndexFunc(s, func(r rune) bool { return r <= ' ' || r == 0x7f }) >= 0
 }
 
-// way is how yt-dlp is to ask for a song; the zero one leaves that to it.
-type way struct{ format, args string }
-
-// YouTube is asked in one way instead of in all that yt-dlp knows: about two
-// seconds instead of five. Of some addresses it gives only the first megabyte
-// and refuses the rest (HTTP error 403). A fresh one is mostly whole, and what
-// it gives in pieces was never cut off. yt-dlp's own choice comes last: what
-// it named was refused from the first byte (all seen in December 2026).
-var (
-	youTubeFile   = way{ytdlFormat, "youtube:player_client=visionos;skip=hls,dash,translated_subs"}
-	youTubePieces = way{"bestaudio[protocol^=m3u8]", "youtube:player_client=visionos;skip=dash,translated_subs"}
-)
-
-func onYouTube(page string) bool { return strings.HasPrefix(page, "https://www.youtube.com/watch?") }
-
-// ytdlFormat prefers direct HTTP(S) audio over HLS.
-const ytdlFormat = "bestaudio[protocol=https]/bestaudio[protocol=http]/bestaudio[protocol!=m3u8_native][protocol!=m3u8]/bestaudio/best"
-
 // runYTDL is one yt-dlp run: the page from a private batch file, nothing
 // downloaded.
-func runYTDL(ctx context.Context, page string, by way) (*source, error) {
+func runYTDL(ctx context.Context, page string, by query.Way) (*source, error) {
 	path, pre, which, err := ytdl(ctx)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
@@ -460,15 +434,10 @@ func runYTDL(ctx context.Context, page string, by way) (*source, error) {
 	if strings.ContainsAny(page, "\r\n\x00") {
 		return nil, errors.New("yt-dlp: invalid page address")
 	}
-	args := []string{"-f", cmp.Or(by.format, ytdlFormat), "--no-playlist", "--no-warnings", "--socket-timeout", "15",
-		"--print", "%(.{url,protocol,format_id,http_headers,cookies,duration})j"}
-	if by.args != "" {
-		args = append(args, "--extractor-args", by.args)
-	}
 	rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	out := &tailBuffer{}
-	h, err := startHelper(rctx, path, pre, append(args, "--batch-file", ""), nil, out, page+"\n")
+	h, err := startHelper(rctx, path, pre, by.Args(""), nil, out, page+"\n")
 	if err != nil {
 		return nil, err
 	}
@@ -494,36 +463,19 @@ func runYTDL(ctx context.Context, page string, by way) (*source, error) {
 // address, a protocol Afloat fetches, and headers and cookies that are safe
 // to send.
 func parseResolved(text string, now time.Time) (*source, error) {
-	text = strings.TrimSpace(text)
-	if text == "" || strings.Contains(text, "\n") || len(text) >= 64<<10 {
-		return nil, errors.New("yt-dlp: looking up the stream: not one stream")
-	}
-	var v struct {
-		URL         string            `json:"url"`
-		Protocol    string            `json:"protocol"`
-		HTTPHeaders map[string]string `json:"http_headers"`
-		Cookies     string            `json:"cookies"`
-		Duration    float64           `json:"duration"`
-	}
-	if err := json.Unmarshal([]byte(text), &v); err != nil {
-		return nil, errors.New("yt-dlp: looking up the stream: unreadable answer")
+	v, err := query.Read(text)
+	if err != nil {
+		return nil, err
 	}
 	u, err := url.Parse(v.URL)
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || hasControl(v.URL) {
 		return nil, errors.New("yt-dlp: looking up the stream: not an http(s) address")
 	}
-	src := &source{address: v.URL, header: validHeaders(v.HTTPHeaders), cookies: scopedCookies(v.Cookies, u, now)}
-	switch v.Protocol {
-	case "http", "https":
-	case "m3u8", "m3u8_native":
-		src.hls = true
-	default:
-		return nil, errors.New("yt-dlp: looking up the stream: a protocol not played")
+	hls, err := v.HLS()
+	if err != nil {
+		return nil, err
 	}
-	if v.Duration > 0 && v.Duration < 1e6 {
-		src.length = time.Duration(v.Duration * float64(time.Second))
-	}
-	return src, nil
+	return &source{address: v.URL, hls: hls, length: v.Length(), header: validHeaders(v.Headers), cookies: scopedCookies(v.Cookies, u, now)}, nil
 }
 
 // validHeaders is h without the headers never sent to the stream's server

@@ -200,7 +200,7 @@ type folders struct {
 
 func (f folders) command() *exec.Cmd {
 	c := exec.Command(os.Args[0])
-	c.Env = []string{"AFLOAT_CACHE=" + f.cache, "AFLOAT_KEPT=" + f.kept, "AFLOAT_ACCOUNT=" + f.account, "AFLOAT_LENT=" + f.lent, "TEST_CLOUD=" + f.cloud, "PATH=" + f.bin, "HOME=" + f.bin, "HTTPS_PROXY=http://127.0.0.1:1"}
+	c.Env = []string{"AFLOAT_CACHE=" + f.cache, "AFLOAT_KEPT=" + f.kept, "AFLOAT_ACCOUNT=" + f.account, "AFLOAT_LENT=" + f.lent, "AFLOAT_SONGS=" + os.Getenv("AFLOAT_SONGS"), "TEST_CLOUD=" + f.cloud, "PATH=" + f.bin, "HOME=" + f.bin, "HTTPS_PROXY=http://127.0.0.1:1"}
 	return c
 }
 
@@ -376,6 +376,23 @@ func TestProfileThroughTheLine(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 	if asked := b.f.asked(); !errors.Is(err, context.Canceled) || len(asked) >= likes/1000 {
 		t.Error(err, len(asked))
+	}
+}
+
+// An Afloat is given no more songs at once than it takes: the first one, which
+// doesn't say how many, refuses a list of more than 10,000.
+func TestNoMoreSongsThanAfloatTakes(t *testing.T) {
+	for said, want := range map[string]int{"": 10_000, "x": 10_000, "-1": 10_000, "50000": 50_000} {
+		if got := takes(said); got != want {
+			t.Errorf("%q: %d", said, got)
+		}
+	}
+	t.Setenv("AFLOAT_SONGS", "1000")
+	f := temporary(t)
+	_, s := f.starts(t, &told{})
+	parts, _, err := s.Account.Library(t.Context(), 7, false, nil, nil)
+	if err == nil || len(parts) > 0 && len(parts[0].Likes) > 0 {
+		t.Errorf("more than it takes: %v", err)
 	}
 }
 

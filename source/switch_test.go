@@ -3,7 +3,6 @@ package source
 import (
 	"context"
 	"errors"
-	"reflect"
 	"sync"
 	"testing"
 
@@ -14,47 +13,13 @@ import (
 // fails here.
 func TestOffAsksNothing(t *testing.T) {
 	asked := ""
-	fill := func(v reflect.Value) {
-		for i := range v.NumField() {
-			f, name := v.Field(i), v.Type().Field(i).Name
-			if f.Kind() != reflect.Func || f.Type().NumIn() == 0 || f.Type().In(0) != reflect.TypeFor[context.Context]() {
-				continue
-			}
-			f.Set(reflect.MakeFunc(f.Type(), func([]reflect.Value) (out []reflect.Value) {
-				asked = name
-				for i := range f.Type().NumOut() {
-					out = append(out, reflect.Zero(f.Type().Out(i)))
-				}
-				return out
-			}))
-		}
-	}
 	plain := Source{Account: &Account{}}
-	fill(reflect.ValueOf(&plain).Elem())
-	fill(reflect.ValueOf(plain.Account).Elem())
+	fillQuestions(&asked, &plain)
+	fillQuestions(&asked, plain.Account)
 	o := Switched(plain)
-	call := func(v reflect.Value, on bool) {
-		for i := range v.NumField() {
-			f, name := v.Field(i), v.Type().Field(i).Name
-			if f.Kind() != reflect.Func || f.IsNil() || f.Type().NumIn() == 0 || f.Type().In(0) != reflect.TypeFor[context.Context]() {
-				continue
-			}
-			in := []reflect.Value{reflect.ValueOf(t.Context())}
-			for i := 1; i < f.Type().NumIn(); i++ {
-				in = append(in, reflect.Zero(f.Type().In(i)))
-			}
-			asked = ""
-			out := f.Call(in)
-			err, _ := out[len(out)-1].Interface().(error)
-			if on != (asked == name) || on != (err == nil) || !on && KindOf(err) != Off {
-				t.Errorf("%s, on %v: asked %q, %v", name, on, asked, err)
-			}
-		}
-	}
 	for _, on := range []bool{true, false, true} {
 		o.Switch.Set(on)
-		call(reflect.ValueOf(o), on)
-		call(reflect.ValueOf(*o.Account), on)
+		callQuestions(t, &asked, on, o, *o.Account)
 	}
 	if plain.Switch != nil || !plain.On() || !(Source{}).On() {
 		t.Error("a source without a switch is off")

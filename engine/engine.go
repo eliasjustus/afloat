@@ -60,6 +60,10 @@ type Backend interface {
 	// LookAhead starts looking the following page up, or clears it for an
 	// empty page. It returns without waiting for the helper or the speaker.
 	LookAhead(page string)
+	// Poise opens a page that Play may be asked for next, which then has its
+	// sound at once, or lets go of it for another or an empty one, and then
+	// looks those near it up. It returns without waiting.
+	Poise(page string, knownDuration time.Duration, near ...string)
 	// Preparation of the next track (see gapless.go): BeginPreload gives a
 	// preload generation; Preload opens a track under ctx, which owns
 	// it from then on, and arm it for a gapless switch if that generation
@@ -168,6 +172,7 @@ type Player struct {
 	paused    bool          // wanted pause state
 	pos, dur  time.Duration // last position read from the backend (or seeked or loaded to), and length
 	posAt     time.Time     // when pos was read
+	movedAt   time.Time     // since when it is that, or was to go on from there
 	posSeq    uint64        // counts changes of pos, so a reading begun before one is dropped
 	shown     time.Duration // the most Position returned since the last load or seek
 	moving    bool          // pos advances with the clock: playing, not paused, at the last poll
@@ -395,7 +400,7 @@ func (p *Player) open(gen uint64, load context.Context, src Source, dwell time.D
 		p.notify(Event{Gen: gen, Kind: Failed, Err: err})
 		return
 	}
-	p.started = true
+	p.started, p.movedAt = true, p.clk.Now()
 	// A pending seek becomes the newest seek now, before the load shows as
 	// started: one asked for after this point is newer and wins.
 	var opening uint64
@@ -521,6 +526,7 @@ func (p *Player) watch(gen uint64, kick chan struct{}) {
 			continue
 		}
 		if playing {
+			p.moves(pos)
 			p.pos, p.posAt = pos, p.clk.Now()
 			p.posSeq++
 			p.moving = !paused && !p.paused
@@ -640,6 +646,9 @@ func (p *Player) SetPaused(paused bool) {
 	p.mu.Lock()
 	p.position()     // the display stops where it is now
 	p.moving = false // until a poll sees it play
+	if p.paused && !paused {
+		p.movedAt = p.clk.Now()
+	}
 	p.paused = paused
 	p.b.SetPauseWanted(paused) // heard no more from now, whatever the worker waits on
 	var job *prepJob
@@ -675,11 +684,6 @@ func (p *Player) SetPaused(paused bool) {
 		return false
 	})
 }
-
-// Hush makes nothing more heard, at once, until the next Load or resume:
-// for a stop that first accounts what played (which may wait on the
-// backend), so a read stalled meanwhile is not heard when it comes back.
-func (p *Player) Hush() { p.b.SetPauseWanted(true) }
 
 // Paused reports the wanted pause state.
 func (p *Player) Paused() bool {
@@ -790,7 +794,7 @@ func (p *Player) runSeeks(gen, openingSeek uint64) {
 		p.mu.Lock()
 		newest := gen == p.gen && p.started && p.seekID == id
 		if newest {
-			p.pos, p.posAt, p.moving, p.shown = at, p.clk.Now(), false, at
+			p.pos, p.posAt, p.movedAt, p.moving, p.shown = at, p.clk.Now(), p.clk.Now(), false, at
 			p.posSeq++
 			p.poke()
 		}
@@ -814,14 +818,15 @@ func (p *Player) runSeeks(gen, openingSeek uint64) {
 func (p *Player) Position() Reading {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return Reading{p.gen, p.position()}
+	return Reading{Gen: p.gen, Pos: p.position()}
 }
 
 // Reading is a position of load Gen, read together with it: a caller takes
 // it only for the load it means.
 type Reading struct {
-	Gen uint64
-	Pos time.Duration
+	Gen   uint64
+	Pos   time.Duration
+	Still time.Duration // so long it is that already, though it was to play: nothing more of the song comes. Only of Heard and Settle
 }
 
 // position is Position with mu held.
@@ -850,9 +855,21 @@ func (p *Player) Heard() Reading {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.seeking {
-		return Reading{p.gen, p.seekingTo}
+		return Reading{Gen: p.gen, Pos: p.seekingTo}
 	}
-	return Reading{p.gen, p.pos}
+	r := Reading{Gen: p.gen, Pos: p.pos}
+	if p.started && !p.paused {
+		r.Still = max(0, p.clk.Now().Sub(p.movedAt))
+	}
+	return r
+}
+
+// moves notes when the place that is read is another one. Called with mu held,
+// before it is kept.
+func (p *Player) moves(pos time.Duration) {
+	if pos != p.pos {
+		p.movedAt = p.clk.Now()
+	}
 }
 
 // Settle reads the position from the backend now, for an action that ends
@@ -885,6 +902,7 @@ func (p *Player) Settle(wait time.Duration) Reading {
 		p.settling = false
 		// Not over a seek, or a reading, that came while this one waited.
 		if r.playing && !switched && p.started && !p.seeking && p.mark() == from {
+			p.moves(r.pos)
 			p.pos, p.posAt = r.pos, r.at
 			p.posSeq++
 		}

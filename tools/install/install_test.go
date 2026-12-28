@@ -126,6 +126,30 @@ func TestInstallAndUndo(t *testing.T) {
 	}
 }
 
+// The quick ffmpeg and ffprobe come along where both are there and run.
+func TestInstallParts(t *testing.T) {
+	h := newHome(t, "", "")
+	parts := func() string {
+		out, _ := h.sh(`cd "$HOME/.local/lib/afloat/now/parts" 2>/dev/null && ls && ./ffmpeg`)
+		return out
+	}
+	h.write("built/parts/ffmpeg", "#!/bin/sh\necho quick\n")
+	h.run()
+	if got := parts(); got != "" {
+		t.Errorf("one alone came along: %q", got)
+	}
+	h.write("built/parts/ffprobe", "#!/bin/sh\n")
+	h.run()
+	if got := parts(); got != "ffmpeg\nffprobe\nquick\n" {
+		t.Errorf("they didn't come along: %q", got)
+	}
+	h.write("built/parts/ffprobe", "#!/bin/sh\nexit 1\n")
+	h.run()
+	if got := parts(); got != "" {
+		t.Errorf("one that doesn't run came along: %q", got)
+	}
+}
+
 // Killed anywhere, it is finished or taken back by another run.
 func TestInstallStopped(t *testing.T) {
 	const login = "[Desktop Entry]\nExec=afloat-window\n"

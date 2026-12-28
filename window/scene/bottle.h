@@ -14,7 +14,7 @@ public:
         float t = 0, u = 0; // in this phase; how far it is opened, in seconds
         float x = 0, y = 0, turn = 0, along = 100, vx = 0, vy = 0, va = 0, vl = 0, seen = 0, lit = 0, water = 1, glows = 0;
         // As a body in the water: where its water stands, how high it is over that and how fast it rises, the wave under it.
-        float line = 0, vline = 0, high = 1, rises = 0, swell = 0, slope = 0, stirs = 0, pushed = 0, handX = 0, handY = 0, air = 0;
+        float line = 0, vline = 0, high = 1, rises = 0, swell = 0, slope = 0, stirs = 0, pushed = 0, handX = 0, air = 0;
         double arrived = -99, dripped = -99, since = 0, failedAt = -99;
         double rests = 0;    // till then none comes
         qint64 typed = 0; // when what is written was written, here or in another window, as clocks count
@@ -52,7 +52,7 @@ public:
     void ends();        // the window goes
     void send();
 
-    bool takes() const { return is_.open() && place_ == Place::Home; } // the keys
+    bool takes() const { return is_.open() && is_.phase != Afloat::Rolls && place_ == Place::Home; } // the keys, till it is closed
     bool write(const QString &);
     bool key(int k, const QString &);
     bool composing(const QString &); // letters that aren't settled yet
@@ -61,6 +61,7 @@ public:
     const Afloat &afloat() const { return is_; }
     const Glass::Bottle &lies() const { return bottle_; }
     bool offered() const { return time_ - is_.failedAt < 20 && !is_.open() && place_ == Place::Home; } // after a song that couldn't be played
+    world::Box signAt() const;
     bool roomBeside() const; // for it, between the cover and its paper
 
 private:
@@ -91,7 +92,6 @@ private:
     world::Box page() const;
     struct Stands { float x = 0, line = 0, along = 0; };
     Stands stands(const world::Box &page) const;
-    world::Box signAt() const;
     float course(float x) const;
     void swims(float dt, float pull, float calm);
     void floatBy(Afloat::Kind);
@@ -101,6 +101,6 @@ private:
     void edited();
     void drift(double dt);
     void pose();
-    std::vector<std::pair<qsizetype, qsizetype>> written(float size, float room) const;
+    static std::vector<std::pair<qsizetype, qsizetype>> written(const QString &text, float size, float room);
     void arrangePage(const world::Box &);
 };

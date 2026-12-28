@@ -174,7 +174,7 @@ func start(t *testing.T, dirs state.Dirs, how string) *afloat {
 	}
 	os.MkdirAll(dirs.State, 0o700)
 	os.MkdirAll(dirs.Cache, 0o700)
-	clean, err := helpers.SetUp(dirs.Cache, ytdlp.Keep(t.Context(), dirs.Cache, false, func() bool { return false }, log), all, func(string) {}, log)
+	clean, err := helpers.SetUp(dirs.Cache, ytdlp.Keep(t.Context(), dirs.Cache, false, func() bool { return false }, log), all, func(string, bool) {}, log)
 	if err != nil {
 		t.Fatal(err)
 	}

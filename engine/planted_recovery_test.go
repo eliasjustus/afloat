@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"afloat/internal/patient"
 )
 
 // Every lookup supplies a different address. An expired address keeps failing
@@ -49,7 +51,7 @@ func plantedEvent(t *testing.T, r *rig, kind Kind) Event {
 			t.Fatalf("playback event %v (%v), want %v", e.Kind, e.Err, kind)
 		}
 		return e
-	case <-time.After(2500 * time.Millisecond):
+	case <-patient.Context(t, 2500*time.Millisecond).Done():
 		t.Fatalf("playback did not report event %v", kind)
 		return Event{}
 	}
@@ -57,8 +59,7 @@ func plantedEvent(t *testing.T, r *rig, kind Kind) Event {
 
 func plantedHear(t *testing.T, r *rig, ref [][2]float64, frames int) {
 	t.Helper()
-	deadline := time.NewTimer(2500 * time.Millisecond)
-	defer deadline.Stop()
+	deadline := patient.Context(t, 2500*time.Millisecond)
 	poll := time.NewTicker(5 * time.Millisecond)
 	defer poll.Stop()
 	heard, count := 0, 0
@@ -73,7 +74,7 @@ func plantedHear(t *testing.T, r *rig, ref [][2]float64, frames int) {
 		select {
 		case e := <-r.ev:
 			t.Fatalf("playback stopped at %v (%v) before %d frames were audible", e.Final, e.Err, frames)
-		case <-deadline.C:
+		case <-deadline.Done():
 			t.Fatalf("heard %d frames, want %d", count, frames)
 		case <-poll.C:
 		}
@@ -113,7 +114,7 @@ func TestPlantedRecoveryReportsInitializationRefusal(t *testing.T) {
 }
 
 func TestPlantedRecoveryWaitsForSlowBody(t *testing.T) {
-	r := makeRig(t, false, nil)
+	r := makeRig(t, false, func(_ *rig, c *Commands) { c.readWait = 2 * time.Second })
 	wav, err := os.ReadFile(filepath.Join(fix.dir, "short.wav"))
 	if err != nil {
 		t.Fatal(err)

@@ -27,8 +27,12 @@ func (d *desk) keeps(f func(folder string) ([]library.Place, error)) {
 	d.from.Files.Usual = func() string { return testpath.Of("/music") }
 }
 
-func (w *web) all() []string { w.mu.Lock(); defer w.mu.Unlock(); return slices.Clone(w.asked) }
-func (w *web) forget()       { w.mu.Lock(); w.asked = nil; w.mu.Unlock() }
+func (w *web) all() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return slices.Concat(w.asked, w.listQueries)
+}
+func (w *web) forget() { w.mu.Lock(); w.asked, w.listQueries = nil, nil; w.mu.Unlock() }
 
 func (d *desk) settings() (s Settings) {
 	synctest.Wait() // the turn is over
@@ -82,7 +86,12 @@ func TestSourceThatIsOffIsAskedNothing(t *testing.T) {
 		v.ask(ask{Do: "people", Text: "anna"})
 		v.ask(ask{Do: "words", Keys: k[:1]})
 		v.ask(ask{Do: "wave", Keys: k[:1]})
-		d.w.forget() // the words are another site's
+		for _, a := range d.w.all() {
+			if !strings.HasPrefix(a, "words ") && !strings.HasPrefix(a, "yt ") {
+				t.Errorf("window asked %q while disabled", a)
+			}
+		}
+		d.w.forget()
 		only("the window")
 		time.Sleep(13 * time.Hour) // readings are due
 		only("time")
@@ -721,5 +730,91 @@ func TestToolIsKept(t *testing.T) {
 				t.Errorf("%s has it too", s.ID)
 			}
 		}
+	})
+}
+
+// A folder in the music folder gets another name: what was liked in it stays
+// liked, and the queue, the listener's lists and the history go on with it.
+func TestRenamedFolderKeepsLikes(t *testing.T) {
+	at(t, func(d *desk) {
+		was, is, other := file("Rock/a.mp3", "Lantern"), file("Rock old/a.mp3", "Lantern"), file("b.mp3", "Harbour")
+		was.Stamp, is.Stamp, other.Stamp = "7 100.5 200.1", "7 100.5 300.9", "7 100.6 200.1" // the file is the same, its name was changed later
+		there := []library.Place{was, other}
+		d.keeps(func(string) ([]library.Place, error) { return there, nil })
+		d.music.look(d.t.Context())
+		v := d.window(nil, nil)
+		v.ask(ask{Do: "like", Keys: []library.Key{was.Key}, On: true})
+		v.ask(ask{Do: "play", Keys: []library.Key{was.Key, other.Key}})
+		d.Library.Played(was.Key, time.Now())
+		lines := filepath.Join(t.TempDir(), "my.lrc")
+		os.WriteFile(lines, []byte("[00:01.00]my own words\n[00:02.00]and more"), 0o600)
+		if _, err := d.from.Shelf.Take(string(was.Key), lines); err != nil {
+			t.Fatal(err)
+		}
+		there = []library.Place{is, other}
+		d.music.look(d.t.Context())
+		synctest.Wait()
+		if len(v.lists) != 1 || !slices.Equal(v.lists[0].Keys, []library.Key{is.Key, other.Key}) {
+			t.Fatalf("%+v", v.lists)
+		}
+		if !v.songs[is.Key].Liked || !slices.Equal(v.likes, []library.Key{is.Key}) {
+			t.Errorf("in its new place liked: %v; the likes hold %v", v.songs[is.Key].Liked, v.likes)
+		}
+		if e, _ := d.Queue.Current(); e.Key != is.Key || d.at != is.Key || !slices.Equal(d.Library.Recent(5), []library.Key{is.Key}) {
+			t.Errorf("the queue is at %q, it plays at %q, heard were %q", e.Key, d.at, d.Library.Recent(5))
+		}
+		if f, ok := d.from.Shelf.Get(string(is.Key)); !ok || !f.Own || !strings.Contains(f.Text, "my own words") {
+			t.Errorf("the listener's own words stayed behind: %+v", f)
+		}
+	})
+}
+
+// Which file went where is only said when there is no doubt.
+func TestMovedFiles(t *testing.T) {
+	here := t.TempDir()
+	p := func(name, stamp string, length time.Duration) library.Place {
+		return library.Place{Key: library.KeyOf(library.File, filepath.Join(here, name)), Stamp: stamp, Length: length}
+	}
+	os.WriteFile(filepath.Join(here, "copied.mp3"), nil, 0o600)
+	were := []library.Place{p("one.mp3", "1 1.0 5", 60), p("copied.mp3", "2 2.0 5", 60), p("twin.mp3", "3 3.0 5", 60), p("twin2.mp3", "3 3.0 5", 60),
+		p("three.mp3", "4 4.0 5", 60), p("longer.mp3", "5 5.0 5", 60), p("nothing.mp3", "", 60), p("stays.mp3", "6 6.0 5", 60)}
+	are := []library.Place{p("a/one.mp3", "1 1.0 9", 60), p("a/copied.mp3", "2 2.0 9", 60), p("a/twin.mp3", "3 3.0 9", 60),
+		p("a/three.mp3", "4 4.0 9", 60), p("b/three.mp3", "4 4.0 9", 60), p("a/longer.mp3", "5 5.0 9", 90), p("a/nothing.mp3", "", 60), p("stays.mp3", "6 6.0 5", 60)}
+	if got := moved(were, are); len(got) != 1 || got[were[0].Key] != are[0].Key {
+		t.Errorf("%v", got)
+	}
+}
+
+// What lies on a drive that isn't there stays in the list where it was, and a
+// folder with more songs than are taken says so.
+func TestPartOfTheMusicFolder(t *testing.T) {
+	at(t, func(d *desk) {
+		a, b, c, e := file("a.mp3", "A"), file("usb/b.mp3", "B"), file("c.mp3", "C"), file("usb/e.mp3", "E")
+		there, answer := []library.Place{b, a, e, c}, error(nil)
+		d.keeps(func(string) ([]library.Place, error) { return there, answer })
+		v := d.window(nil, nil)
+		looks := func(what, trouble string, want ...library.Place) {
+			t.Helper()
+			d.music.look(d.t.Context())
+			synctest.Wait()
+			var keys []library.Key
+			for _, p := range want {
+				keys = append(keys, p.Key)
+			}
+			if len(v.lists) != 1 || !slices.Equal(v.lists[0].Keys, keys) || !strings.Contains(v.sources[0].Trouble, trouble) || trouble == "" && v.sources[0].Trouble != "" {
+				t.Errorf("%s: %+v, %q", what, v.lists, v.sources[0].Trouble)
+			}
+		}
+		looks("whole", "", b, a, e, c)
+		there, answer = []library.Place{c}, &files.Some{Away: []string{testpath.Of("/music/usb")}} // and a was deleted
+		looks("without the drive", "Its songs stay", b, e, c)
+		there, answer = nil, &files.Some{Away: []string{testpath.Of("/music/usb")}}
+		looks("nothing else", "no songs in it now", b, e, c)
+		there, answer = []library.Place{c}, &files.Some{Away: []string{testpath.Of("/music/us")}}
+		looks("something that never was there", "", c)
+		there, answer = []library.Place{b, a, e, c}, &files.Some{Of: 12000}
+		looks("too many", "newest 10000 of its 12000", b, a, e, c)
+		answer = nil
+		looks("whole again", "", b, a, e, c)
 	})
 }

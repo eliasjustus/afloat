@@ -2,6 +2,9 @@
 #include "ids.h"
 #include <algorithm>
 
+// More of them don't stand at once, though a file may give a whole song one time.
+constexpr size_t mostWords = 90;
+
 std::vector<Sentence> sentences(const std::vector<Player::Line> &given, double length)
 {
     constexpr double least = 1.3, longest = 9; // a line shorter than this is sung as one with the next
@@ -37,13 +40,17 @@ std::vector<Sentence> sentences(const std::vector<Player::Line> &given, double l
             continue;
         }
         for (size_t k = i; k <= last; ++k) {
-            const QStringList words = lines[k].text.simplified().split(' ', Qt::SkipEmptyParts);
+            if (s.words.size() >= mostWords)
+                break;
+            const QStringList words = lines[k].text.left(4000).simplified().split(' ', Qt::SkipEmptyParts);
             double total = 0, before = 0;
             for (const QString &w : words)
                 total += double(w.size()) + 2;
             const double room = std::max(0., (k < last ? lines[k + 1].at : next - leave - .42) - lines[k].at), spread = std::min(total * .078, k < last ? room * .8 : room);
             for (const QString &w : words) {
-                s.words.push_back({w, lines[k].at + spread * before / total});
+                if (s.words.size() == mostWords)
+                    break;
+                s.words.push_back({w.left(200), lines[k].at + spread * before / total});
                 before += double(w.size()) + 2;
             }
         }
@@ -111,7 +118,7 @@ void Sung::arrange()
                 w.due = at + .045 * late++;
     }
     const float y = top + std::min(room * .5f, high * 1.7f), size = size_;
-    for (size_t i = 0; i < words_.size() && i < 90; ++i) {
+    for (size_t i = 0; i < words_.size() && i < mostWords; ++i) {
         Word &w = words_[i];
         if (at < w.due && !w.up)
             continue;

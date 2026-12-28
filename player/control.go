@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"afloat/engine"
@@ -30,12 +31,13 @@ import (
 
 // Settings are what the listener sets once.
 type Settings struct {
-	Volume  int     `json:"volume"` // 0 to 100
-	Even    bool    `json:"even"`   // every song equally loud
-	Titles  bool    `json:"titles"` // shown clean
-	Sound   string  `json:"sound"`  // one of engine.Presets
-	Sung    bool    `json:"sung"`   // the line that is sung is shown while a song plays
-	Profile Profile `json:"profile,omitzero"`
+	Volume     int     `json:"volume"`               // 0 to 100
+	Even       bool    `json:"even"`                 // every song equally loud
+	Titles     bool    `json:"titles"`               // shown clean
+	Sound      string  `json:"sound"`                // one of engine.Presets
+	Sung       bool    `json:"sung"`                 // words are looked for at lrclib.net, and the line that is sung is shown while a song plays
+	Background bool    `json:"background,omitempty"` // keep playing when the last window closes
+	Profile    Profile `json:"profile,omitzero"`
 
 	Folder    string           `json:"folder,omitempty"`    // of music; "": the desktop's
 	Off       []library.Source `json:"off,omitempty"`       // sources that are turned off
@@ -61,6 +63,13 @@ const (
 	settleWait = 12 * time.Second // how long an answer waits for the song to start
 )
 
+// Number choices before starting any work. A late answer may not
+// undo a newer choice, even from another window or the command line.
+type choices struct {
+	asked  atomic.Uint64
+	chosen uint64 // last one accepted, on the loop
+}
+
 // Control does what the listener asks, in words. Its methods may be called
 // from any goroutine: what belongs to the loop runs there.
 type Control struct {
@@ -74,12 +83,15 @@ type Control struct {
 	Given
 	Note string // something the listener should hear once
 
-	shown  shown
-	words  words
-	lacks  map[string]bool // programs that sources need, by whether they are missing
-	starts string          // when the listener logs in: on, off or, without that, ""
-	taking bool            // playlists from a file are taken in
-	last   sync.WaitGroup  // what may not be cut off by the end
+	shown   shown
+	words   words
+	looking map[*context.Context]context.CancelFunc // lookups of words under way
+	lacks   map[string]bool                         // programs that sources need, by whether they are missing
+	starts  string                                  // when the listener logs in: on, off or, without that, ""
+	taking  bool                                    // playlists from a file are taken in
+	last    sync.WaitGroup                          // what may not be cut off by the end
+
+	folders, profiles choices
 
 	// Features, each with its own state in its own file.
 	loud    loudness
@@ -94,6 +106,7 @@ type Control struct {
 // Given is what Control works with where it is there; without it, that can't be
 // done here.
 type Given struct {
+	Quit func() // request a graceful shutdown from the player loop
 	// Login says whether it starts when the listener logs in, and changes that.
 	Login interface {
 		On() bool
@@ -115,6 +128,8 @@ type Given struct {
 
 	Saved  func() error                              // waits until what was changed is on disk
 	Copies func(change func(*library.Library)) error // changes the copies for older versions likewise
+	// OnDisk answers for a cover that needs nothing from outside; false: it does.
+	OnDisk func([]library.Place) (path string, ok bool)
 }
 
 // nudge has a loop that waits for it go on now. Several before it does are one.
@@ -144,7 +159,7 @@ type shown struct {
 
 // NewControl returns the control of p, which belongs to loop.
 func NewControl(p *Player, loop *Loop, from Sources, level Level, set Settings, trouble func() error, log *slog.Logger) *Control {
-	c := &Control{Player: p, loop: loop, from: from, set: set, trouble: trouble, log: log}
+	c := &Control{Player: p, loop: loop, from: from, set: set, trouble: trouble, log: log, looking: map[*context.Context]context.CancelFunc{}}
 	c.music.begin(c)
 	c.reader.begin(c)
 	c.door.Control, c.shelf.Control, c.windows.Control = c, c, c
@@ -155,6 +170,12 @@ func NewControl(p *Player, loop *Loop, from Sources, level Level, set Settings, 
 		}
 	}
 	p.silent = c.music.silent
+	p.kit = func() (t source.Tool) {
+		if c.Tool != nil {
+			t = c.Tool.State()
+		}
+		return t
+	}
 	p.settings = func() ([]byte, error) {
 		raw, err := json.MarshalIndent(c.set, "", "  ")
 		return append(raw, '\n'), err
@@ -258,7 +279,8 @@ func init() {
 		{"likes", "[words]", "show liked songs", on1((*Control).likes)},
 		{"lists", "[number]", "show the playlists, or one's songs", on1((*Control).lists)},
 		{"keep", "<address, or file with playlists>", "keep a playlist of SoundCloud or YouTube, or those of a CSV or of Spotify's zip", (*Control).keepAt},
-		{"drop", "<number>", "no longer keep a playlist shown by lists", on1((*Control).drop)},
+		{"drop", "<number>", "no longer keep a playlist shown by lists; one of your own is deleted", on1((*Control).drop)},
+		{"undo", "", "take back what you changed last in a playlist of your own", on1(func(c *Control, _ string) (string, error) { return c.undo() })},
 		{"history", "", "show what was played", on1((*Control).history)},
 		{"like", "[number]", "like this song, here only", on1(func(c *Control, rest string) (string, error) { return c.like(rest, true) })},
 		{"unlike", "[number]", "take that back", on1(func(c *Control, rest string) (string, error) { return c.like(rest, false) })},
@@ -266,12 +288,12 @@ func init() {
 		{"split", "", "this song's places aren't the same recording", on1((*Control).split)},
 		{"shuffle", "[on or off]", "", on1((*Control).shuffle)},
 		{"repeat", "[off, all or one]", "", on1((*Control).repeat)},
-		{"autoplay", "[on or off]", "go on with fitting songs after the queue", on1((*Control).autoplayOn)},
+		{"autoplay", "[on or off]", "Keep playing similar songs", on1((*Control).autoplayOn)},
 		{"volume", "[0 to 100, +5 or -5]", "", on1(func(c *Control, rest string) (string, error) { return c.loud.volume(rest) })},
-		{"even", "[on or off]", "every song equally loud", on1(func(c *Control, rest string) (string, error) { return c.loud.even(rest) })},
+		{"even", "[on or off]", "Equal loudness", on1(func(c *Control, rest string) (string, error) { return c.loud.even(rest) })},
 		{"sound equaliser equalizer eq", "[flat, bass boost, ...]", "how songs sound; without a name: which there are", on1(func(c *Control, rest string) (string, error) { return c.loud.sound(rest) })},
 		{"signin", "", "sign in at SoundCloud, in a window of your browser", nil},
-		{"signout", "", "take the sign-in away here", func(c *Control, ctx context.Context, _, _ string) (string, error) { return c.door.signOut(ctx) }},
+		{"signout", "", "take the sign-in away here", func(c *Control, _ context.Context, _, _ string) (string, error) { return c.door.signOut() }},
 		{"profile", "[address or off]", "whose public SoundCloud likes and playlists are read", func(c *Control, ctx context.Context, _, rest string) (string, error) {
 			return c.reader.profile(ctx, rest)
 		}},
@@ -331,16 +353,7 @@ func (c *Control) Do(ctx context.Context, folder string, words []string) (string
 
 func (c *Control) play(ctx context.Context, folder, what string) (string, error) {
 	if what == "" {
-		if _, err := c.on(func() (string, error) {
-			if c.Queue.Len() == 0 {
-				return "", problem("The queue is empty.")
-			}
-			c.Player.Play()
-			return "", nil
-		}); err != nil {
-			return "", err
-		}
-		return c.settled(ctx)
+		return c.step(ctx, c.Player.Play)
 	}
 	if n, ok := number(what); ok {
 		if _, err := c.on(func() (string, error) {
@@ -401,7 +414,10 @@ func (c *Control) settled(ctx context.Context) (string, error) {
 	for {
 		waiting := false
 		answer, err := c.on(func() (string, error) {
-			waiting = c.Now().Waiting
+			waiting = c.Now().Waiting && ctx.Err() == nil
+			if waiting {
+				return "", nil
+			}
 			return c.status(), nil
 		})
 		if err != nil || !waiting {
@@ -409,7 +425,6 @@ func (c *Control) settled(ctx context.Context) (string, error) {
 		}
 		select {
 		case <-ctx.Done():
-			return answer, nil
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
@@ -855,9 +870,33 @@ func (c *Control) like(what string, liked bool) (string, error) {
 	return "No longer liked: " + name(c.Library.Place(k)), nil
 }
 
+const noLooking = problem("Finding lyrics is turned off in the settings.")
+
 // lyrics looks for the words of the song that plays, if its name may leave
-// this computer.
+// this computer. Turned off meanwhile, it asks nothing more.
 func (c *Control) lyrics(ctx context.Context, folder, from string) (string, error) {
+	its, stop := context.WithCancel(ctx)
+	defer stop()
+	c.on(func() (string, error) { c.looking[&its] = stop; return "", nil })
+	defer c.on(func() (string, error) { delete(c.looking, &its); return "", nil })
+	text, err := c.lookForWords(its, folder, from)
+	if err != nil && its.Err() != nil && ctx.Err() == nil {
+		return "", noLooking
+	}
+	return text, err
+}
+
+// findLyrics turns that on or off.
+func (c *Control) findLyrics(on bool) {
+	c.set.Sung = on
+	if !on {
+		for _, stop := range c.looking {
+			stop()
+		}
+	}
+}
+
+func (c *Control) lookForWords(ctx context.Context, folder, from string) (string, error) {
 	if from != "" {
 		if !strings.Contains(from, "://") && !filepath.IsAbs(from) {
 			from = filepath.Join(folder, from)
@@ -885,6 +924,16 @@ func (c *Control) lyrics(ctx context.Context, folder, from string) (string, erro
 	if f, ok := c.from.Shelf.Get(names...); ok {
 		c.on(func() (string, error) { c.foundWords(current, f); return "", nil })
 	}
+	// Turned off means that nothing about the song is asked, however its words are wanted.
+	if _, err := c.on(func() (string, error) {
+		if e, ok := c.Queue.Current(); ok && c.words.of != e.Key && !c.set.Sung {
+			return "", noLooking
+		}
+		return "", nil
+	}); err != nil {
+		return "", err
+	}
+	asked := false
 	for last := library.Key(""); ; { // its places that aren't sure to be public yet, one after another
 		var at library.Place
 		var unsure bool
@@ -903,6 +952,25 @@ func (c *Control) lyrics(ctx context.Context, folder, from string) (string, erro
 			return "", say(c.from.name(at.Key.Source()), err)
 		}
 		c.on(func() (string, error) { c.Library.Answered(at.Key, got); c.Changed(); return "", nil })
+		asked = true
+	}
+	// One of SoundCloud's that is being opened just now may turn out to be
+	// private by that: what was known of it can be old.
+	for !asked {
+		opens := false
+		c.on(func() (string, error) {
+			e, ok := c.Queue.Current()
+			opens = ok && c.words.of != e.Key && c.opening() && slices.ContainsFunc(c.Library.Places(e.Key), func(k library.Key) bool { return k.Source() == library.SoundCloud })
+			return "", nil
+		})
+		if !opens {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
 	if _, err := c.on(func() (string, error) {
 		e, ok := c.Queue.Current()
@@ -911,6 +979,9 @@ func (c *Control) lyrics(ctx context.Context, folder, from string) (string, erro
 		}
 		if known = c.words.of == e.Key; known {
 			return "", nil
+		}
+		if !c.set.Sung {
+			return "", noLooking
 		}
 		if song, ok = c.Library.Name(e.Key); !ok {
 			return "", stays
@@ -998,6 +1069,8 @@ func (c *Control) takeWords(song library.Key, from string) error {
 	switch {
 	case errors.Is(err, lyrics.ErrNotTimed):
 		return problem("No words with times are in this file.")
+	case errors.Is(err, lyrics.ErrWriting):
+		return problem("The letters in this file can't be read. Save it as UTF-8 first.")
 	case errors.Is(err, os.ErrNotExist):
 		return problem("There is no such file.")
 	case err != nil:
@@ -1108,6 +1181,11 @@ func (c *Control) Private(k library.Key) {
 	})
 }
 
+const cantSave = "Your changes can't be saved right now: the disk may be full or read-only."
+
+// unkept says that what was changed last couldn't be saved.
+func (c *Control) unkept() bool { return c.trouble != nil && c.trouble() != nil }
+
 // --- what plays ---
 
 func (c *Control) status() string {
@@ -1138,8 +1216,8 @@ func (c *Control) status() string {
 		rows = append(rows, "  "+c.Note)
 		c.Note = ""
 	}
-	if c.trouble != nil && c.trouble() != nil {
-		rows = append(rows, "  Your changes can't be saved right now: the disk may be full or read-only.")
+	if c.unkept() {
+		rows = append(rows, "  "+cantSave)
 	}
 	return strings.Join(rows, "\n")
 }

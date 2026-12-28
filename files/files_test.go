@@ -1,6 +1,8 @@
 package files
 
 import (
+	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -201,8 +203,58 @@ func TestLinkedFolders(t *testing.T) {
 	os.Symlink(dir+"/nothing.mp3", dir+"/chosen/2.mp3")
 	for folder, want := range map[string]string{"linked": "/linked/in/one.mp3", "linked/": "/linked/in/one.mp3", "music": "/music/in/one.mp3", "chosen": "/chosen/1.mp3"} {
 		got, err := Read(t.Context(), dir+"/"+folder, nil)
-		if err != nil || len(got) != 1 || got[0].Key.ID() != dir+want {
+		if err != nil || len(got) != 1 || got[0].Key.ID() != filepath.FromSlash(dir+want) {
 			t.Errorf("%s: %+v, %v", folder, got, err)
 		}
+	}
+}
+
+// An ffprobe that can't run says nothing of a file.
+func TestBrokenProgramIsNoSilentFile(t *testing.T) {
+	dir, bin := t.TempDir(), t.TempDir()
+	testpath.Script(bin+"/ffprobe", "#!/bin/sh\necho 'error while loading shared libraries: libavutil.so.59' >&2\nexit 127\n")
+	t.Setenv("PATH", testpath.First(bin))
+	os.WriteFile(dir+"/song.mp3", []byte("x"), 0o600)
+	got, err := Read(t.Context(), dir, nil)
+	if errors.Is(err, ErrNone) {
+		t.Errorf("the file counts as one without sound: %v, %v", got, err)
+	}
+}
+
+// A title without an end is not read to it: the song is called by its file.
+func TestTitleWithoutAnEnd(t *testing.T) {
+	const size = 20 << 20
+	var b bytes.Buffer
+	b.WriteString("RIFF\x00\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x80\x3e\x00\x00\x02\x00\x10\x00LIST")
+	binary.Write(&b, binary.LittleEndian, uint32(4+8+size))
+	b.WriteString("INFOINAM")
+	binary.Write(&b, binary.LittleEndian, uint32(size))
+	b.Write(bytes.Repeat([]byte("x"), size))
+	b.WriteString("data\x00\xfa\x00\x00")
+	b.Write(make([]byte, 64000))
+	path := filepath.Join(t.TempDir(), "Song.wav")
+	if err := os.WriteFile(path, b.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	got, err := Read(t.Context(), path, nil)
+	runtime.ReadMemStats(&after)
+	if err != nil || len(got) != 1 || got[0].Title != "Song" || got[0].Unread {
+		t.Errorf("%d songs, %v", len(got), err)
+	}
+	if took := after.TotalAlloc - before.TotalAlloc; took > 6<<20 {
+		t.Errorf("%d MB were taken for it", took>>20)
+	}
+}
+
+// A song may lie beside a film in its file.
+func TestSongBesideAFilm(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "film.mka")
+	if out, err := exec.Command(testpath.FFmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=duration=1", "-f", "lavfi", "-i", "testsrc=d=1:s=320x240", "-metadata", "title=Fern", "-f", "matroska", path).CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	if got, err := Read(t.Context(), path, nil); err != nil || len(got) != 1 || got[0].Title != "Fern" {
+		t.Errorf("%+v, %v", got, err)
 	}
 }

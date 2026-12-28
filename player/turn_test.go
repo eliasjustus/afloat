@@ -70,6 +70,45 @@ func TestATurnSavesOnce(t *testing.T) {
 	})
 }
 
+// What can wait long doesn't hold up what waits for a moment only.
+func TestTheSoonerSaveCounts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		saves := 0
+		loop := NewLoop()
+		p := New(t.Context(), &sound{}, &outside{}, library.New(), library.NewQueue(), 0, loop.Post, func(part string, _ []byte) {
+			if part == "library" {
+				saves++
+			}
+		}, slog.New(slog.DiscardHandler))
+		stop, over := make(chan struct{}), make(chan struct{})
+		go func() { defer close(over); loop.Run(stop, p.Busy, p.Tick, p.EndTurn) }()
+		is := func(what string, want int) {
+			t.Helper()
+			synctest.Wait()
+			got := 0
+			loop.Do(func() { got = saves })
+			if got != want {
+				t.Errorf("%s: saved %d times, not %d", what, got, want)
+			}
+		}
+		for range 5 { // one row of files after another
+			loop.Do(func() { p.saveWithin(keepRead) })
+			time.Sleep(3 * time.Second)
+		}
+		is("files that are read", 0)
+		time.Sleep(6 * time.Second)
+		is("files that were read", 1)
+		loop.Do(func() { p.saveWithin(keepRead) })
+		loop.Do(func() { p.Changed() })
+		time.Sleep(keepLibrary + time.Millisecond)
+		is("a song that was played meanwhile", 2)
+		time.Sleep(time.Minute)
+		is("once for both", 2)
+		close(stop)
+		<-over
+	})
+}
+
 // Settings that change in the last turn are saved, too.
 func TestTheEndSavesSettings(t *testing.T) {
 	at(t, func(d *desk) {
@@ -275,7 +314,6 @@ func TestSignOutAfterTheLoop(t *testing.T) {
 		log := slog.New(slog.DiscardHandler)
 		dir := filepath.Join(t.TempDir(), "state")
 		os.Mkdir(dir, 0o700)
-		defer os.Chmod(dir, 0o700)
 		file := filepath.Join(dir, "library.json")
 		writer := state.NewWriter(log)
 		loop, w := NewLoop(), &web{}
@@ -301,7 +339,6 @@ func TestSignOutAfterTheLoop(t *testing.T) {
 		<-over
 		gone := make(chan struct{})
 		go func() { c.door.letGo(false); close(gone) }()
-		<-over
 		p.Close()
 		writer.Close()
 		<-gone

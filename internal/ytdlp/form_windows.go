@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"unicode/utf16"
+
+	"golang.org/x/sys/windows/registry"
 )
 
 // The release for Windows is an archive with yt-dlp.exe and the Python that it
@@ -16,8 +18,28 @@ import (
 const (
 	release = "yt-dlp_win.zip"
 	begins  = "yt-dlp.exe" // what is run of an unpacked one
-	unfit   = "The newest yt-dlp doesn't run on this Windows."
 )
+
+// guarded says that Smart App Control is on. Whoever makes yt-dlp doesn't sign
+// it, and then Windows starts it only where Microsoft knows that very file.
+// Tests have it their way.
+var guarded = func() bool {
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Control\CI\Policy`, registry.QUERY_VALUE)
+	if err != nil {
+		return false
+	}
+	defer k.Close()
+	on, _, err := k.GetIntegerValue("VerifiedAndReputablePolicyState")
+	return err == nil && on == 1
+}
+
+// unfit is what the listener is told of one that doesn't run here.
+func unfit() string {
+	if guarded() {
+		return "The newest yt-dlp doesn't run here: Smart App Control in Windows may be blocking it."
+	}
+	return "The newest yt-dlp doesn't run on this Windows."
+}
 
 func unpacks(b []byte) bool { return bytes.HasPrefix(b, []byte("PK")) }
 
@@ -30,7 +52,14 @@ func unpacked(string) (string, []string, error) { return "", nil, errors.New("it
 
 func ready(Copy, string) error { return nil }
 
-func python() string { return "its own" }
+// python is its own. With Smart App Control turned off, one that was refused
+// is tried again.
+func python() string {
+	if guarded() {
+		return "its own, guarded"
+	}
+	return "its own"
+}
 
 var productVersion = regexp.MustCompile(`ProductVersion\x00+([0-9.]+)`)
 

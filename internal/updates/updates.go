@@ -13,7 +13,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash"
 	"io"
 	"log/slog"
 	"net/http"
@@ -115,9 +114,8 @@ type Keeper struct {
 
 	wake chan struct{}
 
-	mu    sync.Mutex
-	note  note
-	known version.Updates // but whether it is on
+	mu   sync.Mutex
+	note note
 }
 
 // Open says what there is to say for the program self. Its Keeper does nothing
@@ -140,7 +138,6 @@ func Open(self string, place programs.Place, on bool, log *slog.Logger) *Keeper 
 	if raw, err := os.ReadFile(k.noteFile()); err == nil {
 		json.Unmarshal(raw, &k.note)
 	}
-	k.look()
 	return k
 }
 
@@ -152,9 +149,15 @@ func (k *Keeper) safe(u *url.URL) bool {
 	return u.Scheme == "https" || u.Hostname() == "127.0.0.1" && strings.HasPrefix(k.from, "http://127.0.0.1:")
 }
 
-// look works out what there is to say. k.mu is held, or nobody else has k.
-func (k *Keeper) look() {
-	s := version.Updates{Can: true, Heard: k.note.Heard}
+// State is what is known of newer versions. A click on a download may
+// have put one there since the last check.
+func (k *Keeper) State() version.Updates {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.client == nil {
+		return version.Updates{}
+	}
+	s := version.Updates{Can: true, On: k.on.Load(), Heard: k.note.Heard}
 	if u, err := url.Parse(k.from); err == nil {
 		s.From = u.Hostname()
 	}
@@ -163,18 +166,6 @@ func (k *Keeper) look() {
 	} else if v := k.note.Seen; version.Newer(v, k.runs) {
 		s.Seen, s.Left, s.Back = v, k.gaveUp(v), k.folder.Left(v) == programs.WentBack
 	}
-	k.known = s
-}
-
-// State is what is known of newer versions.
-func (k *Keeper) State() version.Updates {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	if k.client != nil { // a click on a download may have put one there
-		k.look()
-	}
-	s := k.known
-	s.On = s.Can && k.on.Load()
 	return s
 }
 
@@ -271,7 +262,6 @@ func (k *Keeper) once(ctx context.Context) {
 		k.log.Info("no newer version could be taken", "why", err)
 	}
 	k.save()
-	k.look()
 	k.mu.Unlock()
 	if k.Changed != nil {
 		k.Changed()
@@ -311,7 +301,7 @@ func (k *Keeper) fetch(ctx context.Context) (string, error) {
 	k.mu.Lock()
 	gaveUp := k.gaveUp(l.Version)
 	k.mu.Unlock()
-	if next := k.folder.At(programs.Next); !version.Newer(l.Version, k.runs) || gaveUp || next == l.Version && k.folder.Runs(next) {
+	if !version.Newer(l.Version, k.runs) || gaveUp || !k.folder.CanQueue(l.Version) {
 		return "", errNothing
 	}
 	part := ""
@@ -331,8 +321,11 @@ func (k *Keeper) fetch(ctx context.Context) (string, error) {
 		return "", errors.Join(ctx.Err(), err)
 	}
 	defer free()
+	if !k.folder.CanQueue(l.Version) {
+		return "", errNothing
+	}
 	if !k.folder.Runs(l.Version) {
-		if k.folder.Left(l.Version) != "" {
+		if part == "" || k.folder.Left(l.Version) != "" {
 			return "", errNothing
 		}
 		if err := k.folder.Add(filepath.Join(part, "version"), l.Version); err != nil {
@@ -475,7 +468,7 @@ func (k *Keeper) take(ctx context.Context, l list, part string) error {
 	if err != nil {
 		return err
 	}
-	if n != l.Size || !is(h, l.Sum) {
+	if n != l.Size || hex.EncodeToString(h.Sum(nil)) != l.Sum {
 		return errors.New("what came isn't what the list names")
 	}
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
@@ -503,8 +496,6 @@ func (k *Keeper) take(ctx context.Context, l list, part string) error {
 	}
 	return nil
 }
-
-func is(h hash.Hash, sum string) bool { return hex.EncodeToString(h.Sum(nil)) == sum }
 
 // try has every program load and say its version, in empty folders of their own.
 func try(ctx context.Context, dir, v string) error {

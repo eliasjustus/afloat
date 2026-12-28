@@ -151,7 +151,7 @@ func (p Place) checked() (Place, bool) {
 // along. Its songs are kept, whether or not the source is here now.
 func Outside(s Source) bool {
 	switch s {
-	case SoundCloud, YouTube, File, Name, "list", "person", "downloads", "afloat": // these mean something else here
+	case SoundCloud, YouTube, File, Name, "list", "person", "downloads", "afloat", "own", "from-file": // these mean something else here
 		return false
 	}
 	return sourceName.MatchString(string(s))

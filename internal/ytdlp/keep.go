@@ -19,9 +19,12 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
+	"afloat/internal/childproc"
 	"afloat/internal/fetch"
+	"afloat/internal/programs"
 	"afloat/source"
 	"afloat/state"
 )
@@ -58,8 +61,7 @@ var (
 // Keeper says which yt-dlp runs, and keeps one of Afloat's own up to date in
 // the cache. The computer's own is never changed; the newer of the two runs.
 type Keeper struct {
-	Changed func()        // what State says is another now; on any goroutine
-	Lent    func() string // the cache of another Keeper, whose own may run here too, "" while it may not; never changed here
+	Lent func() string // the cache of another Keeper, whose own may run here too, "" while it may not; never changed here
 
 	cache  string
 	log    *slog.Logger
@@ -72,11 +74,13 @@ type Keeper struct {
 	life   context.Context // ends with the player
 
 	mu       sync.Mutex
+	notify   func()
 	note     note
 	copies   map[string]Copy // unpacked, by the path of the file
 	asked    fileID          // the computer's own whose version was asked for
 	its      string          // that version, "" if it doesn't say
 	fetching *fetching
+	asks     bool // whether the one that runs still does
 }
 
 type fetching struct {
@@ -119,9 +123,9 @@ func Keep(ctx context.Context, cache string, kept bool, needed func() bool, log 
 		k.note.Now, k.note.Trial = k.note.Before, false
 		k.note.Before = nil
 		k.note.Looked, k.note.Heard = time.Time{}, time.Time{}
-	}
-	if k.note.Now != nil && !k.whole(k.note.Now) {
-		k.note.Now = nil
+		if k.note.Now != nil && !k.whole(k.note.Now) {
+			k.note.Now = nil
+		}
 	}
 	if k.note.Before != nil && !k.whole(k.note.Before) {
 		k.note.Before = nil
@@ -156,7 +160,7 @@ func (k *Keeper) tidy() {
 		}
 	}
 	removeOthers(k.folder(), keep...)
-	if real, err := LookAbs("yt-dlp"); err == nil {
+	if real, err := programs.LookAbs("yt-dlp"); err == nil {
 		files = append(files, real)
 	}
 	var names []string
@@ -190,39 +194,51 @@ func newer(a, b string) bool { return slices.Compare(numbers(a), numbers(b)) > 0
 // computers is the computer's own yt-dlp and its version. That is read from
 // it, or, where it is only a script that leads elsewhere, asked for once.
 func (k *Keeper) computers(ctx context.Context) (path, version string) {
-	path, err := LookAbs("yt-dlp")
+	path, err := programs.LookAbs("yt-dlp")
 	if err != nil {
 		return "", ""
 	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return "", ""
+	for range 2 { // try its replacement once if it changed while answering
+		info, err := os.Stat(path)
+		if err != nil {
+			return "", ""
+		}
+		id := identity(info)
+		k.mu.Lock()
+		known, its := k.asked == id, k.its
+		k.mu.Unlock()
+		if known {
+			return path, its
+		}
+		var v string
+		if info.Size() < fileLimit {
+			b, _ := os.ReadFile(path)
+			v = inside(b)
+		}
+		if v == "" {
+			v, err = k.says(ctx, path)
+			// A writer can close without changing the file identity.
+			if errors.Is(err, syscall.ETXTBSY) {
+				return path, ""
+			}
+		}
+		if ctx.Err() != nil {
+			return path, ""
+		}
+		k.mu.Lock()
+		current, err := os.Stat(path)
+		if err == nil && identity(current) == id {
+			k.its, k.asked = v, id
+			k.mu.Unlock()
+			return path, v
+		}
+		k.mu.Unlock()
 	}
-	id := identity(info)
-	k.mu.Lock()
-	its, known := k.its, k.asked == id
-	k.mu.Unlock()
-	if known {
-		return path, its
-	}
-	if info.Size() < fileLimit {
-		b, _ := os.ReadFile(path)
-		its = inside(b)
-	}
-	if its == "" {
-		its, _ = k.says(ctx, path)
-	}
-	if ctx.Err() != nil {
-		return path, ""
-	}
-	k.mu.Lock()
-	k.its, k.asked = its, id
-	k.mu.Unlock()
-	return path, its
+	return path, ""
 }
 
 // says asks a yt-dlp for its version.
-func (k *Keeper) says(ctx context.Context, path string, args ...string) (version string, late bool) {
+func (k *Keeper) says(ctx context.Context, path string, args ...string) (string, error) {
 	ctx, stop := context.WithTimeout(ctx, idle)
 	defer stop()
 	cmd := exec.CommandContext(ctx, path, append(args, "--ignore-config", "--no-plugin-dirs", "--version")...)
@@ -230,9 +246,9 @@ func (k *Keeper) says(ctx context.Context, path string, args ...string) (version
 	cmd.Env = append(os.Environ(), "PYTHONDONTWRITEBYTECODE=1")
 	out, err := cmd.Output()
 	if v := strings.TrimSpace(string(out)); err == nil && numbers(v) != nil {
-		return v, false
+		return v, nil
 	}
-	return "", ctx.Err() != nil
+	return "", cmp.Or(ctx.Err(), err)
 }
 
 type beforeKey struct{}
@@ -348,12 +364,12 @@ func (k *Keeper) missing() {
 
 // State is what is known of it now. It asks no program anything.
 func (k *Keeper) State() source.Tool {
-	path, _ := LookAbs("yt-dlp")
+	path, _ := programs.LookAbs("yt-dlp")
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	k.missing()
 	t := source.Tool{Program: "yt-dlp", Here: path != "", Kept: k.kept.Load(), Trouble: k.note.Trouble, Fetched: k.fetching != nil && k.fetching.now}
-	if path != "" {
+	if info, err := os.Stat(path); err == nil && identity(info) == k.asked {
 		t.Version = k.its
 	}
 	if o := k.note.Now; o != nil && t.Kept && (path == "" || newer(o.Version, t.Version) && !plugged(path)) {
@@ -386,7 +402,44 @@ func (k *Keeper) Again(ctx context.Context, by string, failed error) (context.Co
 		}
 	}
 	ctx = context.WithValue(ctx, beforeKey{}, "")
-	return ctx, k.fetch(ctx, true)
+	got := k.fetch(ctx, true)
+	if !got && err == nil {
+		go k.stillRuns(path, version)
+	}
+	return ctx, got
+}
+
+// stillRuns has the listener know where one of Afloat's own doesn't start any
+// more: Windows may refuse later what it let run before. No song waits for that.
+func (k *Keeper) stillRuns(path, version string) {
+	k.mu.Lock()
+	c, wait := k.copies[path], k.asks || k.note.Trouble != "" || filepath.Base(filepath.Dir(filepath.Dir(path))) != ownFolder
+	k.asks = k.asks || !wait
+	k.mu.Unlock()
+	if wait {
+		return
+	}
+	program, first, err := unpacked(path)
+	if c.app != "" {
+		program, first = c.program()
+		err = nil
+	}
+	says := ""
+	if err == nil {
+		says, err = k.says(k.life, program, first...)
+	}
+	k.mu.Lock()
+	k.asks = false
+	ill := says != version && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled)
+	if ill {
+		k.log.Info("yt-dlp doesn't run any more", "version", version, "err", err)
+		k.note.Trouble = unfit()
+		k.save()
+	}
+	k.mu.Unlock()
+	if ill {
+		k.changed()
+	}
 }
 
 // Played is told that a page plays, and by which yt-dlp it was found, with the
@@ -422,14 +475,15 @@ func (k *Keeper) played(ctx context.Context, path, version string, byIt bool) {
 }
 
 // maybeOurs says that a failure can be the tool's, and not the network's or a
-// source's that asks for quiet.
+// source's that asks for quiet, or that of a full disk.
 func maybeOurs(err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrNone) {
 		return false
 	}
 	text := strings.ToLower(err.Error())
-	return !slices.ContainsFunc([]string{"http error 429", "network is unreachable", "name resolution", "name or service not known", "no route to host", "connection re", "connection aborted", "timed out", "timeout",
-		"temporary failure", "urlopen error", "can't be reached"}, func(s string) bool { return strings.Contains(text, s) })
+	return strings.Contains(text, notABot) || // an old one is asked that sooner
+		!slices.ContainsFunc(append([]string{"http error 429", "network is unreachable", "name resolution", "name or service not known", "no route to host", "connection re", "connection aborted", "timed out", "timeout",
+			"temporary failure", "urlopen error", "can't be reached"}, childproc.Full...), func(s string) bool { return strings.Contains(text, s) })
 }
 
 func (k *Keeper) save() {
@@ -495,9 +549,19 @@ func (k *Keeper) fetch(ctx context.Context, now bool) bool {
 	}
 }
 
+// OnChange registers a callback for changes to State. It can run on any goroutine.
+func (k *Keeper) OnChange(notify func()) {
+	k.mu.Lock()
+	k.notify = notify
+	k.mu.Unlock()
+}
+
 func (k *Keeper) changed() {
-	if k.Changed != nil {
-		k.Changed()
+	k.mu.Lock()
+	notify := k.notify
+	k.mu.Unlock()
+	if notify != nil {
+		notify()
 	}
 }
 
@@ -536,7 +600,7 @@ func (k *Keeper) run(f *fetching, have string) {
 			k.note.Passed = append(k.note.Passed, by)
 		}
 		if f.now {
-			k.note.Trouble = unfit
+			k.note.Trouble = unfit()
 		}
 	case !errors.Is(err, errNothing) && ctx.Err() == nil && f.now:
 		k.note.Trouble = "Afloat can't fetch a newer yt-dlp. Install one yourself and it is used."
@@ -635,8 +699,8 @@ func (k *Keeper) newest(ctx context.Context, have string, f *fetching) (*own, Co
 	} else if err != nil {
 		return o, Copy{}, err
 	}
-	if says, late := k.says(ctx, path, first...); says != tag {
-		if late { // that is no fault of it
+	if says, err := k.says(ctx, path, first...); says != tag {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) { // that is no fault of it
 			return nil, Copy{}, cmp.Or(ctx.Err(), errors.New("it doesn't answer in time"))
 		}
 		if c.app != "" {

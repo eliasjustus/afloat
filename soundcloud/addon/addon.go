@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -21,6 +22,15 @@ import (
 )
 
 const version = "0.1"
+
+// takes is how many songs at once the Afloat that said so can take. The first
+// one doesn't say, and refuses more than 10,000.
+func takes(said string) int {
+	if n, err := strconv.Atoi(said); err == nil && n > 0 {
+		return n
+	}
+	return 10_000
+}
 
 // Run answers until its input ends.
 func Run() error { return run(nil) }
@@ -37,6 +47,7 @@ func run(ready func(*http.Client)) error {
 	ctx, stop := source.Told()
 	defer stop()
 	c := soundcloud.New(cache, log)
+	c.Most = takes(os.Getenv("AFLOAT_SONGS"))
 	if ready != nil {
 		ready(c.HTTP)
 	}

@@ -1,14 +1,53 @@
 R"glsl(
 // How the river takes the light. Shared by the water and by everything that lies in it.
 uniform sampler2D bath, slopes, colour, flow, tone, toneWas, quiet, wake;
-uniform float since_, change, vivid, vividWas;
 uniform vec2 answer; // how the water answers a hand: with a wake, with a light
 uniform float roam;  // waves of a bar that is pulled: what lies under them bends
 uniform vec4 lamp;
 uniform vec4 stock, second; // a light river's two colours; how light it is, and how dark what is written on it
 
-// Between two stirrings the picture goes on with the current.
-vec2 since(vec2 u) { return since_ > 0. ? u - texture(flow, u).zw * since_ * art.z / size : u; }
+uniform sampler2D apart, apartInk; // the picture before the last stirring, gone on with the current till then, without the one after it
+uniform float since_, change, vivid, vividWas, rest_; // rest_: how much of that is left
+
+// What the music plucks: strands of the river, like strings. For each which one, where on it in covers from the river's left
+// end, how far the light and the trembling have come by now, both ways, and how hard: less than 0 a fine one.
+uniform int plucks;
+uniform vec4 pluck[8];
+uniform float riverRuns; // the river's speed, by which its strands are told
+// How far aside it lies here in covers, how much lighter that part of the river is, how much a string shines: the river's
+// own picture asks once for it.
+vec4 shivers = vec4(0);
+vec4 shiver(vec2 u, float rough)
+{
+    vec2 p = riverAt(u);
+    vec4 here = texture(flow, p);
+    float goes = max(length(here.zw), .02), aside = 0., taut = smoothstep(.3, .8, goes / riverRuns); // slack water has none
+    if (taut == 0.) return vec4(0);
+    float x = p.x * (1. + windowed) * size.x / measure;
+    vec2 lit = vec2(0);
+    for (int k = 0; k < plucks; k++) {
+        vec4 s = pluck[k];
+        bool fine = s.w < 0.;
+        float off = (here.y - s.x) * riverRuns / goes, ends = 1. - off * off / (fine ? .012 : .06); // in covers
+        if (ends < 0.) continue;
+        vec2 far = (x - s.y + vec2(-s.z, s.z)) * vec2(1, -1) / .7; // beyond where it has come to, more than 0
+        vec2 there = abs(s.w) * taut * exp(mix(far, -9. * far * far, step(0., far)));
+        float bends = .7 * there.x * cos(6. * far.x) + .5 * there.y * cos(6. * far.y), near = off / (fine ? .05 : .13), line = (off + .015 * bends) / ((fine ? .0057 : .010) * rough);
+        near = exp(-near * near);
+        aside += near * bends;
+        lit += vec2(near * abs(bends), (.8 * there.x + .6 * there.y) * (exp(-line * line) + .15 / (1. + .15 * line * line)) * ends / sqrt(rough));
+    }
+    return vec4(vec2(-here.w, here.z) / goes * aside * .03, lit);
+}
+// Between two stirrings the picture goes on with the current. Where a stirring made something else of it (at the cover's
+// rim above all, where water comes and goes) it doesn't jump there, it goes over till the next.
+vec2 since(vec2 u) {
+    vec2 p = riverAt(u) + shivers.xy * measure / size * (1.-.5*windowed);
+    return p - texture(flow,p).zw * since_ * measure / size * (1.-.5*windowed);
+}
+// High water catches more light than low water.
+float lifts(vec2 u) { float h = texture(flow, u).x; return 1. + clamp(h * (h < 0. ? 1.3 : 2.), -.5, .8); }
+vec4 inked(vec2 u) { u = since(u); vec4 d = texture(colour, u); return rest_ > 0. ? max(d + rest_ * texture(apartInk, u), 0.) : d; }
 // How the waves lean.
 vec2 waked(vec2 u)
 {
@@ -23,13 +62,28 @@ vec2 waked(vec2 u)
     return .6 * w * answer.x * 4.;
 }
 struct Look { float light, soft; vec2 lean; };
+#ifdef TOLD // the water has told at every place what it is like there: see World::tells
+uniform sampler2D told, toldInk, toldWaves;
+Look lookHere(vec2 u) { vec4 k = texture(told, vec2(u.x, 1. - u.y)); return Look(k.x, k.y, k.zw); }
+vec4 inkHere(vec2 u) { return texture(toldInk, vec2(u.x, 1. - u.y)); }
+vec2 wakedHere(vec2 u) { return texture(toldWaves, vec2(u.x, 1. - u.y)).xy; }
+#else
+Look look(vec2 u);
+Look lookHere(vec2 u) { return look(u); }
+vec4 inkHere(vec2 u) { return inked(u); }
+vec2 wakedHere(vec2 u) { return waked(u); }
+#endif
 Look look(vec2 u)
 {
+    vec2 screen = u;
     u = since(u);
     vec4 k = texture(slopes, u);
-    vec2 n = k.xy, w = waked(u) * 2.6;
+    vec4 a = rest_ > 0. ? rest_ * texture(apart, u) : vec4(0);
+    vec2 n = k.xy + a.zw, w = waked(screen) * 2.6;
+    n /= max(1., length(n) * 1.001);
     if (dot(w, w) > 1e-6) { n = n / sqrt(max(1. - dot(n, n), .01)) + w; n /= sqrt(1. + dot(n, n)); }
-    return Look(softly(bath, u, 0.).r * 1.25 - .25 * k.w, k.z, n);
+    float up = lifts(u) * (1. + 1.2 * shivers.z);
+    return Look(max(((softly(bath, u, 0.).r + stands) * 1.25 - .25 * k.w) * up + a.x, 0.), k.z * up + a.y, n);
 }
 // The light on the metal. Round words it is calmer.
 float shine(vec2 n, float words)
@@ -68,6 +122,9 @@ vec3 printed(Look l, vec4 d, float words)
     c *= 1. + calm * (mix(.16, .07, second.a) * max(rise, 0.) - .13 * max(-rise, 0.) - mix(.16, .11, second.a) * deep);
     float white = calm * smoothstep(.72, 1., up - .25 * side) * smoothstep(.10, .5, fold); // where it catches the light
     c = clamp(c + (1. - c) * white * mix(.10, .45, second.a), 0., 1.);
+    // Grazing light picks out the folds even when the ink and paper are close.
+    float glint = smoothstep(.015,.53, rise) * (.72 + .28*smoothstep(.04,.23,fold));
+    c += calm * second.a * ((1. - c) * glint * .77 - c * .36 * smoothstep(.02,.48,-rise));
     // No tone goes far where words would be lost on it. That holds everywhere: only round words it would show as a patch.
     float bright = max(dot(pow(c, vec3(2.2)), vec3(.2126, .7152, .0722)), 1e-4), less = .42 - .17 * words;
     float most = mix(min(bright, .145 + (bright - .145) * less), max(bright, .37 + (bright - .37) * less), second.a);

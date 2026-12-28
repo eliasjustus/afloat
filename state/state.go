@@ -4,10 +4,12 @@
 package state
 
 import (
-	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"time"
@@ -26,6 +28,10 @@ type Dirs struct {
 // LibraryFile and QueueFile are the state files' paths.
 func (d Dirs) LibraryFile() string { return filepath.Join(d.State, "library.json") }
 func (d Dirs) QueueFile() string   { return filepath.Join(d.State, "queue.json") }
+
+// PlaceFile is where it is kept how far a song has played since the queue was
+// last written.
+func (d Dirs) PlaceFile() string { return filepath.Join(d.State, "place.json") }
 
 // SettingsFile is the settings' path, and LogFile the log's.
 func (d Dirs) SettingsFile() string  { return filepath.Join(d.State, "settings.json") }
@@ -118,8 +124,8 @@ func (b *Broken) Error() string {
 
 func (b *Broken) Unwrap() error { return b.Err }
 
-// Unpreserved reports a file that could not be read and could not be set
-// aside either. Its part starts empty, but nothing may be saved over it.
+// Unpreserved reports a file that could not be opened, or that could not be
+// read and not be set aside either. Its part starts empty, but nothing may be saved over it.
 type Unpreserved struct {
 	File string
 	Err  error
@@ -139,17 +145,18 @@ func Newer(raw []byte, known int) bool {
 }
 
 // load reads file with decode. A missing file is fine and changes nothing. A
-// file that can't be read is set aside and reported as *Broken. If a newer
+// file that makes no sense is set aside and reported as *Broken. If a newer
 // version wrote it, the copy from before that is read, if there is one.
 func (d Dirs) load(file string, decode func([]byte) error) error {
 	raw, err := os.ReadFile(file)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	if err == nil {
-		if err = decode(raw); err == nil {
-			return nil
-		}
+	if err != nil { // it may be whole, and there again in a moment
+		return &Unpreserved{File: file, Err: err}
+	}
+	if err = decode(raw); err == nil {
+		return nil
 	}
 	var back time.Time
 	var moved string
@@ -206,6 +213,41 @@ type queueFile struct {
 	Offset  int64           `json:"offset_ms"` // how far the current song had played
 	Queue   library.Saved   `json:"queue"`
 	Places  []library.Place `json:"places"`
+	// Written is when, in nanoseconds: a song that is begun again leaves the
+	// same queue, and the place of its last hearing isn't this one's.
+	Written int64 `json:"written,omitempty"`
+}
+
+// placeFile is how far the current song of one written queue has played. The
+// queue can be megabytes, and this is written again and again while it plays.
+type placeFile struct {
+	Queue  string `json:"queue"` // which one, see Mark
+	Offset int64  `json:"offset_ms"`
+}
+
+// Mark tells a queue as it was written from every other one.
+func Mark(queue []byte) string {
+	sum := sha256.Sum256(queue)
+	return hex.EncodeToString(sum[:16])
+}
+
+// EncodePlace returns how far the current song of the queue with that mark has
+// played, for saving.
+func EncodePlace(mark string, offset time.Duration) ([]byte, error) {
+	return json.Marshal(placeFile{mark, max(0, offset.Milliseconds())})
+}
+
+func validOffset(ms int64) bool { return ms >= 0 && ms <= math.MaxInt64/int64(time.Millisecond) }
+
+// place is how far the song had played, if that was kept for this very queue.
+// Where it wasn't, or can't be read, what the queue says holds.
+func (d Dirs) place(queue []byte) (time.Duration, bool) {
+	raw, err := os.ReadFile(d.PlaceFile())
+	var f placeFile
+	if err != nil || json.Unmarshal(raw, &f) != nil || f.Queue != Mark(queue) || !validOffset(f.Offset) {
+		return 0, false
+	}
+	return time.Duration(f.Offset) * time.Millisecond, true
 }
 
 // LoadQueue reads the queue and how far its current song had played. A
@@ -215,24 +257,28 @@ func (d Dirs) LoadQueue(l *library.Library) (*library.Queue, time.Duration, erro
 	q, offset := library.NewQueue(), time.Duration(0)
 	err := d.load(d.QueueFile(), func(raw []byte) error {
 		var f queueFile
-		dec := json.NewDecoder(bytes.NewReader(raw))
-		if err := dec.Decode(&f); err != nil {
+		if err := json.Unmarshal(raw, &f); err != nil {
 			return err
-		}
-		if dec.More() {
-			return errors.New("trailing data")
 		}
 		if f.Version != formats {
 			return fmt.Errorf("version %d, want 1", f.Version)
 		}
-		if a := f.Queue.Away; a != nil && !l.Adopt(f.Places, a.Songs) {
-			f.Queue.Away = nil
-		}
 		read, ok := library.Restore(f.Queue)
-		if !ok || f.Offset < 0 || !l.Adopt(f.Places, f.Queue.Songs) {
+		if !ok || !validOffset(f.Offset) || !l.Adopt(f.Places, f.Queue.Songs) {
 			return errors.New("inconsistent queue")
 		}
+		if a := read.Away(); a != nil {
+			for _, k := range a.Songs {
+				if !l.Has(k) {
+					read.Forget()
+					break
+				}
+			}
+		}
 		q, offset = read, time.Duration(f.Offset)*time.Millisecond
+		if at, ok := d.place(raw); ok {
+			offset = at
+		}
 		return nil
 	})
 	return q, offset, err
@@ -241,7 +287,7 @@ func (d Dirs) LoadQueue(l *library.Library) (*library.Queue, time.Duration, erro
 // EncodeQueue returns the queue and how far its current song has played for
 // saving.
 func EncodeQueue(l *library.Library, q library.Saved, offset time.Duration) ([]byte, error) {
-	f := queueFile{Version: formats, Offset: max(0, offset.Milliseconds()), Queue: q}
+	f := queueFile{Version: formats, Offset: max(0, offset.Milliseconds()), Queue: q, Written: time.Now().UnixNano()}
 	seen := map[library.Key]bool{}
 	for _, k := range q.All() {
 		if !seen[k] {

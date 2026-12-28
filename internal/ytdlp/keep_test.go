@@ -199,7 +199,7 @@ func TestFetchedWhereThereIsNone(t *testing.T) {
 	o := open(t)
 	o.m.release("2027.01.05", time.Hour, tool("2027.01.05"))
 	var said atomic.Int32
-	o.Changed = func() { said.Add(1) }
+	o.OnChange(func() { said.Add(1) })
 	if got := o.runs(t.Context()); got != "2027.01.05" {
 		t.Fatal(got)
 	}
@@ -267,6 +267,9 @@ func TestOldOnePlaysNothing(t *testing.T) {
 			t.Errorf("%q has another fetched", not)
 		}
 	}
+	if !maybeOurs(failure(errors.New("it ended"), "ERROR: [youtube] x: Sign in to confirm you’re not a bot.")) {
+		t.Error("an old one that YouTube takes for a bot stays")
+	}
 	ctx, ok := o.fails(t.Context(), refused)
 	if got := o.runs(ctx); !ok || got != "2027.01.05" {
 		t.Fatalf("%v, %s", ok, got)
@@ -320,7 +323,7 @@ func TestBadRelease(t *testing.T) {
 		o.later = 50 * time.Hour
 		o.plays(t.Context())
 		o.rests()
-		if got := o.runs(t.Context()); got != "2026.12.12" || strings.Contains(strings.Join(o.m.told(), " ")+" ", "yt-dlp ") {
+		if got := o.runs(t.Context()); got != "2026.12.12" || slices.Contains(o.m.told(), release) {
 			t.Errorf("%s: it is taken again: %s", first, got)
 		}
 		o.m.release("2027.01.09", 100*time.Hour, tool("2027.01.09"))
@@ -336,6 +339,10 @@ func TestBadRelease(t *testing.T) {
 
 // Nothing runs or stays that isn't the makers' newest.
 func TestNotTheirs(t *testing.T) {
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("followed a redirect to plain HTTP")
+	}))
+	defer plain.Close()
 	other, _ := rsa.GenerateKey(rand.Reader, 2048)
 	for name, change := range map[string]func(m *maker){
 		"another key":        func(m *maker) { m.files["SHA2-256SUMS.sig"] = signs(other, m.files["SHA2-256SUMS"], time.Now()) },
@@ -366,7 +373,7 @@ func TestNotTheirs(t *testing.T) {
 				if !strings.HasPrefix(r.URL.Path, "/files/") {
 					return false
 				}
-				http.Redirect(w, r, "http://127.0.0.1:9/x", http.StatusFound)
+				http.Redirect(w, r, plain.URL, http.StatusFound)
 				return true
 			}
 		},
@@ -420,7 +427,7 @@ func TestDoesntRunHere(t *testing.T) {
 	if got := o.runs(t.Context()); got != "2026.12.12" || len(o.here()) != 0 {
 		t.Errorf("%s runs, %v is left", got, o.here())
 	}
-	if trouble := o.State().Trouble; trouble != unfit {
+	if trouble := o.State().Trouble; trouble != unfit() {
 		t.Errorf("%q", trouble)
 	}
 	o.m.told()
@@ -430,11 +437,11 @@ func TestDoesntRunHere(t *testing.T) {
 	if all := strings.Join(o.m.told(), " ") + " "; strings.Contains(all, release+" ") || !strings.Contains(all, "latest") {
 		t.Errorf("asked %s", all)
 	}
-	if trouble := o.State().Trouble; trouble != unfit {
+	if trouble := o.State().Trouble; trouble != unfit() {
 		t.Errorf("later: %q", trouble)
 	}
 	o.starts()
-	if trouble := o.State().Trouble; trouble != unfit {
+	if trouble := o.State().Trouble; trouble != unfit() {
 		t.Errorf("after a restart: %q", trouble)
 	}
 	o.plays(t.Context())
@@ -452,6 +459,42 @@ func TestDoesntRunHere(t *testing.T) {
 	if all := strings.Join(o.m.told(), " ") + " "; !strings.Contains(all, release+" ") {
 		t.Errorf("with another Python only %s was asked for", all)
 	}
+}
+
+// Windows may refuse one later that it let run before.
+func TestDoesntRunAnyMore(t *testing.T) {
+	o := open(t)
+	o.m.release("2027.01.05", 100*time.Hour, tool("2027.01.05"))
+	o.plays(t.Context())
+	o.rests()
+	settles := func(what, want string) {
+		t.Helper()
+		for i := 0; o.State().Trouble != want; i++ {
+			if time.Sleep(20 * time.Millisecond); i > 500 {
+				t.Fatalf("%s: %q", what, o.State().Trouble)
+			}
+		}
+	}
+	asked := func() bool { o.mu.Lock(); defer o.mu.Unlock(); return !o.asks }
+	o.fails(t.Context(), refused) // a song that nobody can play
+	for !asked() {
+		time.Sleep(20 * time.Millisecond)
+	}
+	settles("though it runs", "")
+	o.mu.Lock()
+	begin := filepath.Join(o.copies[o.file(o.note.Now)].app, begins)
+	o.mu.Unlock()
+	good, _ := os.ReadFile(begin)
+	os.WriteFile(begin, []byte("no program ("), 0o755)
+	if _, ok := o.Again(t.Context(), o.by, refused); ok {
+		t.Error("another try")
+	}
+	settles("refused", unfit())
+	o.starts()
+	settles("after a restart", unfit())
+	os.WriteFile(begin, good, 0o755)
+	o.plays(t.Context())
+	settles("though songs play", "")
 }
 
 // Nobody has to wait for it, and nothing is fetched for whoever doesn't want it.
@@ -744,5 +787,28 @@ func TestLent(t *testing.T) {
 	}
 	if got := o.runs(ctx); got != ErrNone.Error() {
 		t.Errorf("one that was changed: %s", got)
+	}
+}
+
+// A probe can finish while the caller connects the keeper to the window.
+func TestChangeRegistration(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	k := &Keeper{}
+	var calls atomic.Int32
+	cb := func() { k.State(); calls.Add(1) }
+	k.OnChange(cb)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 10 {
+			k.changed()
+		}
+	}()
+	for range 10 {
+		k.OnChange(cb)
+	}
+	<-done
+	if calls.Load() != 10 {
+		t.Fatalf("%d changes", calls.Load())
 	}
 }

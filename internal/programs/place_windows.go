@@ -31,14 +31,8 @@ type Place struct {
 
 // Usual is that place for the listener whose home it is.
 func Usual(home string) Place {
-	dir := func(name, usual string) string {
-		if d := os.Getenv(name); filepath.IsAbs(d) {
-			return d
-		}
-		return filepath.Join(home, usual)
-	}
-	return Place{Folder(filepath.Join(dir("LOCALAPPDATA", `AppData\Local`), `Programs\Afloat`)),
-		filepath.Join(dir("APPDATA", `AppData\Roaming`), `Microsoft\Windows\Start Menu\Programs\Afloat.lnk`),
+	return Place{Folder(filepath.Join(directory(home, "LOCALAPPDATA", `AppData\Local`), `Programs\Afloat`)),
+		filepath.Join(directory(home, "APPDATA", `AppData\Roaming`), `Microsoft\Windows\Start Menu\Programs\Afloat.lnk`),
 		`Software\Microsoft\Windows\CurrentVersion\Uninstall\Afloat`, `Software\Microsoft\Windows\CurrentVersion\Run`}
 }
 

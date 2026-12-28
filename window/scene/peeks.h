@@ -12,6 +12,7 @@ public:
 
 private:
     Shared &on_;
+    float edge_ = 0; // how far the first glimpse has come, never a target by itself
     float out_ = 0;                 // how far they do
     double from_ = 0, last_ = -99; // since when a hand is there, and when it last was
 

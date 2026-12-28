@@ -9,15 +9,18 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
+
+	"afloat/internal/patient"
 )
 
 // The real sound service, PipeWire, in a box of its own: no sound card, no
 // session bus, no other service is there, so nothing is heard and nothing
 // of the desktop is touched. It is killed while a track plays. Back after a
-// second, it gets the track from where it was, every frame in order; gone
+// second, it gets the track from where it was, in order; gone
 // for good, the output says so. On a busy computer a dropout is no failure,
 // as long as a second without one follows.
 func TestSoundServiceGoes(t *testing.T) {
@@ -104,9 +107,13 @@ context.objects = [ { factory = adapter args = { factory.name = support.null-aud
 	}
 
 	// plays waits for a second of the track without a gap, and checks that
-	// all of it came in order, once.
+	// all of it came in order, once. A service that comes too late hands out
+	// its last block again, or the beginning of it: that is a dropout too,
+	// where others kept the computer busy for half of the time.
+	const block = 2048
 	plays := func(what string) {
 		t.Helper()
+		began, before, late := time.Now(), patient.Waited(), false
 		await(t, what, func() bool {
 			run, last := 0, int64(-1)
 			for _, s := range got() {
@@ -116,7 +123,13 @@ context.objects = [ { factory = adapter args = { factory.name = support.null-aud
 					continue
 				}
 				if k <= last {
-					t.Fatalf("%s: frame %d after frame %d", what, k, last)
+					late = late || patient.Waited()-before > time.Since(began)/2
+					if !late || last-k >= block {
+						t.Fatalf("%s: frame %d after frame %d", what, k, last)
+					}
+				}
+				if k != last+1 {
+					run = 0 // a dropout: start counting again
 				}
 				run, last = run+1, k
 				if run >= sampleRate {
@@ -130,6 +143,16 @@ context.objects = [ { factory = adapter args = { factory.name = support.null-aud
 	down := up()
 	b := newBackend()
 	b.out.lostFor = time.Minute // the service takes its time on a busy computer
+	// The service counts as back once its output is recorded: what is played before isn't lost.
+	var back atomic.Bool
+	back.Store(true)
+	opens := b.out.open
+	b.out.open = func() (device, error) {
+		if !back.Load() {
+			return nil, errGone
+		}
+		return opens()
+	}
 	if err := b.out.Open(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -137,6 +160,7 @@ context.objects = [ { factory = adapter args = { factory.name = support.null-aud
 	a := &coded{track: 8}
 	b.commit(codedTrack(b, a), 0)
 	plays("the start")
+	back.Store(false)
 	down()
 	was := framesOf(got(), 8)
 	mu.Lock()
@@ -144,8 +168,12 @@ context.objects = [ { factory = adapter args = { factory.name = support.null-aud
 	mu.Unlock()
 	time.Sleep(time.Second)
 	down = up()
+	back.Store(true)
 	plays("after the service came back")
-	t.Logf("%d frames between the last one before and the first one after", framesOf(got(), 8)[0]-was[len(was)-1]-1)
+	// Allow the old device's buffer and another for the service and recorder.
+	if lost := framesOf(got(), 8)[0] - was[len(was)-1] - 1; lost < 0 || lost > 2*deviceFrames {
+		t.Fatalf("%d frames missed across the restart, want 0..%d", lost, 2*deviceFrames)
+	}
 
 	b.out.devMu.Lock()
 	b.out.lostFor = 3 * time.Second

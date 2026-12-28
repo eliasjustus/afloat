@@ -164,7 +164,7 @@ func TestFilesThatArentTaken(t *testing.T) {
 	sig := bytes.Fields(bytes.SplitN(good, []byte("\n"), 3)[1])[1]
 	flip := func(b []byte, at int) []byte { b = slices.Clone(b); b[at] ^= 1; return b }
 	signed := func(set func(*About)) []byte { // by hand: Make refuses it
-		a := About{Product: product, ID: "invented", Name: "Invented", Version: "0.1", System: System, Line: 1, Day: "2026-12-24", Size: 3, Sum: strings.Repeat("0", 64)}
+		a := About{Product: product, ID: "invented", Name: "Invented", Version: "0.1", System: System, Line: 1, Size: 3, Sum: strings.Repeat("0", 64)}
 		set(&a)
 		about := fmt.Appendf(nil, `{"product":%q,"id":%q,"name":%q,"version":%q,"system":%q,"line":%d,"size":%d,"sum":%q,"from":%q}`, a.Product, a.ID, a.Name, a.Version, a.System, a.Line, a.Size, a.Sum, a.From)
 		return slices.Concat([]byte(first+"\n"+m.key()+" "+base64.StdEncoding.EncodeToString(ed25519.Sign(m.private, signs(about)))+"\n"), about, []byte("\none"))
@@ -316,11 +316,11 @@ func TestUpdate(t *testing.T) {
 	}
 	next()
 	runs(t, s, "invented", "three")
-	if !s.Failed("invented") {
+	if !s.Failed("invented", false) {
 		t.Error("it doesn't go back")
 	}
 	runs(t, s, "invented", "one")
-	if s.Failed("invented") {
+	if s.Failed("invented", false) {
 		t.Error("it goes back further than there is")
 	}
 	next()
@@ -341,10 +341,29 @@ func TestUpdate(t *testing.T) {
 	}
 	next()
 	s.Answered("invented", nil)
-	if s.Failed("invented") {
+	if s.Failed("invented", false) {
 		t.Error("back from one that has answered")
 	}
 	runs(t, s, "invented", "four")
+	// One that was only late comes again, once.
+	gives("0.5", "five")
+	for _, want := range []error{nil, ErrPassed} {
+		if _, err := s.Update(t.Context(), "invented"); err != nil {
+			t.Fatal(err)
+		}
+		next()
+		runs(t, s, "invented", "five")
+		if !s.Failed("invented", true) {
+			t.Error("it doesn't go back")
+		}
+		next()
+		runs(t, s, "invented", "four")
+		if want != nil {
+			if _, err := s.Update(t.Context(), "invented"); !errors.Is(err, want) {
+				t.Error("it was late twice:", err)
+			}
+		}
+	}
 }
 
 func TestUpdatesThatArentTaken(t *testing.T) {
@@ -515,7 +534,7 @@ func TestSecondOne(t *testing.T) {
 		t.Error(err)
 	}
 	o.Answered("invented", []byte("{}"))
-	o.Failed("invented")
+	o.Failed("invented", false)
 	if _, err := os.Stat(filepath.Join(s.folder, ".new-1")); err != nil {
 		t.Error(err)
 	}
@@ -669,7 +688,7 @@ func TestDue(t *testing.T) {
 	if _, ok := s.Due("another"); ok {
 		t.Error("one that isn't here")
 	}
-	mute, _ := m.makes(t, "mute", "0.1", "one", func(*About) {})
+	mute, _ := m.makes(t, "mute", "0.1", "one")
 	if got, err := s.Get(t.Context(), "a", func(string) ([]byte, error) { return mute, nil }); err != nil {
 		t.Fatal(err)
 	} else if _, err := s.Add(t.Context(), got); err != nil {

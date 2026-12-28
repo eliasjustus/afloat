@@ -51,11 +51,11 @@ func invented(dir string) Source {
 				p.Title = strings.Repeat("x", most+10)
 				return []library.Place{p}, nil
 			case "many":
-				return slices.Repeat([]library.Place{known("a")}, songsMax+1), nil
+				return slices.Repeat([]library.Place{known("a")}, SongsMax+1), nil
 			case "long names":
 				p := known("a")
 				p.Title = strings.Repeat("誰", 200)
-				return slices.Repeat([]library.Place{p}, songsMax), nil
+				return slices.Repeat([]library.Place{p}, SongsMax), nil
 			case "half":
 				return slices.Repeat([]library.Place{known("a")}, piece+1), errors.New("it broke off")
 			case "limited":
@@ -80,7 +80,7 @@ func invented(dir string) Source {
 			if w.Way == "second" {
 				return Stream{URL: "http://media.example/b", Plain: true, By: "two"}, nil
 			}
-			return Stream{URL: "https://media.example/a?x=1&y=<2>", HLS: true, Length: 90 * time.Second, Headers: map[string]string{"X-A": "1"}, Cookies: "a=1; Domain=media.example", By: "one"}, nil
+			return Stream{URL: "https://media.example/a?x=1&y=<2>", HLS: true, Length: 90 * time.Second, Headers: map[string]string{"X-A": "1"}, Cookies: "a=1; Domain=media.example", By: "one", Excerpt: true}, nil
 		},
 		Again: func(ctx context.Context, by, way string, failed error) (string, error) {
 			if by != "one" || KindOf(failed) != Passing || !strings.Contains(failed.Error(), "refused") {
@@ -232,7 +232,7 @@ func TestLineLongAnswers(t *testing.T) {
 			t.Error(words, "was taken")
 		}
 	}
-	if got, err := s.Search(t.Context(), "long names"); err != nil || len(got) != songsMax || got[songsMax-1].Title != got[0].Title {
+	if got, err := s.Search(t.Context(), "long names"); err != nil || len(got) != SongsMax || got[SongsMax-1].Title != got[0].Title {
 		t.Error(len(got), err)
 	}
 	if got, err := s.Search(t.Context(), "half"); err == nil || got != nil {
@@ -583,6 +583,7 @@ func TestLineHearsOfEveryPrivateSong(t *testing.T) {
 	heard := map[library.Key]bool{}
 	_, s, _ := served(t, func(p *Program) { p.Known.Private = func(k library.Key) { heard[k] = true } })
 	for range 3 {
+		clear(heard)
 		if _, err := s.Search(t.Context(), "hides 10000"); err != nil || len(heard) != 10000 {
 			t.Fatal(len(heard), err)
 		}

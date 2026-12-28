@@ -52,6 +52,7 @@ type note struct {
 	Trial  bool      `json:"trial,omitempty"`
 	Seen   string    `json:"seen"`             // the newest version there ever was here
 	Passed []string  `json:"passed,omitempty"` // sums of those that didn't start
+	Late   string    `json:"late,omitempty"`   // the sum of one that didn't start in time once
 	Looked time.Time `json:"looked,omitzero"`  // when it was last asked for a newer one
 	Heard  time.Time `json:"heard,omitzero"`   // and there was an answer
 
@@ -93,7 +94,7 @@ func Open(ctx context.Context, folder, ours string, try func(context.Context, li
 			os.RemoveAll(filepath.Join(folder, e.Name()))
 			continue
 		}
-		if !e.IsDir() || !(About{ID: id, Name: "x", Version: "1.0", Line: 1, Size: 1, Sum: strings.Repeat("0", 64)}).sound() {
+		if !e.IsDir() || !sourceID(id) {
 			continue
 		}
 		raw, err := os.ReadFile(s.path(id, "note.json"))
@@ -219,7 +220,7 @@ func (s *Shelf) change(id library.Source, f func(n *note)) error {
 	return nil
 }
 
-// All are the sources that are here, by name.
+// All are the sources that are here, by ID.
 func (s *Shelf) All() (all []Added) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -297,13 +298,19 @@ func (s *Shelf) Answered(id library.Source, said []byte) {
 	}
 }
 
-// Failed is told that it doesn't start. true: the one before runs now.
-func (s *Shelf) Failed(id library.Source) bool {
+// Failed is told that it doesn't start, or late: not in the time it had. true:
+// the one before runs now. A busy computer may be to blame for being late once,
+// so such a one can come again.
+func (s *Shelf) Failed(id library.Source, late bool) bool {
 	back := false
 	goBack := func(n *note) {
 		if back = n.Trial && n.Before != nil && n.Now != nil; back {
 			s.log.Error("a source's new program doesn't start, so the one before stays", "of", id, "version", n.Now.Version, "before", n.Before.Version)
-			n.Passed = append(n.Passed, n.Now.Sum)
+			if late && n.Late != n.Now.Sum {
+				n.Late = n.Now.Sum
+			} else {
+				n.Passed = append(n.Passed, n.Now.Sum)
+			}
 			n.Now, n.Before, n.Trial = n.Before, nil, false
 		}
 	}
@@ -569,11 +576,8 @@ func (s *Shelf) Update(ctx context.Context, id library.Source) (Added, error) {
 		return Added{}, err
 	}
 	list, err := open(b)
-	if err != nil && !errors.Is(err, ErrLine) {
+	if err != nil {
 		return Added{}, err
-	}
-	if err != nil { // signed by whom isn't known
-		return Added{}, ErrLine
 	}
 	if list.key != n.Key || list.ID != id {
 		return Added{}, ErrMaker

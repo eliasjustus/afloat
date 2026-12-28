@@ -5,6 +5,7 @@ import (
 	"math/rand/v2"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -75,6 +76,12 @@ func TestSameRecording(t *testing.T) {
 		a, b := at(sc1, c.title, c.artist, c.seconds), at(yt1, c.title2, c.artist2, c.seconds2)
 		if SameRecording(a, b) != c.want || SameRecording(b, a) != c.want {
 			t.Errorf("%q by %q against %q by %q: want %v both ways", c.title, c.artist, c.title2, c.artist2, c.want)
+		}
+		for _, two := range [][]Place{{a, b}, {b, a}} {
+			l := New()
+			if l.Put(two...); l.Same(sc1, yt1) != c.want {
+				t.Errorf("%q by %q, then %q by %q: one row is %v", two[0].Title, two[0].Artist, two[1].Title, two[1].Artist, !c.want)
+			}
 		}
 	}
 }
@@ -214,6 +221,11 @@ func TestOnlyPublicNamesLeave(t *testing.T) {
 	if _, ok := l.Name(yt1); ok {
 		t.Fatal("told the length of an excerpt")
 	}
+	short.Length = 200 * time.Second // of the whole song
+	l.Put(short)
+	if p, ok := l.Name(yt1); !ok || p.Length != short.Length {
+		t.Fatal("a song of which only an excerpt plays isn't looked for elsewhere")
+	}
 }
 
 func TestMirrorLeavesOwnThingsAlone(t *testing.T) {
@@ -310,6 +322,9 @@ func TestHistoryNewestFirstAndLimited(t *testing.T) {
 	l := New()
 	l.Put(at(sc1, "a", "b", 1), at(sc2, "c", "d", 1))
 	l.Played("soundcloud:unknown", day)
+	if len(l.History()) != 0 {
+		t.Fatal("unknown song recorded")
+	}
 	for i := range HistoryLimit + 5 {
 		l.Played(sc1, day.Add(time.Duration(i)*time.Minute))
 	}
@@ -646,7 +661,6 @@ func TestMirrorSoFar(t *testing.T) {
 // a whole reading does.
 func TestPrivateBeforeItIsKnown(t *testing.T) {
 	p := at(sc1, "One", "A", 100)
-	p.Public = true
 	l := New()
 	if !l.Hide([]Key{sc1}) || l.Hide([]Key{sc1}) {
 		t.Error("news twice, or not at all")
@@ -692,7 +706,6 @@ func TestPrivateBeforeItIsKnown(t *testing.T) {
 // What a page says while an older reading runs holds when that ends.
 func TestPrivatePageDuringAReading(t *testing.T) {
 	p := at(sc1, "One", "A", 100)
-	p.Public = true
 	hidden := p
 	hidden.Public = false
 	l := New()
@@ -716,7 +729,6 @@ func TestSignedOut(t *testing.T) {
 	fill := func() *Library {
 		l := New()
 		open, closed := at("soundcloud:1", "Open", "Someone", 100), at("soundcloud:2", "Closed", "Someone", 200)
-		open.Public = true
 		closed.Public = false
 		k := []Key{open.Key, closed.Key}
 		l.Mirror(SoundCloud, 7, []Part{{Name: "likes", SignedIn: true, Fetched: time.Now(), Likes: []Like{{Key: k[0]}, {Key: k[1]}}},
@@ -739,10 +751,9 @@ func TestSignedOut(t *testing.T) {
 	if li, _ := l.List("mine"); len(li.Songs) != 2 || len(l.Likes()) != 2 {
 		t.Errorf("the listener's own: %+v, %+v", li, l.Likes())
 	}
-	if l = fill(); true {
-		if l.SignedOut(SoundCloud, false); len(l.Parts()) != 0 {
-			t.Errorf("%+v", l.Parts())
-		}
+	l = fill()
+	if l.SignedOut(SoundCloud, false); len(l.Parts()) != 0 {
+		t.Errorf("%+v", l.Parts())
 	}
 }
 
@@ -760,5 +771,171 @@ func TestRecordedStays(t *testing.T) {
 	l.Put(p)
 	if got := l.Place(k).Recorded; got != "" {
 		t.Errorf("of another title: %q", got)
+	}
+}
+
+// A file joined to a liked song is replaced by another song (or its wrong tags
+// are put right): it isn't that song any more.
+func TestReplacedFileLeavesItsOldSong(t *testing.T) {
+	l := New()
+	l.Put(at(sc1, "Blue", "A Scene", 165))
+	l.Mirror(SoundCloud, 7, []Part{{Name: "likes", Likes: []Like{{sc1, day}}}}, []Place{at(sc1, "Blue", "A Scene", 165)})
+	f := at(file, "Blue", "A Scene", 165)
+	f.Stamp = "1"
+	l.Put(f)
+	if !l.Same(sc1, file) {
+		t.Fatal("setup: not joined")
+	}
+	g := at(file, "Harbour", "Other Band", 240)
+	g.Stamp = "2"
+	l.Put(g)
+	l = again(t, l, nil)
+	if _, liked := l.Liked(file); l.Same(sc1, file) || liked != nil {
+		t.Errorf("%q still counts as %q, liked at %v", l.Place(file).Title, l.Place(sc1).Title, liked)
+	}
+}
+
+// A large folder meets as many likes: a song isn't compared at length with every
+// other of its length, or the player stands still for seconds.
+func TestManySongsOfOneLength(t *testing.T) {
+	l := New()
+	const many = 1000
+	for i := range many {
+		l.Put(at(KeyOf(SoundCloud, strconv.Itoa(1000+i)), "Night number "+strconv.Itoa(i), "Ana Quill", 165))
+	}
+	i := 0
+	if made := testing.AllocsPerRun(20, func() {
+		l.Put(at(KeyOf(File, testpath.Of("/music/"+strconv.Itoa(i))), "Night number "+strconv.Itoa(5000+i), "Ana Quill", 165))
+		i++
+	}); made > many {
+		t.Errorf("a new song took %v pieces of memory among %d others", made, many)
+	}
+}
+
+// Signs above, below or beside a letter are letters of their own in many writings.
+func TestOtherWritings(t *testing.T) {
+	for _, two := range [][2]string{{"ハート", "バード"}, {"तेरा", "तेरी"}, {"กิน", "กัน"}, {"मेरा दिल", "मेरी दौलत"}} {
+		n := New().Names()
+		a, _ := n.Put(NameOnly(two[0], "Ana", 0, true))
+		b, _ := n.Put(NameOnly(two[1], "Ana", 0, true))
+		if a == b {
+			t.Errorf("%s and %s are one song in the list", two[0], two[1])
+		}
+	}
+	a, b := at(sc1, "ハート", "Ana", 200), at(file, "バード", "Ana", 201)
+	if SameRecording(a, b) {
+		t.Error("ハート at SoundCloud and バード in a file are one recording")
+	}
+}
+
+// A file at another path is the same song: joined, split, liked, listed and
+// heard as before, also after it was saved.
+func TestMove(t *testing.T) {
+	l := New()
+	other, to := KeyOf(File, testpath.Of("/music/other.mp3")), KeyOf(File, testpath.Of("/new/a #1.mp3"))
+	l.Put(at(sc1, "Blue", "A Scene", 165), at(sc2, "Blue (Live)", "A Scene", 190), at(file, "Blue", "A Scene", 165), at(other, "Red", "A Scene", 100))
+	l.Join(file, sc2)
+	l.Split(sc2)
+	l.Join(file, sc1)
+	l.SetLiked(file, true, day)
+	l.KeepList(List{ID: "mine", Songs: []Key{other, file, sc1, file}})
+	l.Played(file, day)
+	if !l.Same(file, sc1) || l.Same(file, sc2) {
+		t.Fatal("not joined as it should be")
+	}
+	if l.Move(file, other) || l.Move(sc1, to) || l.Move(to, file) {
+		t.Error("moved what can't be")
+	}
+	before, _ := l.List("mine")
+	if !l.Move(file, to) {
+		t.Fatal("not moved")
+	}
+	if before.Songs[1] != file {
+		t.Error("somebody else's list was changed")
+	}
+	for _, l := range []*Library{l, again(t, l, nil)} {
+		mine, _ := l.List("mine")
+		here, _ := l.Liked(to)
+		if l.Has(file) || !l.Same(to, sc1) || l.Same(to, sc2) || !here || !slices.Equal(mine.Songs, []Key{other, to, sc1, to}) || !slices.Equal(l.Recent(9), []Key{to}) || len(l.Likes()) != 1 {
+			t.Errorf("%+v %v %v, liked %v, %v", l.Place(to), l.Places(to), mine.Songs, here, l.Recent(9))
+		}
+		if l.Meet(to, sc2) {
+			t.Error("what the listener split is joined again")
+		}
+	}
+	if got := l.Find("red"); !slices.Equal(got, []Key{other}) {
+		t.Errorf("found %q", got)
+	}
+	if got := l.Find("blue"); !slices.Equal(got, []Key{to}) {
+		t.Errorf("found %q", got)
+	}
+}
+
+// While one writes, a syllable that isn't whole yet finds the word, as it is
+// with letters: 사라 becomes 사랑.
+func TestFindsKoreanWhileItIsWritten(t *testing.T) {
+	l := New()
+	l.Put(at(sc1, "사랑 노래", "Someone", 165))
+	l.SetLiked(sc1, true, day)
+	for _, words := range []string{"사", "사라", "사랑", "사랑 놀", "사랑 노래"} {
+		if got := l.Find(words); words != "사랑 놀" && len(got) != 1 || words == "사랑 놀" && len(got) != 0 {
+			t.Errorf("%q finds %q", words, got)
+		}
+	}
+	if l.Find("가") != nil {
+		t.Error("another syllable finds it, too")
+	}
+}
+
+// All hearts at once are the hearts one by one, whatever was done before.
+func TestHeartsAsOneByOne(t *testing.T) {
+	r := rand.New(rand.NewPCG(3, 3))
+	var keys []Key
+	for _, s := range []Source{SoundCloud, YouTube, File, Server} {
+		for i := range 6 {
+			keys = append(keys, KeyOf(s, fmt.Sprint("/", i)))
+		}
+	}
+	any := func() Key { return keys[r.IntN(len(keys))] }
+	l, several := New(), 0
+	for step := range 5000 {
+		k := any()
+		switch r.IntN(9) {
+		case 0, 1:
+			l.Put(at(k, "Song "+string(rune('A'+r.IntN(4))), "A Scene", float64(160+r.IntN(3))))
+		case 2:
+			l.SetLiked(k, r.IntN(2) > 0, day)
+		case 3:
+			l.Join(k, any())
+		case 4:
+			l.Split(k)
+		case 5:
+			l.Move(k, any())
+		case 6:
+			l.Mirror(k.Source(), int64(r.IntN(2)), []Part{{Name: "likes", SignedIn: r.IntN(2) > 0, Likes: []Like{{any(), day}, {any(), day}}}}, nil)
+		case 7:
+			l.SignedOut(k.Source(), r.IntN(2) > 0)
+		case 8:
+			raw, err := l.Encode(keys)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if l, err = Decode(raw); err != nil {
+				t.Fatal(err)
+			}
+		}
+		all := l.Hearts()
+		for _, k := range keys {
+			here, there := l.Liked(k)
+			if all[k] != (here || len(there) > 0) {
+				t.Fatalf("step %d: %s: %v, one by one %v %v", step, k, all[k], here, there)
+			}
+			if all[k] && len(l.Places(k)) > 1 {
+				several++
+			}
+		}
+	}
+	if several < 1000 {
+		t.Fatalf("only %d hearts of songs with several places were looked at", several)
 	}
 }

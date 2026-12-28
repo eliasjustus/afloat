@@ -54,17 +54,16 @@ func (s *Server) Run(ctx context.Context, in io.Reader, out io.Writer) error {
 	if who == nil {
 		who = &Account{}
 	}
-	h := hello{Afloat: contract, ID: string(s.Source.ID), Name: s.Source.Name, Version: s.Version, Sites: s.Sites, Pictures: s.Source.Pictures, Needs: s.Source.Needs}
-	for _, can := range []struct {
-		what string
-		does bool
-	}{{"search", s.Source.Search != nil}, {"open", s.Source.Open != nil}, {"after", s.Source.After != nil}, {"further", s.Source.Further != nil}, {"ask", s.Source.Ask != nil},
-		{"stream", s.Source.Stream != nil}, {"again", s.Source.Again != nil}, {"played", s.Source.Played != nil},
-		{"songs", s.Source.Songs != nil}, {"drawn", s.Source.Drawn != nil}, {"lists", s.Source.Lists != nil},
-		{"people", who.People != nil}, {"profile", who.Profile != nil}, {"library", who.Library != nil}} {
-		if can.does {
-			h.Can = append(h.Can, can.what)
-		}
+	h := hello{Afloat: Line, ID: string(s.Source.ID), Name: s.Source.Name, Version: s.Version, Sites: s.Sites, Pictures: s.Source.Pictures, Needs: s.Source.Needs}
+	h.Can = s.Source.capabilities()
+	if who.People != nil {
+		h.Can = append(h.Can, "people")
+	}
+	if who.Profile != nil {
+		h.Can = append(h.Can, "profile")
+	}
+	if who.Library != nil {
+		h.Can = append(h.Can, "library")
 	}
 	if who.SignIn != nil {
 		h.SignIn = &who.SignIn.Page
@@ -293,21 +292,24 @@ func (s *Server) soFar(n int64) func(library.Part, []library.Place) {
 		if added {
 			news.Likes, news.Lists = now.Likes[len(was.Likes):], now.Lists[len(was.Lists):]
 		}
-		var all songs
-		for _, o := range places {
-			if o.Key.Source() == s.Source.ID {
-				all = append(all, songOf(o))
-			}
-		}
-		s.write(answer{N: n, SoFar: &news, Anew: !added, Songs: s.pieces(n, all)})
+		s.write(answer{N: n, SoFar: &news, Anew: !added, Songs: s.pieces(n, s.songs(places))})
 	}
 }
 
-func (s *Server) write(what any) {
+func (s *Server) songs(places []library.Place) songs {
+	var all songs
+	for _, p := range places {
+		if p.Key.Source() == s.Source.ID {
+			all = append(all, songOf(p))
+		}
+	}
+	return all
+}
+
+func (s *Server) write(what answer) {
 	line, err := json.Marshal(what)
 	if err == nil && len(line) >= most {
-		a, _ := what.(answer)
-		line, _ = json.Marshal(answer{N: a.N, Error: wordOf(Unclear), Why: "its answer is too large"})
+		line, _ = json.Marshal(answer{N: what.N, Error: wordOf(Unclear), Why: "its answer is too large"})
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -317,11 +319,7 @@ func (s *Server) write(what any) {
 func (s *Server) answer(ctx context.Context, q question) (a answer) {
 	of, o := s.Source.ID, s.Source
 	songs := func(places []library.Place, err error) {
-		for _, p := range places {
-			if p.Key.Source() == of {
-				a.Songs = append(a.Songs, songOf(p))
-			}
-		}
+		a.Songs = s.songs(places)
 		if err != nil {
 			a.Error, a.Why, a.Lacks = wrong(err)
 			if all := allKinds(err); len(all) > 1 {
@@ -394,12 +392,12 @@ func (s *Server) answer(ctx context.Context, q question) (a answer) {
 		}
 		songs(places, err)
 	case q.Ask == "stream" && o.Stream != nil:
-		found, err := o.Stream(ctx, Want{Address: q.Address, CutOff: q.CutOff, Way: q.Way})
+		found, err := o.Stream(ctx, Want{Address: q.Address, CutOff: q.CutOff, Way: q.Way, Early: q.Early})
 		if a.By = found.By; err != nil {
 			songs(nil, err)
 			return a
 		}
-		a.Stream = &saidStream{URL: found.URL, Plain: found.Plain, HLS: found.HLS, Length: found.Length.Seconds(), Headers: found.Headers, Cookies: found.Cookies}
+		a.Stream = &saidStream{URL: found.URL, Plain: found.Plain, HLS: found.HLS, Length: found.Length.Seconds(), Headers: found.Headers, Cookies: found.Cookies, Excerpt: found.Excerpt, Quiet: found.Quiet}
 	case q.Ask == "again" && o.Again != nil:
 		way, err := o.Again(ctx, q.By, q.Way, Fail(kinds[q.Kind], q.Why))
 		a.Way, a.Again = way, err == nil

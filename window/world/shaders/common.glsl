@@ -4,6 +4,7 @@ precision highp sampler2DArray;
 
 uniform vec4 art;    // the cover in pixels: its middle, width and height
 uniform vec2 size;   // of the view, in pixels
+uniform float measure;  // what the river measures by, in pixels: as wide as a cover is where the song is alone
 uniform float span;  // how many usual windows wide the view is
 uniform float coarse; // how many times the river's pictures are halved, where a computer can't keep up
 
@@ -18,6 +19,13 @@ float noise(vec2 p)
     vec4 q = mod(vec4(i, i + 1.), 256.); // it comes round, so that what grows with time can start again
     return mix(mix(hash(q.xy), hash(q.zy), f.x), mix(hash(q.xw), hash(q.zw), f.x), f.y);
 }
+// The folds are kept as what they stand above or below this. Cards cut off what a small number can't hold, always towards 0:
+// sixty times a second that would let the river run dry.
+const float stands = .14;
+
+// The window shows the middle of the river, half as wide and as high as all of it.
+uniform float windowed;
+vec2 riverAt(vec2 u) { return mix(u, .25 + .5 * u, windowed); }
 // A picture of the folds covers more than the view, and goes on as its mirror image.
 vec2 sheet(vec2 u) { u.x *= max(span, 1.); return (u + vec2(.2, .3)) / vec2(1.4, 1.6); }
 

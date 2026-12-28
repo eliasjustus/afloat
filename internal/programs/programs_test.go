@@ -133,3 +133,53 @@ func TestHold(t *testing.T) {
 	}
 	Hold(filepath.Join(t.TempDir(), "afloat")) // in no such folder: nothing
 }
+
+// An update brings only the version's own folder: the starter of 0.1, which
+// nobody signed, would stay for good.
+func TestTheStarterOfAnUpdate(t *testing.T) {
+	const old, fresh = "starter of 0.1", "starter of 0.2"
+	for _, c := range []struct {
+		name     string
+		versions map[string][]string
+		brings   bool
+		becomes  string
+		again    bool // it has to be tried once more
+	}{
+		{"it came up", map[string][]string{"0.1": {came}, "0.2": {came}}, true, fresh, false},
+		{"it didn't yet", map[string][]string{"0.1": {came}, "0.2": nil}, true, old, true},
+		{"it brings none", map[string][]string{"0.1": {came}, "0.2": {came}}, false, old, false},
+		{"a newer one waits", map[string][]string{"0.2": {came}, "0.3": nil}, true, old, false},
+		{"the listener went back", map[string][]string{"0.2": {came}, "0.3": {came, left}}, true, old, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			p := Place{Folder: a(t, c.versions, map[string]string{Now: "0.2"})}
+			os.WriteFile(p.starter(), []byte(old), 0o755)
+			if c.brings {
+				os.WriteFile(p.Folder.Program("0.2", "afloat-starter"), []byte(fresh), 0o755)
+			}
+			for range 2 {
+				err := p.Renew("0.2")
+				if is, _ := os.ReadFile(p.starter()); string(is) != c.becomes || (err != nil) != c.again {
+					t.Errorf("%q, %v", is, err)
+				}
+			}
+		})
+	}
+}
+
+// Whatever stops it, a starter that is whole is there, and the next time does the rest.
+func TestTheStarterOfAnUpdateCutShort(t *testing.T) {
+	for n, cut := 0, true; cut; n++ {
+		p := Place{Folder: a(t, map[string][]string{"0.1": {came}, "0.2": {came}}, map[string]string{Now: "0.2"})}
+		os.WriteFile(p.starter(), []byte("old"), 0o755)
+		os.WriteFile(p.Folder.Program("0.2", "afloat-starter"), []byte("fresh"), 0o755)
+		cut = stoppedAt(n, func() { p.Renew("0.2") })
+		if is, _ := os.ReadFile(p.starter()); string(is) != "old" && string(is) != "fresh" {
+			t.Errorf("cut at %d: %q", n, is)
+		}
+		err := p.Renew("0.2")
+		if is, _ := os.ReadFile(p.starter()); err != nil || string(is) != "fresh" {
+			t.Errorf("after a cut at %d: %q, %v", n, is, err)
+		}
+	}
+}

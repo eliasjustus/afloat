@@ -63,9 +63,8 @@ func TestTimeToTakeInDoesNotCount(t *testing.T) {
 	p.mu.Unlock()
 	syscall.Kill(-r.cmd.Process.Pid, syscall.SIGSTOP)
 	time.Sleep(200 * time.Millisecond)
-	if a := time.Now(); true {
-		if _, err := s.Search(t.Context(), "nothing"); err == nil || time.Since(a) > 2*time.Second {
-			t.Error("not late:", err, time.Since(a))
-		}
+	a := time.Now()
+	if _, err := s.Search(t.Context(), "nothing"); err == nil || time.Since(a) > 2*time.Second {
+		t.Error("not late:", err, time.Since(a))
 	}
 }

@@ -1,11 +1,12 @@
 package player
 
 import (
+	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -16,35 +17,55 @@ import (
 
 // nas is a home server that isn't there.
 type nas struct {
-	at, user string
-	account  int64
-	known    []library.Place
-	err      error
-	wait     time.Duration
-	reads    int
-	readErr  error
-	tries    [][]string
-	parts    []library.Part
-	places   []library.Place
-	stop     context.CancelFunc
-	why      string        // it isn't asked any more
-	kept     bool          // a newer Afloat's
-	slow     time.Duration // a search there takes
+	afterSave func()
+	mu        sync.Mutex
+	messages  bytes.Buffer
+	at, user  string
+	account   int64
+	known     []library.Place
+	err       error
+	wait      time.Duration
+	reads     int
+	readErr   error
+	tries     [][]string
+	parts     []library.Part
+	places    []library.Place
+	stop      context.CancelFunc
+	why       string        // it isn't asked any more
+	kept      bool          // a newer Afloat's
+	slow      time.Duration // a search there takes
 }
 
-func (n *nas) State() (string, string, string) { return n.at, n.user, n.why }
-func (n *nas) Account() int64                  { return n.account }
+func (n *nas) State() (string, string, string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.at, n.user, n.why
+}
+func (n *nas) Account() int64 {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.account
+}
 func (n *nas) CallOff() {
+	n.mu.Lock()
+	defer n.mu.Unlock()
 	if n.stop != nil {
 		n.stop()
 	}
 }
-func (n *nas) Kept() bool   { return n.kept }
-func (n *nas) Leave() error { n.at, n.user, n.account, n.kept = "", "", 0, false; return nil }
+func (n *nas) Kept() bool { return n.kept }
+func (n *nas) Leave() error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.at, n.user, n.account, n.kept = "", "", 0, false
+	return nil
+}
 func (n *nas) Connect(ctx context.Context, address, user, password string, plain bool, known []library.Place) error {
+	n.mu.Lock()
 	ctx, n.stop = context.WithCancel(ctx)
 	n.known = known
 	n.tries = append(n.tries, []string{address, user, password, map[bool]string{true: "plain"}[plain]})
+	n.mu.Unlock()
 	select {
 	case <-time.After(n.wait):
 	case <-ctx.Done():
@@ -53,11 +74,18 @@ func (n *nas) Connect(ctx context.Context, address, user, password string, plain
 	if n.err != nil {
 		return n.err
 	}
+	n.mu.Lock()
 	n.at, n.user, n.why = address, user, ""
 	n.account++
+	n.mu.Unlock()
+	if n.afterSave != nil {
+		n.afterSave()
+	}
 	return nil
 }
 func (n *nas) Library(ctx context.Context) ([]library.Part, []library.Place, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
 	n.reads++
 	return n.parts, n.places, n.readErr
 }
@@ -70,7 +98,8 @@ func atHome(id, title string) library.Place {
 func atHomeServer(t *testing.T, f func(d *desk, n *nas, v *view)) {
 	at(t, func(d *desk) {
 		n := &nas{}
-		o := source.Switched(source.Source{ID: library.Server, Name: "Home server", Ready: func() bool { return n.at != "" }, Late: true, Takes: func(text string) bool { return n.at != "" && strings.Contains(text, ".home.invalid/") },
+		ready := func() bool { at, _, _ := n.State(); return at != "" }
+		o := source.Switched(source.Source{ID: library.Server, Name: "Home server", Ready: ready, Late: true, Takes: func(text string) bool { return ready() && strings.Contains(text, ".home.invalid/") },
 			Search: func(ctx context.Context, words string) ([]library.Place, error) {
 				if n.why != "" {
 					return nil, source.Fail(source.SignIn, n.why)
@@ -96,12 +125,15 @@ func atHomeServer(t *testing.T, f func(d *desk, n *nas, v *view)) {
 		over := make(chan struct{})
 		go func() { defer close(over); d.home.keep(ctx) }()
 		defer func() { stop(); <-over }()
+		d.outbound = &n.messages
 		f(d, n, d.window(nil, nil))
 	})
 }
 
 func (v *view) server() toldSource {
 	synctest.Wait()
+	v.updates.Lock()
+	defer v.updates.Unlock()
 	i := slices.IndexFunc(v.sources, func(t toldSource) bool { return t.ID == library.Server })
 	if i < 0 {
 		return toldSource{}
@@ -157,12 +189,17 @@ func TestHomeServer(t *testing.T) {
 		d.want("Home server +on, nas:4533, ana", "sources")
 		d.want("Harbour", "likes")
 		d.want("Evening", "lists")
+		n.mu.Lock()
 		reads := n.reads
+		n.mu.Unlock()
 		time.Sleep(time.Hour)
+		n.mu.Lock()
 		if n.reads != reads {
 			t.Errorf("read %d times in an hour", n.reads-reads)
 		}
+		n.mu.Unlock()
 		time.Sleep(readEvery)
+		synctest.Wait()
 		if n.reads == reads {
 			t.Error("never read again")
 		}
@@ -182,7 +219,7 @@ func TestHomeServer(t *testing.T) {
 		}
 
 		// Disconnected: the listener's own stays.
-		d.want("", "play Fern")
+		d.want("^▶ Fern", "play Fern")
 		d.on(func() (string, error) { d.Library.SetLiked(b.Key, true, time.Now()); return "", nil })
 		v.ask(ask{Do: "serveroff"})
 		time.Sleep(time.Second)
@@ -226,7 +263,11 @@ func TestHomeServer(t *testing.T) {
 				t.Errorf("%s holds the password", part)
 			}
 		}
-		if raw, _ := json.Marshal(v); strings.Contains(string(raw), "geheim") {
+		synctest.Wait()
+		if !bytes.Contains(n.messages.Bytes(), []byte("nas:4533")) {
+			t.Fatal("no server messages captured")
+		}
+		if bytes.Contains(n.messages.Bytes(), []byte("geheim")) {
 			t.Error("the window is told the password")
 		}
 	})
@@ -249,6 +290,7 @@ func TestHomeServerIsLate(t *testing.T) {
 			}
 			d.w.asked = nil
 		}
+		result := func() *toldFound { v.updates.Lock(); defer v.updates.Unlock(); return v.found }
 		search := func(words string) {
 			v.found = nil
 			v.ask(ask{Do: "search", Text: words})
@@ -285,12 +327,13 @@ func TestHomeServerIsLate(t *testing.T) {
 
 		n.slow = 5 * time.Second
 		search("blue s")
-		if v.found == nil || !slices.Equal(v.found.Keys, theirs) || !v.found.Done || v.found.Note != "" {
-			t.Errorf("before it answers: %+v", v.found)
+		if v := result(); v == nil || !slices.Equal(v.Keys, theirs) || !v.Done || v.Note != "" {
+			t.Errorf("before it answers: %+v", v)
 		}
 		time.Sleep(6 * time.Second)
-		if synctest.Wait(); !slices.Equal(v.found.Keys, append(theirs, n.places[0].Key, n.places[1].Key)) {
-			t.Errorf("after: %+v", v.found)
+		synctest.Wait()
+		if v := result(); !slices.Equal(v.Keys, append(theirs, n.places[0].Key, n.places[1].Key)) {
+			t.Errorf("after: %+v", v)
 		}
 		asked("server blue s")
 		if d := took(func() { d.want(`(?s)Blue song.*Blue other.*Home server takes too long`, "search blue") }); d > patience {
@@ -302,23 +345,25 @@ func TestHomeServerIsLate(t *testing.T) {
 
 		n.slow = 15 * time.Second // it is away
 		search("blue so")
-		if v.found == nil || !slices.Equal(v.found.Keys, theirs) {
-			t.Errorf("%+v", v.found)
+		if v := result(); v == nil || !slices.Equal(v.Keys, theirs) {
+			t.Errorf("%+v", v)
 		}
 		time.Sleep(16 * time.Second)
-		if synctest.Wait(); !slices.Equal(v.found.Keys, theirs) || v.found.Note != "Home server can't be reached." {
-			t.Errorf("away: %+v", v.found)
+		synctest.Wait()
+		if v := result(); !slices.Equal(v.Keys, theirs) || v.Note != "Home server can't be reached." {
+			t.Errorf("away: %+v", v)
 		}
 
 		d.w.yt, n.slow = nil, 5*time.Second // nobody else has it: it is worth the time
 		d.want(`Blue Harbour`, "search blue h")
 		search("blue ha")
-		if v.found != nil {
-			t.Errorf("nothing is known yet: %+v", v.found)
+		if v := result(); v != nil {
+			t.Errorf("nothing is known yet: %+v", v)
 		}
 		time.Sleep(6 * time.Second)
-		if synctest.Wait(); v.found == nil || len(v.found.Keys) != 2 {
-			t.Errorf("%+v", v.found)
+		synctest.Wait()
+		if v := result(); v == nil || len(v.Keys) != 2 {
+			t.Errorf("%+v", v)
 		}
 	})
 }
@@ -354,9 +399,12 @@ func TestHomeServerAway(t *testing.T) {
 		v.ask(ask{Do: "server", Values: []string{"nas", "ana", "x"}})
 		time.Sleep(time.Second)
 		d.want("Harbour", "likes")
+		n.mu.Lock()
 		n.parts, n.places = nil, nil
 		reads := n.reads
+		n.mu.Unlock()
 		time.Sleep(readAgain + time.Second)
+		synctest.Wait()
 		if n.reads != reads+1 {
 			t.Errorf("read %d times", n.reads-reads)
 		}
@@ -364,6 +412,7 @@ func TestHomeServerAway(t *testing.T) {
 		// Another server: the first one's likes aren't its own.
 		v.ask(ask{Do: "server", Values: []string{"other", "ana", "x"}})
 		time.Sleep(time.Second)
+		synctest.Wait()
 		if likes := d.Library.Likes(); len(likes) != 0 {
 			t.Errorf("%v", likes)
 		}
@@ -384,4 +433,147 @@ func TestLeavingAServerInTheEnd(t *testing.T) {
 			t.Fatalf("%v, and the server at %q", err, n.at)
 		}
 	})
+}
+
+func TestStopAfterServerCommit(t *testing.T) {
+	atHomeServer(t, func(d *desk, n *nas, v *view) {
+		d.loop.Do(func() {
+			d.Library.Mirror(library.Server, 7, []library.Part{{Name: "likes", Account: 7, Likes: []library.Like{{Key: atHome("1", "Old").Key}}}}, []library.Place{atHome("1", "Old")})
+		})
+		n.afterSave = func() { d.home.stop() }
+		v.ask(ask{Do: "server", Values: []string{"nas", "ana", "x"}})
+		synctest.Wait()
+		if n.Account() == 0 || len(d.Library.Likes()) != 0 {
+			t.Errorf("account %d, old likes %v", n.Account(), d.Library.Likes())
+		}
+	})
+}
+
+func TestServerRequestsInWindowOrder(t *testing.T) {
+	atHomeServer(t, func(d *desk, n *nas, v *view) {
+		n.wait = time.Second
+		for i := range 12 {
+			if _, err := v.conn.Write([]byte("{\"do\":\"server\",\"values\":[\"nas\",\"ana\",\"x\"]}\n{\"do\":\"serverstop\"}\n")); err != nil {
+				d.t.Fatal(err)
+			}
+			time.Sleep(2 * time.Second)
+			synctest.Wait()
+			if n.Account() != 0 || v.server().Server.Trying {
+				d.t.Fatalf("request %d connected after stop", i)
+			}
+		}
+	})
+}
+
+func TestRestoreServerWithOldLists(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		account int64
+		kept    bool
+		err     error
+		want    bool
+	}{
+		{"disconnected", 0, false, nil, false},
+		{"replaced", 2, false, nil, false},
+		{"unchanged", 1, false, nil, true},
+		{"newer", 0, true, nil, true},
+		{"unreadable", 0, false, errors.New("temporarily unavailable"), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			at(t, func(d *desk) {
+				d.loop.Do(func() {
+					a := atHome("1", "Harbour")
+					d.Library.Mirror(library.Server, 1, []library.Part{
+						{Name: "likes", Likes: []library.Like{{Key: a.Key}}},
+						{Name: "playlists", Lists: []library.List{{ID: "server:0123456789ab/1", Title: "Shared", Songs: []library.Key{a.Key}}}},
+					}, []library.Place{a})
+					d.Library.KeepList(library.List{ID: "mix", Title: "Mine", Songs: []library.Key{a.Key}})
+					d.RestoreServer(&nas{account: tc.account, kept: tc.kept}, tc.err)
+				})
+				synctest.Wait()
+				_, shared := d.Library.List("server:0123456789ab/1")
+				if _, mine := d.Library.List("mix"); !mine || shared != tc.want || (len(d.Library.Likes()) > 0) != tc.want {
+					d.t.Errorf("lists %v, likes %v", d.Library.Lists(), d.Library.Likes())
+				}
+			})
+		})
+	}
+}
+
+func TestRestoreServerAfterLibraryWasSavedFirst(t *testing.T) {
+	for _, keep := range []bool{false, true} {
+		at(t, func(d *desk) {
+			d.loop.Do(func() {
+				a := atHome("1", "Harbour")
+				songs := d.Library.Put(a)
+				origin := library.Origin{ID: "server:0123456789ab/3", Name: "Shared"}
+				if keep {
+					origin = library.Origin{ID: "mix", Name: "Mine"}
+				}
+				d.Library.KeepList(library.List{ID: "mix", Title: "Mine", Songs: songs})
+				var ok bool
+				d.Queue, ok = library.Restore(library.Saved{Songs: songs, Origin: origin, Away: &library.Away{Origin: origin, Songs: songs}})
+				if !ok || d.Queue.Away() == nil {
+					d.t.Error("invalid starting queue")
+					return
+				}
+				d.RestoreServer(&nas{}, nil)
+				if !slices.Equal(d.Queue.Save().Songs, songs) || (d.Queue.Away() != nil) != keep || (d.Queue.Origin().Name != "") != keep {
+					d.t.Errorf("listener list %v: %+v", keep, d.Queue.Save())
+				}
+			})
+		})
+	}
+}
+
+func TestServerQueueOnAccountChange(t *testing.T) {
+	const id = "server:0123456789ab/3"
+	for _, tc := range []struct {
+		when                                    string
+		account                                 int64
+		kept, listenerBack, keepTitle, keepBack bool
+	}{
+		{"leave kept account", 0, true, false, false, false},
+		{"replace with own back", 1, false, true, false, true},
+		{"another title", 2, false, false, false, false},
+		{"another song", 2, false, false, true, false},
+		{"same list", 2, false, false, true, true},
+	} {
+		t.Run(tc.when, func(t *testing.T) {
+			at(t, func(d *desk) {
+				d.loop.Do(func() {
+					a, b := atHome("1", "Harbour"), atHome("2", "Lake")
+					songs := d.Library.Put(a)
+					origin := library.Origin{ID: id, Name: "Shared"}
+					back := origin
+					if tc.listenerBack {
+						back = library.Origin{ID: "mix", Name: "Mine"}
+					}
+					d.Library.KeepList(library.List{ID: "mix", Title: "Mine", Songs: songs})
+					if tc.account != 0 {
+						list := library.List{ID: id, Title: origin.Name, Songs: songs}
+						if tc.when == "another title" {
+							list.Title = "Other"
+						}
+						if tc.when == "another song" {
+							list.Songs = []library.Key{b.Key}
+						}
+						d.Library.Mirror(library.Server, tc.account, []library.Part{{Name: "playlists", Lists: []library.List{list}}}, []library.Place{a, b})
+					}
+					d.Queue, _ = library.Restore(library.Saved{Songs: songs, Origin: origin, Away: &library.Away{Origin: back, Songs: songs}})
+					d.RestoreServer(&nas{kept: tc.kept, account: 2}, nil)
+				})
+				if tc.kept {
+					if _, err := d.home.leave(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				d.loop.Do(func() {
+					if (d.Queue.Away() != nil) != tc.keepBack || (d.Queue.Origin().Name != "") != tc.keepTitle || d.Queue.Len() != 1 {
+						d.t.Errorf("after change: %+v", d.Queue.Save())
+					}
+				})
+			})
+		})
+	}
 }

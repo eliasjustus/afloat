@@ -3,17 +3,12 @@ package engine
 import (
 	"math"
 	"sync/atomic"
-	"time"
 )
 
 // A picture listens only while the visible native player asks. No samples leave
 // the existing output path, no history is saved, and the analyser cannot block playback.
 // Thirty looks a second, so that a beat is seen when it is heard.
 const printHop = sampleRate / 30
-
-// What the output still holds of what it was handed, its own buffer and the device's: heard now is what lies
-// this far behind. Measured against a recording of the output, 22 December 2026.
-const printHeld = 225 * time.Millisecond
 
 type printMeter struct {
 	want        atomic.Int64
@@ -22,10 +17,15 @@ type printMeter struct {
 	low, smooth [2]float64
 	power       [3]float64
 	n           int
+	deep        [2]float64
+	strokes     strokes
 }
 
+// wanted says whether a picture asks for what is played at a frame.
+func (m *printMeter) wanted(at int64) bool { return m.want.Load() > at }
+
 func (m *printMeter) add(p [][2]float64, from int64) {
-	if len(p) == 0 || m.want.Load() <= from {
+	if len(p) == 0 || !m.wanted(from) {
 		return
 	}
 	if m.next != from {
@@ -37,6 +37,8 @@ func (m *printMeter) add(p [][2]float64, from int64) {
 		m.low = [2]float64{}
 		m.smooth = [2]float64{}
 		m.power = [3]float64{}
+		m.deep = [2]float64{}
+		m.strokes.clear()
 	}
 	// One two-channel measurement per four input frames; average the nearby
 	// samples before decimation. No lock, file, packet, allocation or FFT on audio.
@@ -54,8 +56,13 @@ func (m *printMeter) add(p [][2]float64, from int64) {
 				m.power[0] += l * l
 				m.power[1] += mid * mid
 				m.power[2] += hi * hi
+				m.deep[ear] += .076 * (l - m.deep[ear])
+				m.strokes.feel(m.deep[ear], hi)
 			}
 			m.n += 2
+		}
+		if (at+1)%strokeHop == 0 {
+			m.strokes.look(at + 1)
 		}
 		if (at+1)%printHop == 0 {
 			id := (at + 1) / printHop
@@ -74,10 +81,10 @@ func (m *printMeter) add(p [][2]float64, from int64) {
 	m.next = from + int64(len(p))
 }
 
-// The newest look at what is heard by now, behind what the output still holds.
-func (m *printMeter) past(handed int64) uint64 {
+// The newest look at what is heard by now, so many frames behind what the output was handed.
+func (m *printMeter) past(handed, behind int64) uint64 {
 	m.want.Store(handed + sampleRate*2)
-	id := (handed - int64(printHeld)*sampleRate/int64(time.Second)) / printHop
+	id := (handed - behind) / printHop
 	if id < 1 {
 		return 0
 	}
@@ -92,21 +99,44 @@ func (m *printMeter) past(handed int64) uint64 {
 const MaxPrintLevels = 16
 
 // PrintLevels carries no samples. Each word has the absolute measurement
-// number in its upper half, then a validity byte and low, middle and high
-// RMS levels. A reader can skip repeats even when repainting faster than 30 Hz.
+// number in its upper half, then a bit that says it is valid, and low, middle
+// and high RMS levels. A reader can skip repeats even when repainting faster than 30 Hz.
 type PrintLevels struct {
 	Frames [MaxPrintLevels]uint64
 	Count  int
+	// ToDrop is how many seconds after the last of them the nearest drop
+	// comes, less than 0 when it was before, and Hard how much it is one.
+	// Hard is 0 where none is near.
+	ToDrop, Hard float64
+	// Strokes are those that are heard in a moment, each told more than once.
+	Strokes [MaxStrokes]Stroke
+	Struck  int
 }
 
-func (m *printMeter) delivered(handed int64, after uint32) (out PrintLevels) {
-	current := m.past(handed)
+// A drop is near from dropSoon seconds before it until dropPast after it.
+const dropSoon, dropPast = 8.0, 4.0
+
+// near finds the drop that is near at a time of the song.
+func near(drops []Drop, at float64) (to, hard float64) {
+	for _, d := range drops {
+		if to = d.At.Seconds() - at; to > -dropPast {
+			if to < dropSoon {
+				return to, d.Hard
+			}
+			break
+		}
+	}
+	return 0, 0
+}
+
+func (m *printMeter) delivered(handed, behind int64, after uint32) (out PrintLevels) {
+	current := m.past(handed, behind)
 	if current == 0 {
 		return
 	}
 	last := uint32(current >> 32)
-	if last == after {
-		return
+	if last <= after && after-last < 10 {
+		return // nothing new; how far behind the output is changes a little all the time
 	}
 	// On a fresh window, new song, seek, or a gap too long for this paint
 	// cycle, take the present verified observation only. Do not recover a
@@ -140,7 +170,13 @@ func (b *backend) printLevels(gen uint64, page string, after uint32) (out PrintL
 	if current != gen || cur == nil || cur.page != page {
 		return
 	}
-	return cur.meter.delivered(cur.pos.Load()-cur.heldN.Load(), after)
+	handed, behind := cur.pos.Load()-cur.heldN.Load(), b.out.behind()
+	out = cur.meter.delivered(handed, behind, after)
+	out.Strokes, out.Struck = cur.meter.strokes.coming(handed - behind)
+	if drops := cur.drops.Load(); drops != nil && out.Count > 0 {
+		out.ToDrop, out.Hard = near(*drops, float64(out.Frames[out.Count-1]>>32)/30)
+	}
+	return
 }
 
 // PrintHistory returns only measurements of the current audible occurrence.

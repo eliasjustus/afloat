@@ -5,7 +5,8 @@
 // Where one is. Everything but Home lies beside the song that plays. Mine: the likes and the lists, by name. Who: who the
 // listener is at SoundCloud. Sound: how songs sound. Keys: what they do. Sources: where the music comes from. Folder and
 // Source: the listener's own music, and any other one of them. Another: where one is added that isn't there by name.
-enum class Place { Home, Mine, Likes, Inside, Next, Words, Settings, Sound, Search, Who, Keys, Sources, Folder, Source, Server, Self, Another };
+// Into: which playlist a song goes into, or what a new one is called.
+enum class Place { Home, Mine, Likes, Inside, Next, Words, Settings, Sound, Search, Who, Keys, Sources, Folder, Source, Server, Self, Another, Into };
 
 // Where everything belongs in a view, in its pixels, taken over from the player before Afloat: alone, the names lie beside
 // the cover or below it, whichever leaves it more room; with a list open the cover stays at its edge with everything of the
@@ -33,7 +34,7 @@ struct Layout {
     bool raised = false;           // nothing plays yet: the search stands large above it all
     bool threads = false;          // alone there is room for all that can be set round the song
 };
-Layout layoutOf(float w, float h, bool home);
+Layout layoutOf(float w, float h, bool home, float scale = 1); // scale: how large the desktop wants things
 
 // How a list lies in the water: what one is at stands above it, and the further a row is from there, the deeper it lies,
 // the smaller it is and the closer to the next one.
@@ -61,6 +62,16 @@ struct Dive {
 };
 Dive diveOf(const Layout &, double further, bool heading);
 
+// The keys: lines at one distance and of one size, all of them at once where there is room.
+struct Chart {
+    float first = 0, last = 0, apart = 0, size = 0; // where the first line stands and where the last may, their distance and their letters
+    float over = 0;                                 // so much doesn't fit and passes by
+};
+Chart chartOf(const Layout &, int lines);
+
 // Along a bend of the river: the near one large, the later ones further down the river, those before it gone off with it.
 struct Berth { float x = 0, y = 0, side = 0, deep = 0, show = 0; };
 Berth bend(const Layout &, double away);
+
+// On the playlists page the song plays across the foot of the window.
+Layout playlists(float w, float h, float scale);

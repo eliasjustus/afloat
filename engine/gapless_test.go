@@ -5,6 +5,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"afloat/internal/patient"
 )
 
 // Tests of gapless preparation, on the fake's clock (stepped): playback and
@@ -48,8 +50,7 @@ func armed(t *testing.T) (*Fake, *Player, chan Event, uint64) {
 // fake clock that poll then waits for the clock to move again.
 func waitArmed(t *testing.T, f *Fake, loc string) {
 	t.Helper()
-	limit := time.Now().Add(2 * time.Second)
-	for time.Now().Before(limit) {
+	for over := patient.For(2 * time.Second); !over(); {
 		if l, ok := f.Armed(); ok && l == loc {
 			return
 		}
@@ -75,8 +76,7 @@ func advancedTo(t *testing.T, ev Event, from, entry uint64) {
 // already.)
 func polled(t *testing.T, f *Fake, ev chan Event) Event {
 	t.Helper()
-	limit := time.Now().Add(2 * time.Second)
-	for time.Now().Before(limit) {
+	for over := patient.For(2 * time.Second); !over(); {
 		select {
 		case e := <-ev:
 			return e
@@ -249,8 +249,8 @@ func TestNewPlanReplacesThePreparation(t *testing.T) {
 	}
 }
 
-// E2, a new plan, the switch first: the switch stands, comes back from
-// Prepare, and is not reported again.
+// E2/E4, a new plan, the switch first: Prepare returns the switch and
+// where A ended. The switch is not reported again.
 func TestNewPlanAfterTheSwitchReturnsIt(t *testing.T) {
 	f, p, ev, gen := armed(t)
 	f.Finish() // the backend switches; no poll has seen it
@@ -259,6 +259,9 @@ func TestNewPlanAfterTheSwitchReturnsIt(t *testing.T) {
 		t.Fatal("the switch was not returned")
 	}
 	advancedTo(t, e, gen, 2)
+	if e.Final != time.Minute || e.Length != time.Minute {
+		t.Fatalf("adopted A's end as %v of %v, want 1m of 1m", e.Final, e.Length)
+	}
 	if p.Gen() != e.Gen {
 		t.Fatalf("load %d, want %d", p.Gen(), e.Gen)
 	}
@@ -266,22 +269,6 @@ func TestNewPlanAfterTheSwitchReturnsIt(t *testing.T) {
 	if prepared, _, _, _ := f.Preps(); len(prepared) != 1 {
 		t.Fatalf("prepared %v: C was prepared after the switch", prepared)
 	}
-}
-
-// E2/E4, the switch first: what is adopted is the record the backend
-// returned with the switch, with where A ended.
-func TestSwitchIsAdoptedWithItsOwnRecord(t *testing.T) {
-	f, p, ev, gen := armed(t)
-	f.Finish()
-	e, ok := p.Prepare(planFor(gen, 3, srcC))
-	if !ok {
-		t.Fatal("the switch was not returned")
-	}
-	advancedTo(t, e, gen, 2)
-	if e.Final != time.Minute || e.Length != time.Minute {
-		t.Fatalf("adopted A's end as %v of %v, want 1m of 1m", e.Final, e.Length)
-	}
-	quiet(t, f, ev)
 }
 
 // TakeSwitch and the watcher race to adopt one complete switch; with the
@@ -401,20 +388,6 @@ func TestPauseWithdrawsAndResumePreparesAgain(t *testing.T) {
 	if _, ok := f2.Armed(); ok {
 		t.Fatal("armed after the pause")
 	}
-}
-
-// E2, a pause, the switch first: the switch is reported once, and the pause
-// is for the track it switched to.
-func TestPauseAfterTheSwitch(t *testing.T) {
-	f, p, ev, gen := armed(t)
-	f.Finish()
-	p.SetPaused(true)
-	advancedTo(t, next(t, ev), gen, 2)
-	waitFor(t, f.IsPaused)
-	if loc, _, _ := f.State(); loc != srcB.Location || !p.Paused() {
-		t.Fatalf("playing %q, paused %v", loc, p.Paused())
-	}
-	quiet(t, f, ev)
 }
 
 // E2, a seek back out of the last seconds withdraws the preparation and

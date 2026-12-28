@@ -51,7 +51,10 @@ import (
 	"unsafe"
 )
 
-type alsaDevice struct{ pcm *C.snd_pcm_t }
+type alsaDevice struct {
+	pcm    *C.snd_pcm_t
+	behind C.snd_pcm_sframes_t // here, so that asking allocates nothing
+}
 
 var quietALSA = sync.OnceFunc(func() { C.quiet_alsa() })
 
@@ -95,6 +98,13 @@ func (d *alsaDevice) Write(frames [][2]float32) (int, error) {
 		return 0, d.recovered(C.int(n))
 	}
 	return int(n), nil
+}
+
+func (d *alsaDevice) Behind() int {
+	if C.snd_pcm_delay(d.pcm, &d.behind) < 0 {
+		return -1
+	}
+	return int(d.behind)
 }
 
 func (d *alsaDevice) Drop() {

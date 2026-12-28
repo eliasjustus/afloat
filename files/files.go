@@ -2,6 +2,7 @@
 package files
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -56,7 +57,7 @@ func Read(ctx context.Context, path string, known map[string]string) ([]library.
 	paths, wait := []string{path}, 10*time.Second
 	if info.IsDir() {
 		wait = patience
-		if paths, err = within(ctx, path, Most); err != nil {
+		if paths, _, err = within(ctx, path, Most); err != nil {
 			return nil, err
 		}
 	} else if !info.Mode().IsRegular() {
@@ -100,17 +101,23 @@ func all(ctx context.Context, paths []string, wait time.Duration, known map[stri
 
 // within are the songs in a folder and those inside it. Links are followed,
 // each folder once.
-func within(ctx context.Context, folder string, most int) ([]string, error) {
-	var out []string
+func within(ctx context.Context, folder string, most int) (out, away []string, err error) { // away: what couldn't be looked into
 	var been []fs.FileInfo
 	var walk func(folder string) error
 	walk = func(folder string) error {
 		info, err := os.Stat(folder)
-		if err != nil || slices.ContainsFunc(been, func(o fs.FileInfo) bool { return os.SameFile(o, info) }) {
-			return nil // what can't be opened is left out
+		if err != nil {
+			away = append(away, folder)
+			return nil
+		}
+		if slices.ContainsFunc(been, func(o fs.FileInfo) bool { return os.SameFile(o, info) }) {
+			return nil
 		}
 		been = append(been, info)
-		entries, _ := os.ReadDir(folder)
+		entries, err := os.ReadDir(folder)
+		if err != nil {
+			away = append(away, folder)
+		}
 		for _, e := range entries {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -121,7 +128,8 @@ func within(ctx context.Context, folder string, most int) ([]string, error) {
 			}
 			info, err := os.Stat(path)
 			switch {
-			case err != nil:
+			case err != nil: // a link to a drive that isn't there, say
+				away = append(away, path)
 			case info.IsDir():
 				if err := walk(path); err != nil {
 					return err
@@ -134,9 +142,9 @@ func within(ctx context.Context, folder string, most int) ([]string, error) {
 		}
 		return nil
 	}
-	err := walk(folder)
+	err = walk(folder)
 	slices.SortFunc(out, inOrder)
-	return out, err
+	return out, away, err
 }
 
 // inOrder puts "2 …" before "10 …".
@@ -167,6 +175,22 @@ func number(s string) string {
 	return s[:n]
 }
 
+// mostTold is the most that is taken of what ffprobe says of a song.
+const mostTold = 1 << 20
+
+// some takes no more than that, which ends ffprobe.
+type some struct {
+	is   bytes.Buffer // not embedded: it would be filled past Write
+	more bool
+}
+
+func (s *some) Write(b []byte) (int, error) {
+	if s.more = s.more || s.is.Len()+len(b) > mostTold; s.more {
+		return 0, io.ErrShortWrite
+	}
+	return s.is.Write(b)
+}
+
 // opens says that a file can be read at all.
 func opens(path string) bool {
 	f, err := os.Open(path)
@@ -190,13 +214,29 @@ func read(ctx context.Context, probe, path, known string) library.Place {
 	if ctx.Err() != nil || known != "" && known == p.Stamp {
 		return unread
 	}
+	if s, ok := own(ctx, path); ok {
+		return with(p, s)
+	}
+	return asked(ctx, probe, path, p)
+}
+
+// asked is what ffprobe says of the file at path.
+func asked(ctx context.Context, probe, path string, p library.Place) library.Place {
+	unread := p
+	unread.Unread = true
 	// A file that names others leads nowhere: only files are opened, and none
 	// that lists pieces elsewhere.
 	cmd := exec.CommandContext(ctx, probe, "-v", "error", "-protocol_whitelist", "file", "-max_pixels", "16777216", "-select_streams", "a:0",
 		"-show_entries", "stream=codec_type:format=duration:format_tags=title,artist:stream_tags=title,artist", "-of", "json", "file:"+path)
 	childproc.Dies(cmd)
 	cmd.WaitDelay = time.Second
-	raw, err := cmd.Output()
+	var answer some
+	cmd.Stdout = &answer
+	err := cmd.Run()
+	if answer.more { // a title as long as a book: what it is called will do
+		return p
+	}
+	raw := answer.is.Bytes()
 	var f struct {
 		Streams []struct {
 			Tags map[string]string `json:"tags"`
@@ -206,7 +246,7 @@ func read(ctx context.Context, probe, path, known string) library.Place {
 			Tags     map[string]string `json:"tags"`
 		} `json:"format"`
 	}
-	if err != nil && (ctx.Err() != nil || cmd.ProcessState == nil || childproc.Cut(cmd.ProcessState) || !opens(path)) {
+	if err != nil && (ctx.Err() != nil || cmd.ProcessState == nil || childproc.Cut(cmd.ProcessState) || len(raw) == 0 || !opens(path)) { // one that ran says at least "{}"; else it is broken itself
 		return unread
 	}
 	if err != nil || json.Unmarshal(raw, &f) != nil || len(f.Streams) == 0 {
@@ -222,13 +262,20 @@ func read(ctx context.Context, probe, path, known string) library.Place {
 		}
 		return ""
 	}
-	if t := library.Short(tag("title")); t != "" {
-		p.Title, p.Artist = t, library.Short(tag("artist"))
-	} else {
-		p.Artist = cmp.Or(library.Short(tag("artist")), p.Artist)
-	}
+	it := said{title: tag("title"), artist: tag("artist")}
 	if s, err := strconv.ParseFloat(f.Format.Duration, 64); err == nil && s > 0 && s < 1e7 {
-		p.Length = time.Duration(s * float64(time.Second))
+		it.length = time.Duration(s * float64(time.Second))
 	}
+	return with(p, it)
+}
+
+// with is the place with what its file says.
+func with(p library.Place, s said) library.Place {
+	if t := library.Short(s.title); t != "" {
+		p.Title, p.Artist = t, library.Short(s.artist)
+	} else {
+		p.Artist = cmp.Or(library.Short(s.artist), p.Artist)
+	}
+	p.Length = s.length
 	return p
 }

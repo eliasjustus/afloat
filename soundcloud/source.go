@@ -2,6 +2,7 @@ package soundcloud
 
 import (
 	"context"
+	"errors"
 
 	"afloat/library"
 	"afloat/source"
@@ -32,6 +33,9 @@ func Source(c Answers) source.Source {
 		After: func(ctx context.Context, p library.Place) ([]library.Place, error) { return c.Station(ctx, p.Key, nil) },
 		Ask: func(ctx context.Context, p library.Place) ([]library.Place, error) {
 			_, places, err := c.Open(ctx, p.Address)
+			if errors.Is(err, ErrNotFound) && shareSecret(p.Address) == "" { // the artist's name is in it, and can change
+				places, err = c.Songs(ctx, []string{p.Key.ID()})
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -44,7 +48,7 @@ func Source(c Answers) source.Source {
 		},
 		Stream: func(ctx context.Context, w source.Want) (source.Stream, error) {
 			s, err := c.Stream(ctx, w.Address, "", nil) // as a guest
-			return source.Stream{URL: s.URL, HLS: s.HLS, Length: s.Length}, err
+			return source.Stream{URL: s.URL, HLS: s.HLS, Length: s.Length, Excerpt: s.Excerpt}, err
 		},
 		Drawn: c.Drawn, Songs: c.Songs, Lists: c.SearchLists, Artist: Artist, ArtistList: ArtistList,
 		Account: &source.Account{Page: ProfilePage, People: c.People, Profile: c.Profile, Library: c.Library}}

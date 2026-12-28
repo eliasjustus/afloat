@@ -68,8 +68,8 @@ func TestMerge(t *testing.T) {
 		}
 		return
 	}
-	got := merge(list(1, 6), list(5, 4)) // 5 and 6 are in both
-	want := []library.Key{"1", "2", "3", "4", "5", "6", "7", "8"}
+	got := merge(list(1, 8), list(7, 4)) // 7 and 8 are in both
+	want := []library.Key{"1", "2", "3", "4", "7", "8", "5", "6", "9", "10"}
 	if len(got) != len(want) {
 		t.Fatalf("%d songs", len(got))
 	}

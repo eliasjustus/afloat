@@ -5,7 +5,7 @@ import "testing"
 func TestPrintFollowsGaplessOccurrence(t *testing.T) {
 	// A repeated track can have the same location on both sides of the
 	// switch. Only the new occurrence may see the new track's meter.
-	b := new(backend)
+	b := &backend{out: newOutput(nil)}
 	b.playing.Store(true)
 	b.playGen.Store(42)
 	const page = "same-song"

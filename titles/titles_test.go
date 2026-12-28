@@ -44,6 +44,8 @@ func TestClean(t *testing.T) {
 		{"(slowed)", "(slowed)", ""},
 		{"@someone", "@someone", ""},
 		{"🔥🔥🔥", "🔥🔥🔥", ""},
+		{"❤️\u200d🔥", "❤️\u200d🔥", ""},
+		{"👨\u200d👩\u200d👧", "👨\u200d👩\u200d👧", ""},
 		{"Paper ((Garden", "Paper Garden", ""},
 		{"a\u202eb\x1b\n c", "ab c", ""},
 		{"", "", ""},

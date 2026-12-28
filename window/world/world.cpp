@@ -33,6 +33,9 @@ const std::string smoothText =
 const std::string waterText =
 #include "shaders/water.frag"
     ;
+const std::string apartText =
+#include "shaders/apart.frag"
+    ;
 
 // Into a sheet: its first row is the top one.
 const char *const flat = R"(#version 300 es
@@ -74,13 +77,13 @@ out vec2 uv;
 void main() { vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); uv = vec2(p.x, 1. - p.y); gl_Position = vec4(p * 2. - 1., 0, 1); }
 )";
 
-std::string World::fragment(const std::string &text) { return common + light + text; }
+std::string World::fragment(const std::string &text, bool told) { return common + (told ? "#define TOLD\n" : "") + light + text; }
 
 std::string World::open(int w, int h, Box cover)
 {
     struct Part { Program &program; const char *vertex; std::string text; };
     for (const Part &p : {Part{folds_, flat, common + carried + foldsText}, {colour_, flat, common + carried + colourText}, {waves_, flat, common + wakeText},
-                          {slopes_, flat, common + slopesText}, {smooth_, flat, common + smoothText}, {water_, vertex, fragment(waterText)}})
+                          {slopes_, flat, common + slopesText}, {smooth_, flat, common + smoothText}, {water_, vertex, fragment(waterText)}, {tells_, vertex, fragment("#define TELLS\n" + waterText)}, {apart_, flat, fragment(apartText)}})
         if (std::string wrong = p.program.make(p.vertex, p.text); !wrong.empty()) {
             close();
             return wrong;
@@ -101,13 +104,13 @@ void World::close()
     coming_ = {};
     glUseProgram(0); // one in use would stay
     glBindVertexArray(0);
-    for (Program *p : {&folds_, &colour_, &waves_, &water_, &slopes_, &smooth_})
+    for (Program *p : {&folds_, &colour_, &waves_, &water_, &tells_, &slopes_, &smooth_, &apart_})
         p->drop();
-    for (Sheet *s : {&bath_[0], &bath_[1], &colours_[0], &colours_[1], &wakes_[0], &wakes_[1], &leaning_, &smoothed_, &coarse_})
+    for (Sheet *s : {&bath_[0], &bath_[1], &colours_[0], &colours_[1], &wakes_[0], &wakes_[1], &leaning_, &smoothed_, &coarse_, &past_, &gap_})
         s->drop();
     drop(is_);
     drop(was_);
-    for (GLuint *t : {&flow_, &quiet_, &prow_}) {
+    for (GLuint *t : {&pastInk_, &gapInk_, &flow_, &quiet_, &prow_, &told_[0], &told_[1], &told_[2]}) {
         glDeleteTextures(1, t);
         *t = 0;
     }
@@ -122,17 +125,21 @@ void World::resize(int w, int h, Box old) { fit(w, h, {old.x / w, old.y / h, old
 void World::fit(int w, int h, const Sheet::Place &old)
 {
     plain();
+    const float widthWas = float(std::max(w_, 1)), heightWas = float(std::max(h_, 1));
     w_ = std::max(w, 8);
     h_ = std::max(h, 8);
     const float wide = float(w_) / h_ / 1.791f;
     span_ = wide > 1.3f ? wide : 1;
-    river_.resize(w_, h_, span_);
-    river_.source(art_);
-    if (is_.folds)
-        river_.bed(ground_);
+    river_.source(art_, !hidden_);
+    const float unit = river_.cover();
+    river_.resize(w_, h_, {old.x * w_, old.y * h_, old.wide * w_, old.high * h_});
+    for (Pluck &p : plucks_) { // they stay where the water stays
+        p.x = (.5f + old.x + (p.x * unit / widthWas - .5f) * old.wide) * float(w_) / river_.cover();
+        p.strand = (.5f + old.y + (p.strand * unit / heightWas - .5f) * old.high) * float(h_) / river_.cover();
+    }
     glDeleteTextures(1, &flow_);
-    flow_ = texture(lightKind, river_.columns, river_.rows);
-    smoothed_.make(lightKind, river_.columns * 4, river_.rows * 4, {});
+    flow_ = texture(lightKind, river_.allColumns, river_.allRows);
+    smoothed_.make(lightKind, river_.allColumns * 5, river_.allRows * 5, {});
     lay(old);
     glDeleteTextures(1, &quiet_);
     const std::vector<uint8_t> none(size_t(quietColumns()) * quietRows, 0);
@@ -142,22 +149,43 @@ void World::fit(int w, int h, const Sheet::Place &old)
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
 
-// The pictures the river is kept in.
+// The pictures the river is kept in. The window shows the middle of them: around it lies what comes into view later.
 void World::lay(const Sheet::Place &old)
 {
     const auto high = [&](int across) { return int(std::clamp((long long)across * h_ / w_, 8LL, 4096LL)); }; // no card has to take more
-    const int folds = std::min(across(480) * 2, 8192), slopes = folds * 3 / 4, colours = across(480), wakes = across(560);
+    const Sheet::Place all{(old.x - .5f * old.wide + .5f) * .5f, (old.y - .5f * old.high + .5f) * .5f, old.wide, old.high};
+    // In a wide and low window everything is small: finer than its own dots they needn't be.
+    const int usual = detail_.sheets < .5f ? 480 : 800; // at the coarsest, where often the processor draws, each column is dear
+    const int folds = std::min({across(usual) * 2, 8192, span_ > 1 ? int(1.4f * w_) : 8192}), slopes = folds * 3 / 4, colours = across(usual), wakes = across(560);
+    const int gaps = detail_.sheets < 1 ? folds * 3 / 2 : slopes; // where the picture is coarse nothing more may be lost of it
     for (Sheet &s : bath_)
-        if (!s.make(bathKind, folds, high(folds), old))
+        if (!s.make(bathKind, folds, high(folds), all))
             fresh_ = true;
     leaning_.make(lightKind, slopes, high(slopes), {});
+    for (const auto &[s, ink] : {std::pair{&past_, &pastInk_}, {&gap_, &gapInk_}}) {
+        s->make(lightKind, gaps, high(gaps), {});
+        glDeleteTextures(1, ink);
+        *ink = texture(lightKind, s->w, s->h);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, *ink, 0);
+        const GLenum both[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+        glDrawBuffers(2, both);
+    }
+    gaps_ = false;
     for (Sheet &s : colours_)
-        s.make(lightKind, colours, high(colours), old);
+        s.make(lightKind, colours, high(colours), all);
     for (Sheet &s : wakes_)
         s.make(wakeKind, wakes, high(wakes), old);
-    if (detail_.paint < 1)
+    glDeleteTextures(3, told_);
+    std::fill_n(told_, 3, 0);
+    if (detail_.paint < 1) {
         coarse_.make(paintKind, std::max(8, int(w_ * detail_.paint)), std::max(8, int(h_ * detail_.paint)), {});
-    else
+        for (GLenum i = 0; i < 3; ++i) {
+            told_[i] = texture(i < 2 ? lightKind : wakeKind, coarse_.w, coarse_.h);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1 + i, GL_TEXTURE_2D, told_[i], 0);
+        }
+        const GLenum all[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT2, GL_COLOR_ATTACHMENT3};
+        glDrawBuffers(4, all);
+    } else
         coarse_.drop();
 }
 
@@ -180,11 +208,15 @@ void World::place(Box a)
     moved_ += std::hypot(a.x - art_.x, a.y - art_.y);
     if (std::abs(a.x - art_.x) + std::abs(a.y - art_.y) + std::abs(a.w - art_.w) > .2f) {
         art_ = a;
-        river_.source(a);
+        river_.source(a, !hidden_);
     }
 }
 
-void World::hide(bool h) { hidden_ = h; }
+void World::hide(bool h)
+{
+    hidden_ = h;
+    river_.source(art_, !h);
+}
 
 void World::bring(std::shared_ptr<const Cover> cover)
 {
@@ -227,30 +259,45 @@ void World::take()
     wanted_ = false;
     drop(was_);
     was_ = is_;
-    std::vector<float> v(m.folds.light.size() * 2);
-    for (size_t i = 0; i < m.folds.light.size(); ++i) {
-        v[2 * i] = m.folds.light[i];
-        v[2 * i + 1] = m.folds.soft[i];
-    }
-    is_.folds = texture({GL_RG16F, GL_RG, GL_FLOAT, GL_MIRRORED_REPEAT, 5}, m.folds.w, m.folds.h, v.data());
+    is_.folds = texture({GL_R16F, GL_RED, GL_FLOAT, GL_MIRRORED_REPEAT, 5}, m.folds.w, m.folds.h, m.folds.light.data());
     is_.tone = texture({GL_RGB16F, GL_RGB, GL_FLOAT, GL_MIRRORED_REPEAT}, m.folds.toneW, m.folds.toneH, m.folds.tone.data());
     is_.rim = texture({GL_RGBA16F, GL_RGBA, GL_FLOAT, GL_REPEAT}, Rim::count, 1, m.rim.ink);
     is_.vivid = m.rim.vivid;
     is_.paper = m.paper;
-    ground_ = std::move(m.folds);
     turned_ = was_.folds ? -.4 : 99;
     inlet_ = was_.folds ? 0 : 1;
-    river_.bed(ground_);
 }
 
 void World::hear(const Music &m)
 {
-    const bool drop = music_.drop || m.drop; // until it was used
     music_ = m;
-    music_.drop = drop;
+    pace_.nears(m.to, m.hard);
+    if (m.drop && m.hard <= 0) // else a wave comes
+        strum();
 }
 
-void World::pour(float strength) { pace_.pour(strength); }
+void World::strike(double in, float force)
+{
+    if (river_.all.empty() || seen_) // a paused river takes none
+        return;
+    const bool fine = force < 0;
+    const float hard = std::abs(force);
+    const int k = struck_[fine]++;
+    const auto any = [&](int q) { const float a = std::sin(float(k % 1024 * 14 + (fine ? 7 : 0) + q) * 12.9898f) * 43758.547f; return a - std::floor(a); };
+    // They part at the cover, now above it and now below: strokes of the bass near it, where they bend most, the others further out.
+    const float unit = river_.cover(), wide = float(w_) / unit, high = float(h_) / unit, middle = art_.y + art_.h / 2;
+    const float parts = river_.strand(art_.x, middle), room = k & 1 ? high - middle / unit : -middle / unit, off = fine ? .25f + .6f * any(1) : .06f + .38f * any(1);
+    plucks_[size_t(plucked_++) % plucks_.size()] = {parts + room * off, wide * (fine ? .6f + .6f * any(2) : .52f + .25f * any(2)), -float(in), fine ? .7f * hard : .5f + .5f * hard, fine};
+}
+
+void World::strum()
+{
+    const float unit = river_.cover(), wide = float(w_) / unit, high = float(h_) / unit;
+    for (int k = 0; k < 6; ++k)
+        plucks_[size_t(plucked_++) % plucks_.size()] = {high * (.55f + .16f * float(k)), wide * .55f, -.05f * float(k), .9f, (k & 1) == 1};
+}
+
+void World::pour() { pace_.pour(); }
 
 void World::stroke(float x0, float y0, float x1, float y1, float press)
 {
@@ -266,7 +313,7 @@ void World::drip(float x, float y, float press)
 
 void World::push(float x, float y, float vx, float vy)
 {
-    const float per = .5f / art_.w;
+    const float per = .5f / river_.cover();
     river_.push(x, y, vx * per, vy * per);
 }
 
@@ -318,8 +365,11 @@ void World::advance(double dt, bool playing)
     if (coming_.valid() && (next_ || wanted_) && coming_.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
         next_ ? begin(next_) : take();
     time_ += dt;
+    seen_ = !playing;
     pace_.advance(dt, music_, playing);
-    music_.drop = false;
+    pace_.hold(dt, playing);
+    for (Pluck &p : plucks_)
+        p.since += float(dt);
     inlet_ = std::min(1., inlet_ + dt * .8 * (1.02 - inlet_));
     if (was_.folds && (turned_ += dt * .55) > 4)
         drop(was_);
@@ -327,8 +377,8 @@ void World::advance(double dt, bool playing)
     due_ += dt;
     for (;;) {
         if (part_ == 0)
-            parts_ = pulled_.on && detail_.sheets >= 1 ? 3 : 1;
-        if (due_ < detail_.each / parts_)
+            parts_ = (pulled_.on || pace_.waves()) && detail_.sheets >= 1 ? 3 : 1;
+        if (due_ + 1e-10 < detail_.each / parts_)
             break;
         due_ -= detail_.each / parts_;
         if (due_ > .5) // it slept
@@ -357,12 +407,17 @@ void World::stand(double dt)
     plain();
     glBindVertexArray(points_);
     if (coming_.valid() && (next_ || wanted_) && coming_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-        next_ ? begin(next_) : take();
-        stands_ = next_ != nullptr;
-        rested_ = 1;
+        if (next_)
+            begin(next_);
+        else {
+            take();
+            stands_ = false;
+            rested_ = 1;
+        }
     }
     turned_ = 99;
     inlet_ = 1;
+    plucks_.fill({});
     drop(was_);
     lit_ = lights_;
     dawn(0);
@@ -375,29 +430,33 @@ void World::stand(double dt)
     rested_ += dt;
     if (!stands_ && rested_ > .2) {
         stands_ = true;
-        pace_.pour(.62);
+        seen_ = true; // whether it plays or not
+        pace_.pour();
         for (int i = 0; i < int(std::lround(5.5 / detail_.each)); ++i) {
             pace_.advance(detail_.each, {}, true);
             step();
         }
     }
+    gaps_ = false;
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
 
 // One stirring: the river goes on, and folds and colours with it. Fast water in small parts, or its threads break.
 void World::step(int part, int of)
 {
-    // A wave turns the water quickly. The picture has gone on with the current shown till now: folds and colours go that way
-    // first and in smaller parts, or it jumps at every stirring.
+    const bool before = begun_ && !fresh_;
+    if (before)
+        seen(false);
+    // The picture has gone on with the current shown till now: folds and colours go that way first, then the current changes.
     const auto on = [&] {
-        river_.advance(float(detail_.each), pace_);
+        part ? river_.show(1.f / float(of - part)) : river_.advance(float(detail_.each), pace_, of);
         upload();
     };
-    if (of == 1)
+    if (fresh_)
         on();
     moving_ = hidden_ ? 1 : std::clamp(moved_ / art_.w * 220 * of - .15f, 0.f, 1.f);
     moved_ = 0;
-    const int parts = (pace_.pouring() > .04 ? int(3 + 4 * std::min(1., pace_.pouring() * 1.6)) : 2) / of + (of > 1), stains = of > 1 ? 1 : 2;
+    const int parts = (pace_.run() > .16 ? 4 : 2) / of + (of > 1), stains = of > 1 ? 1 : 2;
     if (is_.folds) {
         for (int k = 0; k < parts; ++k)
             stir(detail_.each / of / parts);
@@ -405,8 +464,28 @@ void World::step(int part, int of)
         for (int k = 0; k < stains; ++k)
             stain(detail_.each / of / stains);
     }
-    if (of > 1 && part == of - 1)
-        on();
+    on();
+    if ((gaps_ = before))
+        seen(true);
+}
+
+// The picture as it is just before a stirring; and, after it, how that was another one than there is now.
+void World::seen(bool after)
+{
+    (after ? gap_ : past_).aim();
+    Program &p = apart_;
+    use(p);
+    bind(p, 0, "bath", bath_[bath].picture);
+    bind(p, 1, "slopes", leaning_.picture);
+    bind(p, 2, "colour", colours_[colour].picture);
+    bind(p, 3, "flow", smoothed_.picture);
+    if (after) {
+        bind(p, 14, "past", past_.picture);
+        bind(p, 15, "pastInk", pastInk_);
+    }
+    glUniform1f(p["after"], after);
+    glUniform1f(p["since_"], after ? 0 : float(detail_.each / parts_));
+    draw();
 }
 
 void World::tide(const Prow *t)
@@ -416,10 +495,11 @@ void World::tide(const Prow *t)
     if (!pulled_.on)
         return;
     alive_ = std::max(alive_, 4.);
-    pulled_ = {true, t->lies, t->at / art_.w, t->hand};
+    const float wide = t->wide > 0 ? t->wide : art_.w;
+    pulled_ = {true, t->lies, t->at / wide, t->hand, wide};
     std::array<float, Prow::cells * 8> v = t->v;
     for (size_t i = 0; i < Prow::cells; ++i)
-        v[i * 4] = (v[i * 4] - t->at) / art_.w; // from the hand, in covers: half a float is too coarse for pixels
+        v[i * 4] = (v[i * 4] - t->at) / wide; // from the hand, in covers: half a float is too coarse for pixels
     glActiveTexture(GL_TEXTURE0);
     if (prow_) {
         glBindTexture(GL_TEXTURE_2D, prow_);
@@ -431,8 +511,14 @@ void World::tide(const Prow *t)
 void World::use(Program &p)
 {
     glUseProgram(p.id());
-    glUniform4f(p["art"], art_.x + art_.w / 2, art_.y + art_.h / 2, art_.w, art_.h);
-    glUniform2f(p["size"], float(w_), float(h_));
+    const bool full = &p == &folds_ || &p == &colour_ || &p == &slopes_ || &p == &apart_ || &p == &smooth_;
+    const Box a = full ? inRiver(art_) : art_;
+    glUniform4f(p["art"], a.x + a.w / 2, a.y + a.h / 2, a.w, a.h);
+    glUniform2f(p["size"], float(full ? 2 * w_ : w_), float(full ? 2 * h_ : h_));
+    glUniform1f(p["windowed"], full ? 0 : 1);
+    glUniform1f(p["gone"], float(std::fmod(river_.way(), 25600.)));
+    glUniform1f(p["below"], float(std::fmod(river_.way() * River::below, 25600.)));
+    glUniform1f(p["measure"], river_.cover());
     glUniform1f(p["span"], span_);
     glUniform1f(p["coarse"], std::round(-std::log2(detail_.sheets)));
 }
@@ -441,17 +527,9 @@ void World::draw() { glDrawArrays(GL_TRIANGLES, 0, 3); }
 
 void World::upload()
 {
-    const size_t n = river_.vx.size();
-    rows_.resize(n * 4);
-    for (size_t i = 0; i < n; ++i) {
-        rows_[4 * i] = river_.bedX[i];
-        rows_[4 * i + 1] = river_.bedY[i];
-        rows_[4 * i + 2] = river_.vx[i];
-        rows_[4 * i + 3] = river_.vy[i];
-    }
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, flow_);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, river_.columns, river_.rows, GL_RGBA, GL_FLOAT, rows_.data());
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, river_.allColumns, river_.allRows, GL_RGBA, GL_FLOAT, river_.all.data());
     smoothed_.aim();
     use(smooth_);
     bind(smooth_, 0, "flow", flow_);
@@ -463,6 +541,7 @@ void World::lean()
     leaning_.aim();
     use(slopes_);
     bind(slopes_, 0, "bath", bath_[bath].picture);
+    bind(slopes_, 1, "flow", smoothed_.picture);
     draw();
 }
 
@@ -475,21 +554,14 @@ void World::stir(double dt)
     bind(p, 0, "was", bath_[bath].picture);
     bind(p, 1, "flow", smoothed_.picture);
     bind(p, 2, "plate", is_.folds);
-    const double rate = pace_.run() * 1.5 + pace_.pouring() * .45;
-    fed_ += rate * dt;
     stirred_ += dt;
     glUniform1f(p["dt"], float(dt));
     glUniform1f(p["time"], round(stirred_));
-    glUniform2f(p["fed"], float(std::fmod(fed_ * .8, 2 * M_PI / 3)), float(std::fmod(fed_ * .8, 2 / (.35 * (1 - .4 * river_.calm)))));
-    glUniform1f(p["rate"], float(rate));
     glUniform1f(p["run"], float(pace_.run()));
     glUniform1f(p["pool"], float(pace_.pool()));
-    glUniform1f(p["pour"], float(pace_.pouring()));
-    bank_ = std::fmod(bank_ + (pace_.path() - path_) * 1.05 * art_.w / w_ * span_ / 1.4, 2);
-    path_ = pace_.path();
-    glUniform2f(p["bank_"], float(bank_), float(.05 * std::sin(path_ * 1.05) * art_.w / h_ / 1.6));
     glUniform1f(p["fresh"], fresh_);
-    glUniform1f(p["calm"], river_.calm);
+    glUniform1f(p["comes"], std::max(river_.comes(), .001f));
+    glUniform1f(p["seen"], seen_);
     glUniform1f(p["moving"], moving_);
     glUniform1f(p["closed"], hidden_);
     draw();
@@ -516,12 +588,12 @@ void World::stain(double dt)
     glUniform1f(p["moving"], hidden_ ? 0 : moving_);
     glUniform1f(p["closed"], hidden_);
     glUniform1f(p["run"], hidden_ ? 0 : float(pace_.run()));
-    glUniform1f(p["pour"], float(pace_.pouring()));
+    glUniform1f(p["comes"], std::max(river_.comes(), .001f));
+    glUniform1f(p["front"], was_.folds && turned_ > 0 ? float(.2 + turned_ * .55) : 0.f);
     glUniform1f(p["pool"], float(pace_.pool()));
     glUniform1f(p["inlet"], float(inlet_));
-    glUniform1f(p["reach"], std::max(.012f, 1.6f * w_ / (480 * span_ * detail_.sheets) / art_.w));
     glUniform1f(p["wide"], (++stains_ & 1 ? 2.f : 5.f) * detail_.sheets);
-    glUniform4f(p["leakAt"], leak_.box.x + leak_.box.w / 2, leak_.box.y + leak_.box.h / 2, std::max(1.f, leak_.box.w / 2), std::max(1.f, leak_.box.h / 2));
+    glUniform4f(p["leakAt"], inRiver(leak_.box).x + leak_.box.w / 2, inRiver(leak_.box).y + leak_.box.h / 2, std::max(1.f, leak_.box.w / 2), std::max(1.f, leak_.box.h / 2));
     glUniform4f(p["leakInk"], leak_.colour[0], leak_.colour[1], leak_.colour[2], leak_.much);
     glUniform1f(p["leakLayer"], leak_.pictures ? float(leak_.layer) : -1.f);
     glActiveTexture(GL_TEXTURE4);
@@ -548,6 +620,7 @@ void World::swell(int k, int n)
     glUniform1f(p["roam"], roam_);
     bind(p, 2, "prow", prow_);
     glUniform4f(p["pulled"], pulled_.on, pulled_.lies, pulled_.at, pulled_.hand);
+    glUniform1f(p["heap"], std::max(pulled_.wide, 1.f));
     glUniform1f(p["time"], round(time_));
     draw();
     wake ^= 1;
@@ -565,21 +638,43 @@ void World::share(Program &p)
     bind(p, 6, "quiet", quiet_);
     bind(p, 7, "wake", wakes_[wake].picture);
     glUniform1f(p["since_"], float(due_));
+    bind(p, 14, "apart", gap_.picture);
+    bind(p, 15, "apartInk", gapInk_);
+    glUniform1f(p["rest_"], gaps_ ? std::clamp(float(1 - due_ * parts_ / detail_.each), 0.f, 1.f) : 0.f);
     glUniform1f(p["change"], ease(float(turned_ / 2.4)));
     glUniform1f(p["vivid"], is_.vivid);
     glUniform4f(p["stock"], day_.stock[0], day_.stock[1], day_.stock[2], day_.much);
     glUniform4f(p["second"], day_.second[0], day_.second[1], day_.second[2], day_.dark);
     glUniform1f(p["vividWas"], was_.folds ? was_.vivid : is_.vivid);
     glUniform2f(p["answer"], alive_ > 0 ? (answerWaves_ + (1 - answerWaves_) * roam_) * detail_.sheets : 0, answerLight_);
+    std::array<float, 32> strings;
+    int n = 0;
+    const float now = detail_.sheets >= .5f ? float(1 - pace_.held()) * (1 - std::min(1.f, 2 * float(pace_.crest()))) * (1 - river_.stirred()) : 0;
+    for (const Pluck &q : plucks_)
+        if (const float hard = q.since > 0 ? now * q.hard * (.6f * std::exp(-q.since / .1f) + .7f * std::exp(-q.since / .7f)) * (1 - std::exp(-120 * q.since)) - .05f : 0; hard > 0)
+            for (const float a : {q.strand, q.x, 1.4f * q.since, q.fine ? -hard : hard})
+                strings[size_t(n++)] = a;
+    glUniform1i(p["plucks"], n / 4);
+    if (n)
+        glUniform4fv(p["pluck"], n / 4, strings.data());
+    glUniform1f(p["riverRuns"], river_.runs());
     glUniform1f(p["roam"], roam_);
     glUniform4f(p["lamp"], lamp_.x, lamp_.y, lamp_.lit, 0);
+}
+
+void World::shareTold(Program &p)
+{
+    share(p);
+    bind(p, 0, "told", told_[0]);
+    bind(p, 1, "toldInk", told_[1]);
+    bind(p, 2, "toldWaves", told_[2]);
 }
 
 void World::paint()
 {
     plain();
     glBindVertexArray(points_);
-    share(water_);
+    share(coarse_.picture ? tells_ : water_);
     if (!coarse_.picture) {
         draw();
         return;

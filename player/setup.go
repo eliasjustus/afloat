@@ -185,10 +185,7 @@ func (c *Control) sources(ctx context.Context, folder, what string) (string, err
 			c.shelf.lookAgain()
 			rows := []string{"Your music comes from"}
 			for _, t := range c.toldSources() {
-				state := "on"
-				if !t.On {
-					state = "off"
-				}
+				state := word(t.On)
 				if t.ID == library.File {
 					state = fmt.Sprintf("%s, %d songs", t.Folder, t.Songs)
 					if t.Folder == "" {
@@ -232,7 +229,7 @@ func (c *Control) sources(ctx context.Context, folder, what string) (string, err
 	case strings.EqualFold(name, "add"):
 		return c.shelf.add(ctx, folder, rest)
 	case strings.EqualFold(name, "remove"):
-		return c.shelf.remove(ctx, rest)
+		return c.shelf.remove(rest)
 	case strings.EqualFold(name, "update"):
 		return c.shelf.update(ctx, rest)
 	case strings.EqualFold(name, "music") && rest == "usual":

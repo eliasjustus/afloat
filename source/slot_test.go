@@ -12,27 +12,54 @@ import (
 
 var words = []string{"search", "open", "after", "further", "ask", "stream", "again", "played", "drawn", "songs", "lists", "library"}
 
-// full is a source that can do all that a place is asked for. It notes what.
-func full(asked *string) Source {
-	fill := func(v reflect.Value) {
+func fillQuestions(asked *string, target any) {
+	v := reflect.ValueOf(target).Elem()
+	for i := range v.NumField() {
+		f, name := v.Field(i), v.Type().Field(i).Name
+		if f.Kind() != reflect.Func || f.Type().NumIn() == 0 || f.Type().In(0) != reflect.TypeFor[context.Context]() {
+			continue
+		}
+		f.Set(reflect.MakeFunc(f.Type(), func([]reflect.Value) (out []reflect.Value) {
+			*asked = name
+			for i := range f.Type().NumOut() {
+				out = append(out, reflect.Zero(f.Type().Out(i)))
+			}
+			return out
+		}))
+	}
+}
+func callQuestions(t *testing.T, asked *string, there bool, targets ...any) int {
+	t.Helper()
+	n := 0
+	for _, target := range targets {
+		v := reflect.ValueOf(target)
 		for i := range v.NumField() {
 			f, name := v.Field(i), v.Type().Field(i).Name
-			if f.Kind() != reflect.Func || f.Type().NumIn() == 0 || f.Type().In(0) != reflect.TypeFor[context.Context]() {
+			if f.Kind() != reflect.Func || f.IsNil() || f.Type().NumIn() == 0 || f.Type().In(0) != reflect.TypeFor[context.Context]() {
 				continue
 			}
-			f.Set(reflect.MakeFunc(f.Type(), func([]reflect.Value) (out []reflect.Value) {
-				*asked = name
-				for i := range f.Type().NumOut() {
-					out = append(out, reflect.Zero(f.Type().Out(i)))
-				}
-				return out
-			}))
+			in := []reflect.Value{reflect.ValueOf(t.Context())}
+			for i := 1; i < f.Type().NumIn(); i++ {
+				in = append(in, reflect.Zero(f.Type().In(i)))
+			}
+			*asked = ""
+			out := f.Call(in)
+			err, _ := out[len(out)-1].Interface().(error)
+			n++
+			if there && (*asked != name || err != nil) || !there && (*asked != "" || KindOf(err) != Off) {
+				t.Errorf("%s, there %v: asked %q, %v", name, there, *asked, err)
+			}
 		}
 	}
+	return n
+}
+
+// full is a source that can do all that a place is asked for. It notes what.
+func full(asked *string) Source {
 	o := Source{ID: library.SoundCloud, Account: &Account{SignIn: &SigningIn{State: func() Signed { return Signed{ID: 7} }, Settle: func() {}}}}
-	fill(reflect.ValueOf(&o).Elem())
-	fill(reflect.ValueOf(o.Account).Elem())
-	fill(reflect.ValueOf(o.Account.SignIn).Elem())
+	fillQuestions(asked, &o)
+	fillQuestions(asked, o.Account)
+	fillQuestions(asked, o.Account.SignIn)
 	return o
 }
 
@@ -48,25 +75,7 @@ func TestSlotIsWhoeverIsThere(t *testing.T) {
 	asked := ""
 	every := func(there bool) {
 		t.Helper()
-		n := 0
-		for _, v := range []reflect.Value{reflect.ValueOf(o), reflect.ValueOf(*o.Account), reflect.ValueOf(*o.Account.SignIn)} {
-			for i := range v.NumField() {
-				f, name := v.Field(i), v.Type().Field(i).Name
-				if f.Kind() != reflect.Func || f.IsNil() || f.Type().NumIn() == 0 || f.Type().In(0) != reflect.TypeFor[context.Context]() {
-					continue
-				}
-				in := []reflect.Value{reflect.ValueOf(t.Context())}
-				for i := 1; i < f.Type().NumIn(); i++ {
-					in = append(in, reflect.Zero(f.Type().In(i)))
-				}
-				asked = ""
-				out := f.Call(in)
-				err, _ := out[len(out)-1].Interface().(error)
-				if n++; there != (asked == name) || there != (err == nil) || !there && KindOf(err) != Off {
-					t.Errorf("%s, there %v: asked %q, %v", name, there, asked, err)
-				}
-			}
-		}
+		n := callQuestions(t, &asked, there, o, *o.Account, *o.Account.SignIn)
 		if n != 17 { // eleven of the source, three of its accounts, three of the sign-in
 			t.Error("asked for", n)
 		}

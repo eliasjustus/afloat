@@ -26,7 +26,7 @@ func TestJumpKeepsPlayedEntries(t *testing.T) {
 	}
 }
 
-// TestRemoveNotCurrent: x removes the selected played or upcoming track; the
+// TestRemoveNotCurrent: Remove deletes the selected played or upcoming track; the
 // current one can't be removed, and removing a played one keeps the current
 // entry current. Each copy of a track queued twice is removed on its own.
 func TestRemoveNotCurrent(t *testing.T) {

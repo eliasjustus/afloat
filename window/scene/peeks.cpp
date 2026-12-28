@@ -17,6 +17,7 @@ void Peeks::advance(double dt, float to, bool may)
             from_ = on_.time_;
         last_ = on_.time_;
     }
+    edge_ += ((may ? .55f : 0) - edge_) * float(on_.still ? 1 : toward(dt, 8));
     out_ += ((near() ? 1 : 0) - out_) * float(on_.still ? 1 : toward(dt, near() ? 6 : 8));
 }
 
@@ -41,7 +42,8 @@ std::vector<int> Peeks::next(float to) const
 // The next songs lie behind the one that plays, and look out when a hand comes near.
 void Peeks::arrange(float to, bool names)
 {
-    if (out_ < .01f)
+    const float shown = edge_ + (1 - edge_) * out_;
+    if (shown < .01f)
         return;
     const float s = on_.l_.s, edge = on_.source_.x + on_.source_.w, y = middle(on_.source_);
     const std::vector<int> all = next(to);
@@ -49,18 +51,19 @@ void Peeks::arrange(float to, bool names)
     for (int i = 0; i < int(all.size()); ++i) {
         const Player::Entry &e = on_.player_.queue()[size_t(all[size_t(i)])];
         const int64_t id = peekId + int64_t(e.id % 500);
-        const float side = on_.source_.w - 2 * std::max(2 * s, on_.source_.w / 32) * float(i + 1), far = ease(std::clamp(out_ * 1.25f - .125f * float(i), 0.f, 1.f));
+        const float side = on_.source_.w - 2 * std::max(2 * s, on_.source_.w / 32) * float(i + 1), far = ease(std::clamp(shown * 1.25f - .125f * float(i), 0.f, 1.f));
         const bool held = on_.over_ == id;
         const float right = edge + step() * float(i + 1) * far - 2 * s * (1 - far) + (held ? std::min(step() * .4f, 9 * s) : 0);
-        Want &c = on_.cover(id, e.key, right - side / 2, y, side, 0, ramp(0, .12f, out_));
+        Want &c = on_.cover(id, e.key, right - side / 2, y, side, 0, ramp(0, .12f, shown));
         c.shade = std::clamp((before - right + side) / side, .001f, 1.f);
         c.over = -1 - i;
+        c.drifts = true; // the approach already wakes the scene
         c.quick = on_.things_.has(id) ? 24 : 60;
         c.swell = 0;
-        if (out_ > .5f)
+        if (out_ > .5f) {
             on_.spot(c, Act::Peek, all[size_t(i)], "Play " + named(on_.player_.song(e.key)), {before, y - side / 2, std::max(1.f, right - before), side});
-        if (out_ > .5f)
             on_.spots_.back().entry = e.id;
+        }
         before = right;
         if (held && near() && names)
             on_.line(peekNameId + int64_t(e.id % 90), "Next: " + named(on_.player_.song(e.key)), plain(std::max(on_.l_.small, 12 * s), 500), on_.l_.note.x, middle(on_.l_.note), std::min(on_.l_.note.w * (on_.l_.beside ? 1.3f : 1), on_.l_.w - on_.l_.note.x - 8 * s)).quick = 12;

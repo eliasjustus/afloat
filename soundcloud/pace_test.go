@@ -89,10 +89,9 @@ func TestLargeProfileIsReadGently(t *testing.T) {
 			t.Errorf("it takes %v", took)
 		}
 		start = time.Now()
-		if c, _ = profileOf(t, 8, nil); true {
-			if _, _, err := c.Library(t.Context(), 7, false, nil, nil); err != nil || time.Since(start) != 0 {
-				t.Errorf("a small one takes %v, %v", time.Since(start), err)
-			}
+		c, _ = profileOf(t, 8, nil)
+		if _, _, err := c.Library(t.Context(), 7, false, nil, nil); err != nil || time.Since(start) != 0 {
+			t.Errorf("a small one takes %v, %v", time.Since(start), err)
 		}
 	})
 }
@@ -163,3 +162,14 @@ func TestNextRunKeepsTheQuiet(t *testing.T) {
 }
 
 func ctxEnd(ctx context.Context) time.Time { at, _ := ctx.Deadline(); return at }
+
+// The clock was hours ahead when SoundCloud asked for quiet, and is right again.
+func TestQuietOfAWrongClock(t *testing.T) {
+	c, _ := site(t, map[string]string{"/search/tracks?limit=50&q=x": `{"collection":[` + track(1, public) + `]}`})
+	file, wrong := filepath.Join(t.TempDir(), "pace.json"), time.Now().Add(5*time.Hour)
+	raw, _ := json.Marshal(pace{Quiet: wrong.Add(30 * time.Second), Left: 20, LeftAt: wrong})
+	os.WriteFile(file, raw, 0o600)
+	c.ReadPace(file)
+	got, err := c.Search(t.Context(), "x")
+	want(t, got, err, "1")
+}

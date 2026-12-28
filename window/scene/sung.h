@@ -16,6 +16,7 @@ int sungAt(const std::vector<Sentence> &, double now); // the one that stands, -
 class Sung {
 public:
     explicit Sung(Shared &on) : on_(on) {}
+    void changed() { key_.clear(); }
     void arrange();
 
 private:

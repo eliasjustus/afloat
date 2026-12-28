@@ -19,11 +19,10 @@ import (
 
 	"github.com/godbus/dbus/v5"
 
+	"afloat/internal/patient"
 	"afloat/mpris"
 	"afloat/player"
 )
-
-const windowLine = player.WindowLine
 
 // The whole program with real files and the real sound service, in a box
 // with no sound card, no network and a home of its own.
@@ -124,7 +123,7 @@ func TestAfloatInABox(t *testing.T) {
 		sec, _ := strconv.Atoi(m[2])
 		return 60*min + sec
 	}
-	player := func() int { // its process
+	playerPID := func() int { // its process
 		var pids []string
 		for range 40 { // a helper that it starts goes by its name for a moment
 			out, _ := exec.Command("pgrep", "-f", "^/tmp/afloat.test run$").Output()
@@ -168,7 +167,7 @@ func TestAfloatInABox(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fmt.Fprintf(comes, "{\"Words\":[\"window\",%q]}\n{\"do\":\"here\",\"screen\":[\"DISPLAY=:7\"]}\n", windowLine)
+	fmt.Fprintf(comes, "{\"Words\":[\"window\",%q]}\n{\"do\":\"here\",\"screen\":[\"DISPLAY=:7\"]}\n", player.WindowLine)
 	token := make(chan string, 1)
 	go func() {
 		for in := json.NewDecoder(comes); ; {
@@ -224,9 +223,18 @@ z = zipfile.ZipFile(f, "w"); z.writestr("__main__.py", "".join(f"def f{i}(x): re
 		})
 	}
 	callers.Wait()
-	player()
+	playerPID()
 
-	out := want(`(?s)1  One – Someone  1:00  · file.*2  T \]0;x wo – Someone.*3  Ten – .*4  eleven – Someone`, "search", "./songs")
+	// A folder may take a second, and what isn't read by then goes by its file's
+	// name. Where others kept the computer busy for half of that, it is asked again.
+	whole := regexp.MustCompile(`(?s)1  One – Someone  1:00  · file.*2  T \]0;x wo – Someone.*3  Ten – .*4  eleven – Someone`)
+	for range 10 {
+		before := patient.Waited()
+		if out, ok := ask("search", "./songs"); !ok || whole.MatchString(out) || patient.Waited()-before < time.Second/2 {
+			break
+		}
+	}
+	out := want(whole.String(), "search", "./songs")
 	if strings.ContainsAny(out, "\x1b\a") || strings.Contains(out, "broken") {
 		t.Fatalf("%q", out)
 	}
@@ -252,7 +260,11 @@ z = zipfile.ZipFile(f, "w"); z.writestr("__main__.py", "".join(f"def f{i}(x): re
 		v, err := keys.GetProperty("org.mpris.MediaPlayer2.Player." + name)
 		return err == nil && strings.Contains(v.String(), value)
 	}
-	if !shows("PlaybackStatus", "Paused") || !shows("Metadata", `"One"`) || !shows("Position", "57") {
+	pos, err := keys.GetProperty("org.mpris.MediaPlayer2.Player.Position")
+	if err != nil || pos.Value() != (57*time.Second).Microseconds() {
+		t.Fatalf("position after seek: %v, %v", pos, err)
+	}
+	if !shows("PlaybackStatus", "Paused") || !shows("Metadata", `"One"`) {
 		t.Fatal("the desktop isn't shown what plays")
 	}
 	if err := keys.Call("org.mpris.MediaPlayer2.Player.PlayPause", 0).Err; err != nil {
@@ -284,7 +296,7 @@ z = zipfile.ZipFile(f, "w"); z.writestr("__main__.py", "".join(f"def f{i}(x): re
 		n, _ := strconv.Atoi(string(m[1]))
 		return n >= 40000
 	})
-	syscall.Kill(player(), syscall.SIGKILL)
+	syscall.Kill(playerPID(), syscall.SIGKILL)
 	await(t, "its helpers to end", func() bool { return !helpers() })
 	want("isn't running", "status")
 	want(`❚❚ T(?s).*0:4`, "pause")
@@ -333,7 +345,7 @@ z = zipfile.ZipFile(f, "w"); z.writestr("__main__.py", "".join(f"def f{i}(x): re
 	if s := at(); s < was || s > was+15 {
 		t.Fatalf("was at %d, stands at %d", was, s)
 	}
-	syscall.Kill(player(), syscall.SIGTERM)
+	syscall.Kill(playerPID(), syscall.SIGTERM)
 	await(t, "the end", func() bool { out, _ := ask("status"); return strings.Contains(out, "isn't running") })
 	for _, name := range []string{"queue.json", "library.json", "settings.json", "afloat.log"} {
 		if info, err := os.Stat("/tmp/home/.local/state/afloat/" + name); err != nil || info.Mode().Perm() != 0o600 {
@@ -342,6 +354,68 @@ z = zipfile.ZipFile(f, "w"); z.writestr("__main__.py", "".join(f"def f{i}(x): re
 	}
 	log, _ := os.ReadFile("/tmp/home/.local/state/afloat/afloat.log")
 	fmt.Printf("%s", log)
+
+	// A close is a request on the window's own line, never just a disconnect.
+	window := func(background bool) (net.Conn, *json.Decoder) {
+		t.Helper()
+		conn, err := net.Dial("unix", "/tmp/run/afloat/socket")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		conn.SetDeadline(time.Now().Add(5 * time.Second))
+		fmt.Fprintf(conn, "{\"Words\":[\"window\",%q]}\n", player.WindowLine)
+		in := json.NewDecoder(conn)
+		for {
+			var m struct{ Now *struct{ Background bool } }
+			if err := in.Decode(&m); err != nil {
+				t.Fatal(err)
+			}
+			if m.Now != nil {
+				if m.Now.Background != background {
+					t.Fatalf("keep playing after close: got %t", m.Now.Background)
+				}
+				return conn, in
+			}
+		}
+	}
+	response := func(in *json.Decoder, key string) {
+		t.Helper()
+		for {
+			var m map[string]json.RawMessage
+			if err := in.Decode(&m); err != nil {
+				t.Fatalf("waiting for %s: %v", key, err)
+			}
+			if string(m[key]) == "true" {
+				return
+			}
+		}
+	}
+	want("Volume 40", "volume")
+	a, first := window(false)
+	b, second := window(false)
+	fmt.Fprintln(a, `{"do":"close"}`)
+	response(first, "ended")
+	want("Volume 40", "volume")
+	fmt.Fprintln(b, `{"do":"close"}`)
+	response(second, "ended")
+	want("isn't running", "status")
+
+	want("Volume 40", "volume")
+	w, in := window(false)
+	fmt.Fprintln(w, `{"do":"background","on":true}
+{"do":"close"}`)
+	response(in, "hide")
+	want("Volume 40", "volume")
+	fmt.Fprintln(w, `{"do":"quit"}`)
+	response(in, "ended")
+	want("isn't running", "status")
+	want("Volume 40", "volume")
+	w, in = window(true)
+	fmt.Fprintln(w, `{"do":"background","on":false}
+{"do":"close"}`)
+	response(in, "ended")
+	want("isn't running", "status")
 }
 
 // A window's line to the real player: what it is told, what it asks for, and

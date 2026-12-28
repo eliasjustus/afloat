@@ -17,7 +17,27 @@ import (
 func TestMain(m *testing.M) {
 	if os.Getenv("AFLOAT_IS_STARTER") != "" {
 		if d, err := time.ParseDuration(os.Getenv("AFLOAT_PATIENCE")); err == nil {
-			patience, ends = d, 3*d
+			patience = d
+		}
+		if d, err := time.ParseDuration(os.Getenv("AFLOAT_ENDS")); err == nil {
+			ends = d
+		}
+		if steps := os.Getenv("AFLOAT_STEPS"); steps != "" {
+			after = func(time.Duration) <-chan time.Time {
+				over := make(chan time.Time)
+				go func() {
+					for there := false; !there; time.Sleep(10 * time.Millisecond) {
+						_, err := os.Stat(filepath.Join(steps, "over"))
+						there = err == nil
+					}
+					close(over)
+				}()
+				return over
+			}
+			pause = func(d time.Duration) {
+				os.WriteFile(filepath.Join(steps, "waits"), nil, 0o644)
+				time.Sleep(d)
+			}
 		}
 		main()
 		return
@@ -43,8 +63,8 @@ window)
   esac
   if ! runs; then
     rm -f "$root/end"
-    ( [ "$how" = deaf ] && trap "" TERM; [ "$how" = frozen ] && trap 'sleep 3; echo renewed >"$root/renewed"; rm -f "$root/pid"; exit' TERM; exec 9<"$here/whole"; flock -s 9; echo $BASHPID >"$root/pid"; [ "$how" = frozen ] && kill -STOP $BASHPID; while [ ! -e "$root/end" ]; do read -t .02 <> <(:) || :; done; rm -f "$root/pid" ) >/dev/null 2>&1 </dev/null &
-    until runs; do read -t .01 <> <(:) || :; done
+    ( [ "$how" = deaf ] && trap "" TERM; [ "$how" = frozen ] && trap 'sleep 3; echo renewed >"$root/renewed"; rm -f "$root/pid"; exit' TERM; exec 9<"$here/whole"; flock -s 9; echo $BASHPID >"$root/pid"; [ "$how" = frozen ] && kill -STOP $BASHPID; while [ -d "$root" ] && [ ! -e "$root/end" ]; do read -t .02 <> <(:) || :; done; rm -f "$root/pid" ) >/dev/null 2>&1 </dev/null &
+    until runs || [ ! -d "$root" ]; do read -t .01 <> <(:) || :; done
   fi
   case $ails in screen) echo "could not connect to display" >&2; kill -ABRT $$ ;; esac
   case $how in
@@ -62,7 +82,11 @@ esac
 type place struct {
 	t    *testing.T
 	home string
-	most string // the patience of its starter
+	most string // the patience of its starter, where a test waits for its end
+	ends string // what it gives a player to end, where a test's player doesn't
+	// A folder: its patience ends once "over" is in it, and "waits" comes there
+	// when it waits for another start.
+	steps string
 	programs.Folder
 }
 
@@ -93,7 +117,7 @@ func (p place) set(v, how string, came bool) {
 
 func (p place) cmd(words ...string) *exec.Cmd {
 	cmd := exec.Command(p.file("afloat"), words...)
-	cmd.Env = []string{"AFLOAT_IS_STARTER=1", "PATH=/usr/bin:/bin", "HOME=" + p.home, "XDG_RUNTIME_DIR=" + p.file("run"), "DBUS_SESSION_BUS_ADDRESS=unix:path=/nowhere", "AFLOAT_PATIENCE=" + p.most}
+	cmd.Env = []string{"AFLOAT_IS_STARTER=1", "PATH=/usr/bin:/bin", "HOME=" + p.home, "XDG_RUNTIME_DIR=" + p.file("run"), "DBUS_SESSION_BUS_ADDRESS=unix:path=/nowhere", "AFLOAT_PATIENCE=" + p.most, "AFLOAT_ENDS=" + p.ends, "AFLOAT_STEPS=" + p.steps}
 	return cmd
 }
 
@@ -129,7 +153,7 @@ func here(t *testing.T, how string) place {
 		}
 	}
 	home := t.TempDir()
-	p := place{t, home, "", programs.Folder(filepath.Join(home, ".local/lib/afloat-download"))}
+	p := place{t: t, home: home, Folder: programs.Folder(filepath.Join(home, ".local/lib/afloat-download"))}
 	os.MkdirAll(string(p.Folder), 0o755)
 	self, _ := os.Executable()
 	p.program(self, "afloat")
@@ -215,9 +239,8 @@ func TestTheNewOneIsBroken(t *testing.T) {
 				if !strings.Contains(said, why) || !strings.Contains(said, "1.0 runs") || code != 0 || !strings.HasSuffix(started, "1.0 window") {
 					t.Errorf("click %d: %q, %q, %d", n, said, started, code)
 				}
-				if now := []string{"", "1.1", "1.0"}[n]; true {
-					p.want(fmt.Sprint("click ", n), now, "1.0")
-				}
+				now := []string{"", "1.1", "1.0"}[n]
+				p.want(fmt.Sprint("click ", n), now, "1.0")
 				p.end()
 			}
 			if said, started, _ := p.starts(); said != "" || started != "1.0 window" {
@@ -265,14 +288,14 @@ func TestClosedBeforeItWasUp(t *testing.T) {
 	}
 }
 
-// click starts it and returns once it has said something, or let go of the folder.
-func (p place) click(words ...string) (cmd *exec.Cmd, said func() string) {
+// click starts it and lets the test read what it says while it runs.
+func (p place) click() (cmd *exec.Cmd, said func() string) {
 	p.t.Helper()
 	out, err := os.Create(filepath.Join(p.t.TempDir(), "out"))
 	if err != nil {
 		p.t.Fatal(err)
 	}
-	cmd = p.cmd(words...)
+	cmd = p.cmd()
 	cmd.Stdout, cmd.Stderr = out, out
 	if err := cmd.Start(); err != nil {
 		p.t.Fatal(err)
@@ -297,16 +320,22 @@ func (p place) until(what string, is func() bool) {
 func TestTheNewOneHangs(t *testing.T) {
 	t.Parallel()
 	p := here(t, "never")
-	p.most = "700ms"
+	p.steps = t.TempDir()
+	step := func(name string) string { return filepath.Join(p.steps, name) }
 	_, said := p.click()
 	p.until("it runs", func() bool { return p.Running() == "1.1" })
-	_, second := p.click() // while that waits: it is no word that none came
+	clicked, second := p.click() // while that waits: it is no word that none came
+	p.until("the second waits", func() bool { _, err := os.Stat(step("waits")); return err == nil })
+	os.WriteFile(step("over"), nil, 0o644)
 	p.until("it says that none came", func() bool { return strings.Contains(said(), "open Afloat once more: then 1.0 opens") })
-	time.Sleep(300 * time.Millisecond)
+	if err := clicked.Wait(); err != nil {
+		t.Error(err)
+	}
 	p.want("two clicks", "1.1", "1.1")
 	if second() != "" {
 		t.Errorf("the second says %q", second())
 	}
+	p.steps, p.most = "", "700ms"
 	if said, started, code := p.starts(); !strings.Contains(said, "so 1.0 runs. It showed no window.") || code != 0 || !strings.HasSuffix(started, "1.1 quit, 1.0 window") {
 		t.Errorf("a click later: %q, %q, %d", said, started, code)
 	}
@@ -315,6 +344,7 @@ func TestTheNewOneHangs(t *testing.T) {
 	// Once more, and it is left for good.
 	_, said = p.click()
 	p.until("it says so again", func() bool { return said() != "" })
+	p.until("it runs again", func() bool { return p.Running() == "1.1" })
 	if said, _, code := p.starts(); !strings.Contains(said, "until there is a newer one") || code != 0 {
 		t.Errorf("the second time: %q, %d", said, code)
 	}
@@ -344,6 +374,7 @@ func TestHangsUntilTheSessionEnds(t *testing.T) {
 	for n := range 2 {
 		cmd, said := p.click()
 		p.until("it says that none came", func() bool { return said() != "" })
+		p.until("it runs", func() bool { return p.Running() == "1.1" })
 		cmd.Process.Signal(syscall.SIGTERM)
 		cmd.Wait()
 		p.end()
@@ -401,15 +432,17 @@ func TestItDoesNotEnd(t *testing.T) {
 		t.Run(how, func(t *testing.T) {
 			t.Parallel()
 			p := here(t, how)
-			p.most = "2s"
+			p.most, p.ends = "2s", "6s"
 			reader := exec.Command("tail", "-f", p.file("1.1/whole")) // no program of its
-			reader.Start()
+			if err := reader.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { reader.Process.Kill(); reader.Wait() }()
+			exe := fmt.Sprintf("/proc/%d/exe", reader.Process.Pid)
 			said, started, code := p.starts()
-			if reader.Process.Signal(syscall.Signal(0)) != nil {
+			if _, err := os.Readlink(exe); err != nil {
 				t.Error("another program is ended, too")
 			}
-			reader.Process.Kill()
-			reader.Wait()
 			if !strings.Contains(said, "1.1 doesn't answer") || !strings.Contains(said, "so 1.0 runs") || code != 0 || !strings.HasSuffix(started, "1.0 window") {
 				t.Errorf("%q, %q, %d", said, started, code)
 			}
@@ -424,9 +457,10 @@ func TestItDoesNotEnd(t *testing.T) {
 	t.Run("before", func(t *testing.T) {
 		t.Parallel()
 		p := here(t, "mute") // no window either
-		p.most = "2s"
+		p.most, p.ends = "2s", "6s"
 		_, said := p.click()
 		p.until("it says that none came", func() bool { return said() != "" })
+		p.until("it runs", func() bool { return p.Running() == "1.1" })
 		if said, _, code := p.starts("before"); !strings.Contains(said, "doesn't answer") || code != 0 {
 			t.Errorf("%q, %d", said, code)
 		}
@@ -437,7 +471,7 @@ func TestItDoesNotEnd(t *testing.T) {
 		p := here(t, "works")
 		p.starts()
 		os.WriteFile(p.file("1.1/how"), []byte("stubborn"), 0o644)
-		p.most = "1s"
+		p.ends = "3s"
 		if said, started, code := p.starts("before"); !strings.Contains(said, "still ending") || code == 0 || strings.Contains(started, "1.0") {
 			t.Errorf("%q, %q, %d", said, started, code)
 		}
@@ -450,7 +484,6 @@ func TestItDoesNotEnd(t *testing.T) {
 func TestHangsAfterACommand(t *testing.T) {
 	t.Parallel()
 	p := here(t, "never")
-	p.most = "2s"
 	cmd, _ := p.click()
 	p.until("it runs", func() bool { return p.Running() == "1.1" })
 	cmd.Process.Signal(syscall.SIGTERM) // cut off before it was noted
@@ -458,6 +491,7 @@ func TestHangsAfterACommand(t *testing.T) {
 	if p.Tries("1.1") != 0 {
 		t.Fatal("it is noted")
 	}
+	p.most = "2s"
 	if said, _, code := p.starts(); !strings.Contains(said, "so 1.0 runs") || code != 0 {
 		t.Errorf("%q, %d", said, code)
 	}
@@ -482,9 +516,6 @@ func TestFirstClick(t *testing.T) {
 		out, err := cmd.CombinedOutput()
 		return string(out), err
 	}
-	os.MkdirAll(p.file("run"), 0o700)
-	os.RemoveAll(string(p.Folder))
-	os.Mkdir(filepath.Join(p.home, "run"), 0o700)
 	if out, err := click("status"); out != "did status\n" || err != nil {
 		t.Errorf("a command: %q, %v", out, err)
 	}
@@ -523,6 +554,30 @@ func TestFirstClick(t *testing.T) {
 	}
 	if p.Running() != "" {
 		t.Error("it still runs")
+	}
+}
+
+// Whoever downloads a version again that was left here is told why another one
+// opens, and what helps.
+func TestLeftOneDownloadedAgain(t *testing.T) {
+	t.Parallel()
+	for why, says := range map[string]string{programs.WentBack: "You went back from Afloat 1.1 here, so 1.0 opens.", "It never came up.": "Afloat 1.1 didn't start here before, so 1.0 opens."} {
+		p := here(t, "works")
+		down := filepath.Join(p.home, "Afloat")
+		os.MkdirAll(filepath.Join(down, ".afloat"), 0o755)
+		p.program(p.file("afloat"), "../../../Afloat/Afloat")
+		os.CopyFS(filepath.Join(down, ".afloat/1.1"), os.DirFS(p.file("1.1")))
+		os.Symlink("1.1", filepath.Join(down, ".afloat/now"))
+		os.Remove(p.file("next"))
+		os.WriteFile(p.file("1.1/left"), []byte(why+"\n"), 0o644)
+		cmd := exec.Command(filepath.Join(down, "Afloat"))
+		cmd.Env = p.cmd().Env
+		out, err := cmd.CombinedOutput()
+		if !strings.Contains(string(out), says) || !strings.Contains(string(out), "Remove Afloat") || err != nil {
+			t.Errorf("%s: %q, %v", why, out, err)
+		}
+		p.want("clicked", "1.0", "1.0")
+		p.end()
 	}
 }
 

@@ -4,12 +4,19 @@ import (
 	"os"
 	"testing"
 	"time"
+
+	"afloat/internal/patient"
 )
 
 func await(t *testing.T, what string, ok func() bool) {
 	t.Helper()
-	for deadline := time.Now().Add(20 * time.Second); !ok(); time.Sleep(50 * time.Millisecond) {
-		if time.Now().After(deadline) {
+	waitFor(t, what, 20*time.Second, 50*time.Millisecond, ok)
+}
+
+func waitFor(t *testing.T, what string, most, every time.Duration, ok func() bool) {
+	t.Helper()
+	for over := patient.For(most); !ok(); time.Sleep(every) {
+		if over() {
 			t.Fatalf("waited in vain for %s", what)
 		}
 	}

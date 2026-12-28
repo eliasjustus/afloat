@@ -80,3 +80,36 @@ func TestWriteAtomicLeavesOldFileOnFailure(t *testing.T) {
 	write("new", false)
 	holds("new")
 }
+
+// A whole library that can't be opened just now is not a damaged one: starting
+// empty in its place loses likes and lists for the listener.
+func TestWholeLibraryThatCannotBeOpenedNow(t *testing.T) {
+	d := Dirs{State: t.TempDir()}
+	save(t, d)
+	os.Chmod(d.LibraryFile(), 0)
+	l, err := d.LoadLibrary()
+	if _, gone := os.Stat(d.LibraryFile()); gone != nil {
+		t.Errorf("the whole file was taken away, %d likes are left: %v", len(l.Likes()), err)
+	}
+}
+
+func TestOnlyCopyOfPrivateNotice(t *testing.T) {
+	d := Dirs{State: t.TempDir()}
+	saved(t, d)
+	before := read(d.LibraryFile())
+	queue := strings.Replace(read(d.QueueFile()), `"public":true`, `"public":false`, 1)
+	if err := WriteAtomic(d.QueueFile(), []byte(queue)); err != nil {
+		t.Fatal(err)
+	}
+	l, q, err, _ := begin(t, d, "", false)
+	if err != nil || q.Len() != 1 {
+		t.Fatalf("load: %v, %d songs", err, q.Len())
+	}
+	if err := os.Chmod(d.State, 0500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(d.State, 0700) })
+	if d.Settle("", l, q, 0) == nil || read(d.QueueFile()) != queue || read(d.LibraryFile()) != before {
+		t.Fatal("cannot replace the queue before the library has the private notice")
+	}
+}

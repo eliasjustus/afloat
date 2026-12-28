@@ -3,6 +3,7 @@ package covers
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -306,6 +307,18 @@ func TestThePictureBeside(t *testing.T) {
 	}
 }
 
+func TestAWebP(t *testing.T) {
+	raw, _ := base64.StdEncoding.DecodeString("UklGRlIAAABXRUJQVlA4IEYAAACwAwCdASpAAEAAPtFor1KoJiQioggBABoJaQDTYAWa6wAW9NiFMAD+8JtD//Qk//4mz/+k2fCK9hhMDymaDNoJHu6rAUAA")
+	s, _ := shelf(t, func(string) (int, []byte) { return 200, raw })
+	path, err := s.Path(t.Context(), at("https://i1.sndcdn.com/a.jpg"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := opened(t, path); !blue(m.At(30, 30)) {
+		t.Errorf("it is %v", m.At(30, 30))
+	}
+}
+
 func TestSeeThroughIsBlackBehind(t *testing.T) {
 	in := image.NewNRGBA(image.Rect(0, 0, 40, 40))
 	for i := 0; i < len(in.Pix); i += 4 {
@@ -428,4 +441,66 @@ func TestCoversThatMayNotBeFetched(t *testing.T) {
 	if _, err := s.Path(t.Context(), other); err != nil || len(w.asked) != 2 {
 		t.Errorf("again: %v, asked %v", err, w.asked)
 	}
+}
+
+// Here answers only as Path would, and never past a picture that has to be
+// fetched.
+func TestHere(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		up := true
+		s, w := shelf(t, func(address string) (int, []byte) {
+			switch {
+			case !up:
+				return 0, nil
+			case strings.HasSuffix(address, "none.png"):
+				return 404, nil
+			}
+			return 200, painted(20, 20)
+		})
+		a, b, none := at("https://i1.sndcdn.com/a.png")[0], at("https://i1.sndcdn.com/b.png")[0], at("https://i1.sndcdn.com/none.png")[0]
+		away := at("https://i2.sndcdn.com/away.png")[0]
+		here := func(want string, ok bool, places ...library.Place) {
+			t.Helper()
+			asked := len(w.asked)
+			if path, is := s.Here(places); path != want || is != ok || len(w.asked) != asked {
+				t.Errorf("%q, %v", path, is)
+			}
+		}
+		kept, err := s.Path(t.Context(), []library.Place{b})
+		if err != nil {
+			t.Fatal(err)
+		}
+		old := time.Now().Add(-time.Hour)
+		os.Chtimes(kept, old, old)
+		here(kept, true, b)
+		if i, err := os.Stat(kept); err != nil || !i.ModTime().After(old) {
+			t.Errorf("it isn't marked as looked at: %v", err)
+		}
+		here("", false, a, b) // the first one's picture may be another
+		here(kept, true, library.Place{Key: "soundcloud:2"}, b, a)
+		here("", true)
+		// One that is known to have none for now is passed over, as by Path.
+		s.Path(t.Context(), []library.Place{none})
+		up = false
+		s.Path(t.Context(), []library.Place{away})
+		here("", true, none, away)
+		here(kept, true, none, away, b)
+		here("", false, none, a, b)
+		time.Sleep(awayFor + time.Second)
+		here("", false, away, b)
+		// What may not be fetched is passed over, but shown if it is here.
+		s.May = func(string) bool { return false }
+		here(kept, true, a, b)
+		here(kept, true, b, a)
+		here("", true, a)
+		s.May = nil
+		// One that is under way is waited for.
+		up = true
+		s.client.Transport.(*web).do = func(string) (int, []byte) { time.Sleep(time.Second); return 200, painted(20, 20) }
+		var all sync.WaitGroup
+		all.Go(func() { s.Path(t.Context(), []library.Place{a}) })
+		synctest.Wait()
+		here("", false, a, b)
+		all.Wait()
+	})
 }

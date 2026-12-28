@@ -2,8 +2,34 @@
 #include <QDateTime>
 #include <QFile>
 #include <QFileInfo>
-#include <filesystem>
+#include <QSaveFile>
+#include <QStringDecoder>
 #include <utility>
+#ifdef Q_OS_WIN
+#include <io.h>
+#include <windows.h>
+#else
+#include <sys/file.h>
+#endif
+
+namespace {
+
+// Lock a neighbour, not the file that changes under us. Closing it releases the lock, also if a window dies.
+// It stays there empty so that even a full disk needn't prevent clearing an existing draft.
+bool lock(QFile &f)
+{
+    if (!f.open(QIODevice::ReadWrite))
+        return false;
+#ifdef Q_OS_WIN
+    OVERLAPPED at{};
+    return LockFileEx(reinterpret_cast<HANDLE>(_get_osfhandle(f.handle())), LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &at);
+#else
+    return flock(f.handle(), LOCK_EX) == 0;
+#endif
+}
+
+constexpr int limit = 1 << 16;
+} // namespace
 
 void Draft::keep(const QString &text)
 {
@@ -19,10 +45,8 @@ void Draft::keep(const QString &text)
             const QString text = *std::exchange(next_, {});
             one.unlock();
             const bool well = write(text);
-            const Mark is = mark();
             one.lock();
             safe_ = well;
-            seen_ = is;
         }
         busy_ = false;
     });
@@ -39,42 +63,60 @@ std::optional<QString> Draft::news()
     const std::lock_guard one(now_);
     if (file_.isEmpty() || busy_)
         return {};
-    const Mark is = mark();
-    if (is == seen_)
-        return {};
-    QFile f(file_);
-    if (is.size < 0 || !f.open(QIODevice::ReadOnly)) { // a window leaves an empty one: somebody else took it away
-        safe_ = seen_.size <= 0;
+    const auto is = read();
+    if (!is || (!is->exists && !seen_.text.isEmpty())) {
+        safe_ = false; // somebody took it away: keep the words here and try again
         return {};
     }
-    seen_ = is;
-    return QString::fromUtf8(f.read(1 << 16));
+    if (*is == seen_ && before_.isEmpty())
+        return {};
+    before_.clear();
+    seen_ = *is;
+    return seen_.text;
 }
 
-Draft::Mark Draft::mark() const
+std::optional<Draft::Mark> Draft::read() const
 {
-    const QFileInfo f(file_);
-    return f.exists() ? Mark{f.lastModified().toMSecsSinceEpoch(), f.size()} : Mark{};
+    const QFileInfo info(file_);
+    if (info.isSymLink() || (info.exists() && !info.isFile()))
+        return {};
+    QFile f(file_);
+    if (!info.exists())
+        return Mark{};
+    if (!f.open(QIODevice::ReadOnly))
+        return {};
+    const auto bytes = f.read(limit + 1);
+    QStringDecoder decode(QStringDecoder::Utf8, QStringDecoder::Flag::Stateless);
+    const QString text = decode(bytes);
+    if (f.error() != QFileDevice::NoError || bytes.size() > limit || decode.hasError())
+        return {};
+    return Mark{text, f.fileTime(QFileDevice::FileModificationTime).toMSecsSinceEpoch(), true};
 }
 
-// Another file takes its place, so that it is never half there. An empty one needs no room, also on a full disk.
-bool Draft::write(const QString &text) const
+bool Draft::write(const QString &text)
 {
-    if (text.isEmpty() && !QFile::exists(file_))
-        return true;
-    const QByteArray raw = text.toUtf8();
-    QFile f(raw.isEmpty() ? file_ : file_ + ".new");
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate))
+    QFile guard(file_ + ".lock");
+    if (!lock(guard))
         return false;
-    f.setPermissions(QFile::ReadOwner | QFile::WriteOwner);
-    if (raw.isEmpty())
-        return true;
-    std::error_code wrong;
-    bool well = f.write(raw) == raw.size() && f.flush();
-    f.close();
-    if (well)
-        std::filesystem::rename(std::filesystem::path(f.fileName().toStdU16String()), std::filesystem::path(file_.toStdU16String()), wrong);
-    if (well = well && !wrong; !well)
-        f.remove();
-    return well;
+    const auto is = read();
+    if (!is)
+        return false;
+    // Edits can queue up before this window has seen the other one's words. Keep those ahead of every such edit.
+    QString before = before_;
+    if (*is != seen_ && !is->text.isEmpty() && is->text != text)
+        before = is->text;
+    const QString all = before.isEmpty() ? text : text.isEmpty() ? before : before + "\n\n" + text;
+    if (all.isEmpty()) {
+        if (is->exists && !QFile::resize(file_, 0))
+            return false;
+    } else if (all != is->text || before.isEmpty()) {
+        const QByteArray raw = all.toUtf8();
+        QSaveFile f(file_);
+        if (raw.size() > limit || !f.open(QIODevice::WriteOnly) || !f.setPermissions(QFile::ReadOwner | QFile::WriteOwner)
+            || f.write(raw) != raw.size() || !f.commit())
+            return false;
+    }
+    seen_ = {all, QFileInfo(file_).lastModified().toMSecsSinceEpoch(), is->exists || !all.isEmpty()};
+    before_ = before;
+    return true;
 }

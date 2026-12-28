@@ -17,14 +17,14 @@ import (
 	"testing"
 	"time"
 
+	"afloat/internal/patient"
 	"afloat/internal/testpath"
 )
 
 func TestOwnMPEGTSWithLateAudio(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "late.ts")
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-	defer cancel()
+	ctx := patient.Context(t, 2*time.Second)
 	// Video carries the opening of the transport stream. Audio packets
 	// arrive later, when the 550 Hz tone starts.
 	cmd := exec.CommandContext(ctx, testpath.FFmpeg, "-nostdin", "-loglevel", "error",
@@ -245,8 +245,7 @@ func checkFormsAudio(t *testing.T, server *stand, name string, want [][2]float64
 // set) and checks that it sounds as want; an error is the opening's.
 func playForms(t *testing.T, cmds *Commands, server *stand, want [][2]float64) error {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-	defer cancel()
+	ctx := patient.Context(t, 2*time.Second)
 	backend := newBackend()
 	defer backend.client.CloseIdleConnections()
 	if server != nil {

@@ -17,8 +17,8 @@ import (
 // --- playlists from a file ---
 
 const (
-	fileList = "from-file:" // the IDs of lists that came from one
-	atOnce   = 200          // songs taken in before others have their turn
+	fileList = library.FromFile
+	atOnce   = 200 // songs taken in before others have their turn
 )
 
 // offer is what files hold, till the listener says yes to it.
@@ -26,6 +26,7 @@ type offer struct {
 	lists []listfile.List
 	left  int      // songs beyond the limit
 	bad   []string // files that gave nothing, and why
+	parts []string // and those that gave only what could be read of them
 }
 
 // match says which list here one from a file is.
@@ -40,7 +41,9 @@ func readOffer(files []string) (o offer) {
 	for _, f := range files {
 		lists, left, err := listfile.Read(f)
 		o.left += left
-		if err != nil {
+		if errors.Is(err, listfile.ErrPart) {
+			o.parts = append(o.parts, brief(filepath.Base(f)))
+		} else if err != nil {
 			why := "it can't be read"
 			switch {
 			case errors.Is(err, listfile.ErrNone):
@@ -58,7 +61,7 @@ func readOffer(files []string) (o offer) {
 			}
 			if n := min(room, len(l.Songs)); n < len(l.Songs) {
 				o.left += len(l.Songs) - n
-				l.Songs = l.Songs[:n]
+				l.Songs, l.Cut = l.Songs[:n], true
 			}
 			if room -= len(l.Songs); len(l.Songs) > 0 {
 				o.lists = append(o.lists, l)
@@ -77,16 +80,14 @@ func (o offer) songs() (n int) {
 
 // matches finds for each of the lists the one here that it is a newer reading
 // of: it came from a file too, has the same name, and a third of its songs are
-// among these.
+// among these. Of one that was cut nothing is gone: the file may still have it.
 func (c *Control) matches(o offer) []match {
 	taken := map[string]bool{}
-	last := 0
+	last := c.Library.LastFromFile()
 	var here []library.List
 	for _, l := range c.Library.Lists() {
-		if n, ok := strings.CutPrefix(l.ID, fileList); ok && c.Library.Kept(l.ID) {
+		if strings.HasPrefix(l.ID, fileList) && c.Library.Kept(l.ID) {
 			here = append(here, l)
-			i, _ := strconv.Atoi(n)
-			last = max(last, i)
 		}
 	}
 	out := make([]match, len(o.lists))
@@ -109,8 +110,12 @@ func (c *Control) matches(o offer) []match {
 					same++
 				}
 			}
-			if left -= same; same*3 >= len(old.Songs) && same > best {
-				best, out[i] = same, match{old.ID, true, left, len(old.Songs) - same}
+			most, gone := len(old.Songs), len(old.Songs)-same
+			if l.Cut {
+				most, gone = min(most, len(l.Songs)), 0
+			}
+			if left -= same; same*3 >= most && same > best {
+				best, out[i] = same, match{old.ID, true, left, gone}
 			}
 		}
 		if best < 0 {
@@ -141,9 +146,22 @@ func counted(n int, what string) string {
 	return s + " " + what + "s"
 }
 
+// changedSince counts those that aren't here as they were in a file, while one
+// of that name is the listener's own by now.
+func (c *Control) changedSince(o offer, m []match) (n int) {
+	for i, l := range o.lists {
+		if !m[i].here && slices.ContainsFunc(c.Library.Lists(), func(k library.List) bool {
+			return k.Title == library.Short(l.Title) && c.Library.Own(k.ID) && !strings.HasPrefix(k.ID, fileList)
+		}) {
+			n++
+		}
+	}
+	return n
+}
+
 // question is what the listener says yes or no to: what comes in, what changes,
 // and what then leaves this computer.
-func (o offer) question(m []match) string {
+func (o offer) question(m []match, own int) string {
 	text := counted(len(o.lists), "playlist") + ", " + counted(o.songs(), "song") + "."
 	if len(o.lists) == 1 {
 		text = "“" + brief(o.lists[0].Title) + "”, " + counted(o.songs(), "song") + "."
@@ -167,9 +185,19 @@ func (o offer) question(m []match) string {
 			text += ": " + counted(fresh, "song") + " new, " + strconv.Itoa(gone) + " gone."
 		}
 	}
+	if own == 1 {
+		text += " Your own playlist of that name stays as it is."
+	} else if own > 1 {
+		text += " Your own playlists of those names stay as they are."
+	}
 	text += " " + listsTell
 	if o.left > 0 {
 		text += " " + counted(o.left, "song") + " more are left out: " + counted(listfile.SongLimit, "song") + " at once are the most."
+	}
+	if n := len(o.parts); n == 1 {
+		text += " A part of " + o.parts[0] + " can't be read."
+	} else if n > 1 {
+		text += " Parts of " + counted(n, "file") + " can't be read."
 	}
 	if n := len(o.bad); n > 0 {
 		text += " " + o.bad[0]
@@ -219,6 +247,9 @@ func (c *Control) takeOffer(ctx context.Context, o offer) (string, error) {
 		m := c.matches(o)
 		for i, l := range slices.Backward(lists) { // the first goes first
 			l.ID, l.Fetched = m[i].id, time.Now()
+			if old, ok := c.Library.List(l.ID); ok && o.lists[i].Cut {
+				l.Songs = c.withRest(l.Songs, old.Songs)
+			}
 			c.Library.KeepList(l)
 		}
 		c.Asked()
@@ -227,6 +258,24 @@ func (c *Control) takeOffer(ctx context.Context, o offer) (string, error) {
 		}
 		return "Added: " + counted(len(lists), "playlist") + ", " + counted(o.songs(), "song"), nil
 	})
+}
+
+// withRest are the songs of a list that was cut, and behind them those it had
+// before.
+func (c *Control) withRest(songs, before []library.Key) []library.Key {
+	called := func(k library.Key) string { p := c.Library.Place(k); return library.Called(p.Title, p.Artist) }
+	here := map[string]int{}
+	for _, k := range songs {
+		here[called(k)]++
+	}
+	for _, k := range before {
+		if name := called(k); here[name] > 0 {
+			here[name]--
+		} else {
+			songs = append(songs, k)
+		}
+	}
+	return songs
 }
 
 // offered reads files and says what is in them.
@@ -239,7 +288,11 @@ func (c *Control) offered(files []string) (o offer, question string, err error) 
 		}
 		return o, "", problem(why + " A CSV or Spotify's zip works.")
 	}
-	_, err = c.on(func() (string, error) { question = o.question(c.matches(o)); return "", nil })
+	_, err = c.on(func() (string, error) {
+		m := c.matches(o)
+		question = o.question(m, c.changedSince(o, m))
+		return "", nil
+	})
 	return o, question, err
 }
 

@@ -79,6 +79,8 @@ func TestTables(t *testing.T) {
 		{"tabs, and numbers without a name", "x.tsv", "\ttrack\tartist\n0\tBlue Door\tAna\n1\tTwo\tBen\n", "x: [Blue Door|Ana|0s] [Two|Ben|0s]"},
 		{"a quotation mark that never ends", "x.csv", "track,artist\nOne,Ana\n\"Two,Ben\n" + strings.Repeat("Three,Cy\n", 3) + "\"Four, 4\",D\n", `x: [One|Ana|0s] ["Two|Ben|0s] [Three|Cy|0s] [Three|Cy|0s] [Three|Cy|0s] [Four, 4|D|0s]`},
 		{"a line without end", "x.csv", "track,artist\nOne,Ana\n" + strings.Repeat("x,", 300) + "\nTwo,Ben\n", "x: [One|Ana|0s] [Two|Ben|0s]"},
+		{"Excel says how they are parted", "x.csv", "sep=;\r\nTrack;Artist\r\nOne;Ana\r\n", "x: [One|Ana|0s]"},
+		{"a song called so", "x.csv", "Track,Artist\nsep=;,Ana\n", "x: [sep=;|Ana|0s]"},
 		{"a row cut short", "x.csv", "Track Name,Album,Artist Name(s)\nOne\nTwo,B,C\n", "x: [One||0s] [Two|C|0s]"},
 	} {
 		lists, left, err := Read(file(t, c.file, []byte(c.text)))
@@ -311,6 +313,69 @@ func TestNamesAreCut(t *testing.T) {
 	for _, s := range []string{lists[0].Title, lists[0].Songs[0].Title, lists[0].Songs[0].Artist} {
 		if len(s) < 1000 || len(s) > 5000 || !utf8.ValidString(s) {
 			t.Errorf("%d letters are held", len(s))
+		}
+	}
+}
+
+func TestUnnamedFavorites(t *testing.T) {
+	for _, c := range []struct{ rows, want string }{
+		{"A,A,,Song\nB,B,,Favorite\n", "Mix: [A|A|0s]\nLiked songs*: [B|B|0s]"},
+		{"B,B,,Favorite\nA,A,,Song\n", "Liked songs*: [B|B|0s]\nMix: [A|A|0s]"},
+	} {
+		table := "Title,Artist,Playlist,Type\n" + c.rows + "C,C,Liked songs,Playlist\n"
+		lists, left, err := Read(file(t, "Mix.csv", []byte(table)))
+		if got := short(lists); got != c.want+"\nLiked songs: [C|C|0s]" || err != nil || left != 0 {
+			t.Errorf("%v, %d\n%s", err, left, got)
+		}
+	}
+}
+
+func TestOwnFileURIs(t *testing.T) {
+	var got taken
+	if err := got.spotify(`{"tracks":[{"track":"One","artist":"Ana","uri":" SPOTIFY:LOCAL:1 "},{"track":"Two","artist":"Ben","uri":"spotify:track:2"}],"playlists":[{"name":"Three","items":[{"track":{"trackName":"Private","artistName":"Me","trackUri":" File:///Music/x.flac"}}]}]}`); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.lists) != 2 || len(got.lists[0].Songs) != 2 || len(got.lists[1].Songs) != 1 || !got.lists[0].Songs[0].Local || got.lists[0].Songs[1].Local || !got.lists[1].Songs[0].Local {
+		t.Errorf("%s", short(got.lists))
+	}
+}
+
+func TestLocalMarkerInAnyColumn(t *testing.T) {
+	var got taken
+	if err := got.table("mix.csv", "Track Name,Artist Name,Track URI,URI,URI\nMine,Me,,file:///m.mp3,\nOther,You,spotify:track:1,,SPOTIFY:LOCAL:1\nPublic,Ana,spotify:track:2,,\n"); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.lists) != 1 || len(got.lists[0].Songs) != 3 {
+		t.Fatal(short(got.lists))
+	}
+	songs := got.lists[0].Songs
+	if !songs[0].Local || !songs[1].Local || songs[2].Local {
+		t.Errorf("%s", short(got.lists))
+	}
+}
+
+func TestSpotifyKeepsEveryLocalMarker(t *testing.T) {
+	var got taken
+	if err := got.spotify(`{"tracks":[{"track":"One","artist":"Ana","uri":"spotify:local:1","URI":"spotify:track:1"},
+ {"track":"Mine","artist":"Me","uri":"spotify:track:1","localTrack":{"uri":"file:///mine","trackName":"Mine"}}],
+ "playlists":[{"name":"Two","items":[
+ {"track":{"trackName":"Two","artistName":"Ana","trackUri":"file:///x.flac","trackURI":"spotify:track:2"}},
+ {"track":{"trackName":"Three","artistName":"Ana"},"localTrack":{"trackName":"Three","artistName":"Ana"}},
+ {"track":{"trackName":"Four","artistName":"Ana","uri":"file:///four"}},
+ {"track":{"trackName":"Five","artistName":"Ana"},"localTrack":{"artistName":"Ana"}},
+ {"track":{"trackName":"Six","artistName":"Ana"},"trackUri":"spotify:local:6"},
+ {"track":{"trackName":"Seven"},"localTrack":{},"localtrack":null}
+ ]}]}`); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.lists) != 2 || len(got.lists[0].Songs) != 2 || len(got.lists[1].Songs) != 6 {
+		t.Fatal(got.lists)
+	}
+	for _, list := range got.lists {
+		for _, song := range list.Songs {
+			if !song.Local {
+				t.Errorf("local marker lost: %v", song)
+			}
 		}
 	}
 }

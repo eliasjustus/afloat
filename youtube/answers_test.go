@@ -49,9 +49,7 @@ func TestStoppedOrCutWhileReading(t *testing.T) {
 		t.Errorf("stopped: %v", err)
 	}
 	ctx, stop = context.WithCancel(t.Context())
-	c.HTTP.Transport = transport(func(r *http.Request) (*http.Response, error) {
-		return &http.Response{StatusCode: 200, Header: http.Header{}, Request: r, Body: io.NopCloser(cut{stop})}, nil
-	})
+	defer stop()
 	if _, err := c.Radio(ctx, "abcdefghij1"); !errors.Is(err, context.Canceled) {
 		t.Errorf("stopped while reading: %v", err)
 	}

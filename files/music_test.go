@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -58,5 +59,20 @@ func TestFolderThatIsAway(t *testing.T) {
 		if _, err := Newest(t.Context(), away, nil); !errors.Is(err, ErrAway) {
 			t.Errorf("%s: %v", away, err)
 		}
+	}
+}
+
+// More songs than are taken: it is said how many there are.
+func TestSongsBeyondTheMostAreTold(t *testing.T) {
+	dir := t.TempDir()
+	for i := range Most + 50 {
+		os.WriteFile(filepath.Join(dir, strconv.Itoa(i)+".mp3"), nil, 0o600)
+	}
+	was := patience
+	patience = 0
+	defer func() { patience = was }()
+	var some *Some
+	if got, err := Newest(t.Context(), dir, nil); !errors.As(err, &some) || len(got) != Most || some.Of != Most+50 {
+		t.Errorf("%d songs, %v, %+v", len(got), err, some)
 	}
 }

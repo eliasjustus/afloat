@@ -55,22 +55,27 @@ func (d Dirs) note(number string) error { return WriteAtomic(d.writer(), []byte(
 // said. Only here what a newer version wrote gives way to what is there now:
 // stopped before that, or without room, the next start finds it all as it was.
 // The queue goes first. It holds its songs' places, and the newer library must
-// still be there to say which of them are private.
+// still be there to say which of them are private. Even in the current
+// format the queue may hold the only record that a song is private.
+// Save that in the library before letting the player replace the queue.
 func (d Dirs) Settle(number string, l *library.Library, q *library.Queue, offset time.Duration, said ...error) error {
 	newer := false
 	for _, err := range said {
 		var b *Broken
 		newer = newer || errors.As(err, &b) && b.Err == ErrNewer
 	}
-	if newer {
+	if newer || l != nil && l.QueueRestricted() {
 		saved := q.Save()
-		raw, err := EncodeQueue(l, saved, offset)
-		if err == nil {
-			err = WriteAtomic(d.QueueFile(), raw)
+		if newer {
+			raw, err := EncodeQueue(l, saved, offset)
+			if err == nil {
+				err = WriteAtomic(d.QueueFile(), raw)
+			}
+			if err != nil {
+				return err
+			}
 		}
-		if err == nil {
-			raw, err = l.Encode(saved.All())
-		}
+		raw, err := l.Encode(saved.All())
 		if err == nil {
 			err = WriteAtomic(d.LibraryFile(), raw)
 		}

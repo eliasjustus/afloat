@@ -8,6 +8,7 @@ package engine
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -33,6 +34,20 @@ const bytesPerFrame = 8
 // scale go over it by up to 4 dB once decoded, and keep that until the
 // volume is applied; a broken stream can give any number.
 const loudest = 2.0
+
+// decoderMemory is what a decoder may take. A song takes a tenth of it, but
+// the pictures in its file are unpacked, too, though nobody sees them: a few
+// kilobytes can hold gigabytes. Those there is no room for are left out. (A
+// limit on their size wouldn't reach a file read through a list, and without a
+// film's pictures its sound begins elsewhere.)
+const decoderMemory = 512 << 20
+
+// memoryPerHour comes on top of it: where the pieces of an audiobook in one
+// file lie takes 10 MB for each hour, and all of that is there once it goes
+// on from the middle. A file can say any length: no more than for 100 hours.
+const memoryPerHour = 16 << 20
+
+type memoryKey struct{} // holds what the decoder may take, bytes
 
 var decoderArgs = []string{"-nostdin", "-hide_banner", "-nostats", "-loglevel", "error", "-threads", "1",
 	"-i", "pipe:0", "-vn", "-sn", "-dn", "-threads", "1",
@@ -79,9 +94,8 @@ func direct(ctx context.Context) context.Context {
 	return context.WithValue(ctx, commandsKey{}, &cfg)
 }
 
-// audioWait is how long an opening waits for its first samples. Tests
-// shorten it.
-var audioWait = 30 * time.Second
+// audioWait is how long an opening waits for its first samples.
+const audioWait = 30 * time.Second
 
 // missingMarks are what a decoder writes when it lacks a part an opening
 // needs (the output's conversion is a filter: "No such filter" too), or the
@@ -108,7 +122,7 @@ func unusable(h *helper) bool {
 }
 
 // decoderMarks are what a decoder says that an error keeps.
-var decoderMarks = slices.Concat(missingMarks, []string{"Invalid data found when processing input"}, sortedMarks)
+var decoderMarks = slices.Concat(missingMarks, []string{"Invalid data found when processing input"}, sortedMarks, childproc.Full)
 
 func decoderFailure(h *helper) error { return failure("ffmpeg", h, decoderMarks) }
 
@@ -117,6 +131,7 @@ type run struct {
 	dec     *helper
 	pcm     *os.File
 	rd      *bufio.Reader
+	waits   func() bool        // whether more of the decoder's lies there than rd has
 	stop    context.CancelFunc // ends the fetch and the decoder
 	fed     atomic.Pointer[error]
 	fedDone chan struct{}
@@ -162,7 +177,8 @@ func (r *run) end() error {
 
 // track is one opened stream.
 type track struct {
-	meter   printMeter // causal, ephemeral picture meter; its bins belong to this track only
+	meter   printMeter             // causal, ephemeral picture meter; its bins belong to this track only
+	drops   atomic.Pointer[[]Drop] // nil: not known
 	b       *backend
 	ctx     context.Context    // its runs belong to it; it ends when the track stops
 	cancel  context.CancelFunc // ends ctx
@@ -187,6 +203,7 @@ type track struct {
 	ended      bool
 	buf        []byte
 	held       [][2]float64 // read ahead by a preparation, played first
+	ahead      [outputChunk][2]float64
 
 	pos     atomic.Int64 // frames from the track's start, also those held
 	heldN   atomic.Int64
@@ -223,6 +240,7 @@ func (t *track) Err() error {
 
 func (t *track) fail(err error) {
 	if err != nil {
+		t.b.forget(t.page) // its address may be why
 		t.err.CompareAndSwap(nil, &err)
 	}
 }
@@ -245,14 +263,15 @@ func (t *track) length() time.Duration {
 }
 
 // retry counts a recovery against the budget, three in a row; ten seconds
-// played since the last one start the count again.
+// played since the last one start the count again. For a track that nobody
+// asked for yet, it counts as a lookup of those, too.
 func (t *track) retry() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if played := t.pos.Load(); played-t.progress >= 10*sampleRate {
 		t.refreshes = 0
 	}
-	if t.closed || t.refreshes >= 3 {
+	if t.closed || t.refreshes >= 3 || early(t.ctx) && !t.b.spend(poiseLookups) {
 		return false
 	}
 	t.refreshes++
@@ -301,7 +320,7 @@ func (t *track) startOnce(ctx context.Context, at time.Duration) (*run, error) {
 	if err != nil {
 		return nil, Missing{"ffmpeg"}
 	}
-	rctx, cancel := context.WithCancel(ctx)
+	rctx, cancel := context.WithCancel(context.WithValue(ctx, memoryKey{}, int64(decoderMemory+min(max(t.length(), at).Hours(), 100)*memoryPerHour)))
 	inR, inW, err := os.Pipe()
 	if err != nil {
 		cancel()
@@ -344,9 +363,9 @@ func (t *track) startOnce(ctx context.Context, at time.Duration) (*run, error) {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, errors.New("ffmpeg: it could not be started")
+		return nil, fmt.Errorf("ffmpeg: %w", err)
 	}
-	r := &run{dec: h, pcm: pcmR, rd: bufio.NewReaderSize(pcmR, 64<<10), stop: cancel, fedDone: make(chan struct{})}
+	r := &run{dec: h, pcm: pcmR, rd: bufio.NewReaderSize(pcmR, aheadFrames*bytesPerFrame), waits: waiting(pcmR), stop: cancel, fedDone: make(chan struct{})}
 	skip := make(chan time.Duration, 2)
 	ownFetching.Add(1) // Close's WaitCommands waits for it too
 	go func() {
@@ -377,12 +396,12 @@ func (t *track) startOnce(ctx context.Context, at time.Duration) (*run, error) {
 		close(r.fedDone)
 		skip <- 0
 	}()
-	got := make(chan error, 1)
+	got, moves := make(chan error, 1), make(nudges, 1)
 	go func() {
 		// Samples before at within the first piece are dropped; then the
 		// first ones are waited for, so nothing is swapped in before sound.
 		if n := int64(math.Round((<-skip).Seconds()*sampleRate)) * bytesPerFrame; n > 0 {
-			if _, err := io.CopyN(io.Discard, r.rd, n); err != nil {
+			if _, err := io.CopyN(moves, r.rd, n); err != nil {
 				got <- err
 				return
 			}
@@ -390,14 +409,21 @@ func (t *track) startOnce(ctx context.Context, at time.Duration) (*run, error) {
 		_, err := r.rd.Peek(bytesPerFrame)
 		got <- err
 	}()
-	timer := time.NewTimer(audioWait)
+	wait := cmp.Or(commands(ctx).audioWait, audioWait)
+	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	timedOut := false
-	select {
-	case err = <-got:
-	case <-ctx.Done():
-	case <-timer.C:
-		err, timedOut = Fail(Passing, "timed out waiting for audio data"), true
+	for waits := true; waits; {
+		select {
+		case <-moves: // far into a long song that is a long way, and it comes nearer
+			timer.Reset(wait)
+			continue
+		case err = <-got:
+		case <-ctx.Done():
+		case <-timer.C:
+			err, timedOut = Fail(Passing, "timed out waiting for audio data"), true
+		}
+		waits = false
 	}
 	if err == nil && ctx.Err() == nil {
 		return r, nil
@@ -428,6 +454,17 @@ func (t *track) startOnce(ctx context.Context, at time.Duration) (*run, error) {
 	return nil, err
 }
 
+// nudges takes what is written to it for a sign that something comes.
+type nudges chan struct{}
+
+func (n nudges) Write(b []byte) (int, error) {
+	select {
+	case n <- struct{}{}:
+	default:
+	}
+	return len(b), nil
+}
+
 // Stream gives the track's samples: those a preparation held, then the
 // decoder's. When the decoder's output ends it decides: the natural end; or
 // a recovery from the place played, in the background, with silence
@@ -438,11 +475,10 @@ func (t *track) Stream(samples [][2]float64) (int, bool) {
 		return 0, false
 	}
 	if len(t.held) > 0 {
-		from := t.pos.Load() - t.heldN.Load()
+		t.listen()
 		n := copy(samples, t.held)
 		t.held = t.held[n:]
 		t.heldN.Store(int64(len(t.held)))
-		t.meter.add(samples[:n], from)
 		t.level.apply(samples[:n])
 		return n, true
 	}
@@ -453,8 +489,12 @@ func (t *track) Stream(samples [][2]float64) (int, bool) {
 		clear(samples)
 		return len(samples), true
 	}
+	t.listen()
 	if n := t.read(samples); n > 0 {
-		t.meter.add(samples[:n], t.pos.Load()-int64(n))
+		if at := t.pos.Load() - int64(n); t.meter.next < at+int64(n) { // it came only just now
+			heard := max(0, t.meter.next-at)
+			t.meter.add(samples[heard:n], at+heard)
+		}
 		t.level.apply(samples[:n])
 		return n, true
 	}
@@ -469,6 +509,7 @@ func (t *track) Stream(samples [][2]float64) (int, bool) {
 		t.natural.Store(length > 0) // an excerpt ends at its looked-up length
 		return 0, false
 	case cause == nil && again: // it ended again at the same place: its natural end
+		t.b.forget(t.page) // or not
 		t.natural.Store(true)
 		return 0, false
 	case t.recover(cause):
@@ -476,6 +517,41 @@ func (t *track) Stream(samples [][2]float64) (int, bool) {
 		return len(samples), true
 	}
 	return 0, false
+}
+
+// aheadFrames is how far the picture hears ahead of what is played: a third
+// of a second.
+const aheadFrames = 16384
+
+// listen lets the picture's meter hear what comes next, so that a stroke is
+// known well before it is heard. It takes only what lies there already: what
+// is played never waits for it, and it stays for read.
+func (t *track) listen() {
+	pos := t.pos.Load()
+	at := pos - int64(len(t.held))
+	if !t.meter.wanted(at) {
+		return
+	}
+	if t.meter.next > at {
+		at = t.meter.next // it has heard so far
+	}
+	if at < pos {
+		t.meter.add(t.held[int64(len(t.held))-(pos-at):], at)
+		at = pos
+	}
+	if t.recovering {
+		return
+	}
+	if t.r.rd.Buffered() < t.r.rd.Size() && t.r.waits() {
+		t.r.rd.Peek(t.r.rd.Buffered() + 1) // takes all that lies there
+	}
+	b, _ := t.r.rd.Peek(t.r.rd.Buffered())
+	for b = b[min(len(b), int(at-pos)*bytesPerFrame):]; len(b) >= bytesPerFrame; {
+		n := min(len(t.ahead), len(b)/bytesPerFrame)
+		frames(t.ahead[:n], b)
+		t.meter.add(t.ahead[:n], at)
+		at, b = at+int64(n), b[n*bytesPerFrame:]
+	}
 }
 
 // read reads up to len(samples) frames from the decoder.
@@ -486,12 +562,17 @@ func (t *track) read(samples [][2]float64) int {
 	}
 	got, _ := io.ReadFull(t.r.rd, t.buf[:need])
 	n := got / bytesPerFrame
-	for i := range n {
-		b := t.buf[i*bytesPerFrame:]
-		samples[i] = [2]float64{sample(b), sample(b[4:])}
-	}
+	frames(samples[:n], t.buf)
 	t.pos.Add(int64(n))
 	return n
+}
+
+// frames takes what the decoder gives for frames.
+func frames(to [][2]float64, b []byte) {
+	for i := range to {
+		b := b[i*bytesPerFrame:]
+		to[i] = [2]float64{sample(b), sample(b[4:])}
+	}
 }
 
 // sample is one float32 of a decoder's: within ±loudest, 0 for no number.
@@ -560,6 +641,7 @@ func (t *track) resume() bool {
 	t.ready, t.recovering = nil, false
 	switch {
 	case rec.ended:
+		t.b.forget(t.page) // much too early, unless its length was wrong
 		t.ended = true
 		t.natural.Store(true)
 	case rec.err != nil:

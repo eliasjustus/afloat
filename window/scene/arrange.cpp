@@ -13,24 +13,27 @@ namespace {
 
 constexpr float titleEnd = 15; // of a title's last line, for the small sign after it
 
-// The first of these that has the room, or the last.
+} // namespace
+
 QString fitting(const QStringList &all, const Face &face, float room)
 {
     const auto fits = std::find_if(all.begin(), all.end(), [&](const QString &t) { return float(wide(t, face)) + 3 <= room; });
     return fits == all.end() ? all.value(all.size() - 1) : *fits;
 }
-} // namespace
 
 // In as many lines as it takes, up to six; a question is read to its end where there is room for it.
-float Scene::quietly(const QString &text, bool tight, float below)
+float Scene::quietly(const QString &text)
 {
-    const float s = l_.s, size = (tight ? 14 : l_.narrow ? 17 : 21) * s, x = dive_.words, room = std::min((tight ? 760 : 640) * s, l_.w - x - 12 * s);
-    const float y = l_.rows.h < 330 * s ? l_.rows.y + (tight ? 10 : 24) * s : l_.rows.y + l_.rows.h * .157f;
+    const float s = l_.s, size = (l_.narrow ? 17 : 21) * s, x = dive_.words, room = std::min(640 * s, l_.w - x - 12 * s);
+    const float y = l_.rows.y + (l_.rows.h < 330 * s ? 24 * s : l_.rows.h * .157f);
     const bool headed = place_ == Place::Likes || place_ == Place::Inside; // where else it says how many songs there are
-    const float pitch = size * (tight ? 1.36f : 1.5f);
-    const int lines = below > 0 ? std::clamp(int((l_.h - below - y) / pitch), 1, 12) : 6;
-    return broad(text, size, x, headed ? std::max(y, dive_.about + size * .35f) : y, room, pitch, lines);
+    const float pitch = size * 1.5f;
+    const float top = headed ? std::max(y, dive_.about + size * .35f) : y, end = broad(text, size, x, top, room, pitch);
+    tells(noteId, text, {x, top - pitch / 2, room, end - top});
+    return end;
 }
+
+void Scene::tells(int64_t id, const QString &text, const Box &where) { spots_.push_back({id, Act::None, 0, 0, where, text}); }
 
 float Scene::broad(const QString &text, float size, float x, float y, float room, float pitch, int most, int64_t id)
 {
@@ -45,7 +48,7 @@ float Scene::broad(const QString &text, float size, float x, float y, float room
 
 bool Scene::leads(Act what) { return what == Act::Add || what == Act::SignIn || what == Act::Pasted || what == Act::Folder || what == Act::Take || what == Act::Pick || what == Act::GoOn || what == Act::Again || what == Act::TurnOn || what == Act::AddAll || what == Act::Ask; }
 
-float Scene::press(int n, const Offer &o, float x, float y, bool tight)
+void Scene::press(int n, const Offer &o, float x, float y, bool tight)
 {
     const float s = l_.s;
     const Look look = o.look != Look::Usual ? o.look : leads(o.act) ? Look::First : Look::Link;
@@ -64,7 +67,7 @@ float Scene::press(int n, const Offer &o, float x, float y, bool tight)
         const auto lin = [](float c) { return c <= .04045f ? c / 12.92f : std::pow((c + .055f) / 1.055f, 2.4f); };
         const float bright = .2126f * lin(light[0]) + .7152f * lin(light[1]) + .0722f * lin(light[2]);
         tint(t, bright > .185f ? std::array{.06f, .05f, .08f} : std::array{1.f, 1.f, 1.f}); // whichever is read better there
-    } else if (held)
+    } else if (held && ink_[1] > .5f) // dark letters stay as they are: a light cover's colour is hard to read on it
         tint(t, colour_);
     t.quick = 9;
     t.swell = button ? .05f : 0;
@@ -96,7 +99,6 @@ float Scene::press(int n, const Offer &o, float x, float y, bool tight)
     wants_.push_back(p);
     const float round = button ? 0 : 10 * s;
     spot(p, o.act, o.n, o.text, {x - round, y - high / 2, w + 2 * round, high});
-    return x + w;
 }
 
 // What there is to say on a source's page and to press below it: one thing large, and before an offer what it is for.
@@ -192,12 +194,11 @@ void Scene::swim(float from)
 }
 
 // Something to press that is said in words.
-void Scene::offer(Act what, const QString &text, float x, float y, float wait, int64_t id, float most)
+void Scene::offer(Act what, const QString &text, float x, float y, float most)
 {
     const float s = l_.s, size = std::min(l_.narrow ? 24.f : 32.f, most) * s;
-    Want &w = line(id ? id : offerId, text, serif(size), x, y, 1000, std::min(1.f, (l_.w - x - 16 * s) / float(wide(text, serif(size)) + 4)));
+    Want &w = line(offerId, text, serif(size), x, y, 1000, std::min(1.f, (l_.w - x - 16 * s) / float(wide(text, serif(size)) + 4)));
     w.quick = 9;
-    w.wait = wait;
     w.swell = .06f;
     tint(w, colour_);
     spot(w, what, 0, text, {x - 14 * s, y - size * .8f, std::min(w.w + 28 * s, l_.w - x + 14 * s), size * 1.6f});
@@ -205,6 +206,8 @@ void Scene::offer(Act what, const QString &text, float x, float y, float wait, i
 
 void Scene::arrange()
 {
+    if (place_ != Place::Mine)
+        currents_.clear();
     wants_.clear();
     spots_.clear();
     const double free = 4 * std::abs(scroll_ - easedAt_); // what was held is let go within a row
@@ -222,41 +225,71 @@ void Scene::arrange()
     else if (!atHome()) {
         arrangeHeading();
         arrangeNotes();
-        arrangeRows();
+        if (place_ == Place::Mine)
+            arrangeCurrents();
+        else if (drifting_) {
+            for (const auto &line : drift_.visible())
+                if (size_t(line.index) < rows_.size()) // which are of another song by now, sometimes
+                    spots_.push_back({rows_[size_t(line.index)].id + Name, Act::Row, line.index, 0, line.box, line.text});
+        }
+        else
+            arrangeRows();
     } else if (inSong())
         arrangeSettings();
     if (place_ == Place::Home) // the settings need its room
         sung_.arrange();
 
     for (const Flying &g : flying_) { // to the song that plays: behind it they wait
+        if (g.sinks) { // or down with the current, into a playlist
+            const float t = float(std::min(1., (time_ - g.at) / 1.1)), e = t * t;
+            Want &w = cover(g.id, g.key, g.x + 190 * l_.k * (.4f * t + .6f * e), g.y + 26 * l_.k * std::sin(3.1416f * t), g.side * (1 - .35f * t), std::min(1.f, .1f + 1.1f * t), 1 - ramp(.55f, 1, t));
+            w.quick = 60;
+            w.over = 2;
+            continue;
+        }
         const float t = float(std::min(1., (time_ - g.at) / .62)), e = ease(t), toX = source_.x + source_.w * .5f, toY = middle(source_);
         Want &w = cover(g.id, g.key, g.x + (toX - g.x) * e, g.y + (toY - g.y) * e - 90 * l_.k * std::sin(3.1416f * e) * (1 - e), g.side * (1 - .5f * e), .55f * e * e);
         w.quick = 60;
         w.over = 2;
     }
     const float size = std::max(l_.small, 12 * l_.s), room = std::min(l_.note.w * (l_.beside ? 1.3f : 1), l_.w - l_.note.x - 8 * l_.s);
+    const auto says = [&](int64_t id, const QString &text) {
+        if (Want &w = line(id, text, plain(size, 500), l_.note.x, middle(l_.note), room); id != goneId)
+            w.quick = 9;
+        tells(id, text, {l_.note.x, middle(l_.note) - size, room, 2 * size});
+    };
+    const auto prompt = [&](int64_t id, Act act, int n, const QString &text) {
+        const Face face = plain(size, 500);
+        Want &w = line(id, text, face, l_.note.x, middle(l_.note), 1000, std::min(1.f, room / float(wide(text, face) + 6)));
+        w.quick = 9;
+        w.swell = .04f;
+        tint(w, colour_);
+        spot(w, act, n, text, {l_.note.x - 8 * l_.s, middle(l_.note) - 15 * l_.s, w.w + 16 * l_.s, 30 * l_.s});
+    };
     if (!gone_.isEmpty())
-        line(goneId, gone_, plain(size, 500), l_.note.x, middle(l_.note), room);
-    else if (warns()) {
-        const QString text = "This is as loud as is safe for your ears. Allow more?";
+        says(goneId, gone_);
+    else if (warns())
+        prompt(offerId + 2, Act::Louder, 0, "This is as loud as is safe for your ears. Allow more?");
+    else if (offers_ != Act::None && !said_.isEmpty() && time_ - saidAt_ < 9) {
+        // What was said, and beside it what one can do about it: that word is never cut.
+        const QString what = offers_ == Act::Undo ? "Undo" : offers_ == Act::Twice ? "Put it in again" : "Make one from it";
         const Face face = plain(size, 500);
-        Want &w = line(offerId + 2, text, face, l_.note.x, middle(l_.note), 1000, std::min(1.f, room / float(wide(text, face) + 6)));
+        const float gap = 14 * l_.s, most = l_.w - l_.note.x - 8 * l_.s, does = float(wide(what, face)) + 6, left = std::max(40 * l_.s, std::min(most, std::max(room, does + 220 * l_.s)) - does - gap);
+        const float y = middle(l_.note), taken = std::min(left, float(wide(said_, face)) + 4);
+        Want &a = line(saidId + sayings_ % 90, said_, face, l_.note.x, y, left);
+        a.quick = 9;
+        tells(saidId + sayings_ % 90, said_, {l_.note.x, y - size, taken, 2 * size});
+        Want &w = line(undoId, what, face, l_.note.x + taken + gap, y, does + 4);
         w.quick = 9;
         w.swell = .04f;
         tint(w, colour_);
-        spot(w, Act::Louder, 0, text, {l_.note.x - 8 * l_.s, middle(l_.note) - 15 * l_.s, w.w + 16 * l_.s, 30 * l_.s});
-    } else if (time_ - saidAt_ < 2.4 + said_.size() * .03)
-        line(saidId + sayings_ % 90, said_, plain(size, 500), l_.note.x, middle(l_.note), room).quick = 9;
-    else if (bottle_.offered()) { // once the reason was there to read
-        const QString text = "A song couldn't be played. Tell us about it";
-        const Face face = plain(size, 500);
-        Want &w = line(bottleId + 5, text, face, l_.note.x, middle(l_.note), 1000, std::min(1.f, room / float(wide(text, face) + 6)));
-        w.quick = 9;
-        w.swell = .04f;
-        tint(w, colour_);
-        spot(w, Act::Bottle, 2, text, {l_.note.x - 8 * l_.s, middle(l_.note) - 15 * l_.s, w.w + 16 * l_.s, 30 * l_.s});
-    } else if (const Player::Now &now = player_.now(); now.waiting && !now.note.isEmpty()) // as long as one waits it says for what
-        line(waitsId, now.note.simplified(), plain(size, 500), l_.note.x, middle(l_.note), room).quick = 9;
+        spot(w, offers_, 0, what, {w.x - 8 * l_.s, y - 16 * l_.s, does + 16 * l_.s, 32 * l_.s});
+    } else if (time_ - saidAt_ < 2.4 + said_.size() * .03 && !said_.isEmpty())
+        says(saidId + sayings_ % 90, said_);
+    else if (bottle_.offered()) // once the reason was there to read
+        prompt(bottleId + 5, Act::Bottle, 2, "A song couldn't be played. Tell us about it");
+    else if (const Player::Now &now = player_.now(); now.waiting && !now.note.isEmpty()) // as long as one waits it says for what
+        says(waitsId, now.note.simplified());
     else if (const QString far = readSoFar(); !far.isEmpty()) {
         Want &w = line(readsId, far, plain(size), l_.note.x, middle(l_.note), room, 1, 0, .8f);
         w.quick = 100; // the number changes in its place
@@ -271,7 +304,7 @@ void Scene::arrange()
         if (float(wide(all, plain(size))) * .85f > most)
             all = QString("What you search for goes to %1 sources.").arg(std::count_if(player_.sources().begin(), player_.sources().end(), [](const Player::Source &o) { return o.asked; }));
         line(noteId, all, plain(size), l_.note.x, middle(l_.note), 1000, std::min(1.f, most / float(wide(all, plain(size)) + 4)), 0, quiet);
-        spots_.push_back({noteId, Act::None, 0, 0, {l_.note.x, middle(l_.note) - size, most, 2 * size}, goesTo()}); // for whoever hears it
+        tells(noteId, goesTo(), {l_.note.x, middle(l_.note) - size, most, 2 * size});
     }
     bottle_.arrange();
 }
@@ -333,9 +366,12 @@ void Scene::arrangeSong()
     const float after = (home ? .10f : .30f) + (time_ - landing_ < .7 ? .16f : 0);
 
     if (!none) {
-        Want &c = cover(coverId + songs_ % 90, turn_.key, source_.x + source_.w / 2, middle(source_), source_.w, 0);
-        c.quick = 7.5f;
-        c.shine = plays ? 1 : .74f;
+        // The river still comes from the same place. Only the picture settles below it.
+        const float side = source_.w, sway = still ? 0 : std::min(.01f * side, 5 * s) * std::sin(float(time_ * .7));
+        const float y = middle(source_) + (plays ? 0 : .03f * side + sway);
+        Want &c = cover(coverId + songs_ % 90, turn_.key, source_.x + side / 2, y, plays ? side : .955f * side, plays ? 0 : .25f);
+        c.quick = drifting_ ? 14 : 7.5f;
+        c.drifts = !plays;
         c.swell = 0;
         c.rise = 0;
         c.over = turn_.flown ? 0 : 2;
@@ -391,12 +427,19 @@ void Scene::arrangeSong()
 
     const Box heartBox{l_.heart.x, head_.box.y, l_.heart.w, l_.artist.y + l_.artist.h - head_.box.y};
     const float large = std::clamp(std::floor(l_.titleSize / s / 2) + 5, 17.f, 26.f) * s;
-    Want &heart = sign(heartId + there, song.liked ? signs::Liked : signs::Heart, heartBox.x + heartBox.w / 2, middle(heartBox), large, song.liked ? 1 : .75f);
+    // Below the heart the way into a playlist, as long as somebody is there.
+    const float parts = heartBox.h * .56f, low = std::max(.5f * (heartBox.h - parts), 9 * s), heartY = heartBox.y + parts / 2, giveY = heartBox.y + parts + low;
+    Want &heart = sign(heartId + there, song.liked ? signs::Liked : signs::Heart, heartBox.x + heartBox.w / 2, heartY, std::min(large, parts), song.liked ? 1 : .75f);
     if (song.liked)
         tint(heart, colour_);
     heart.swell = .16f;
     heart.wait = after;
-    spot(heart, Act::Like, 0, (song.liked ? "Unlike " : "Like ") + song.title, {heartBox.x - 8 * s, middle(heartBox) - 20 * s, heartBox.w + 16 * s, 40 * s});
+    spot(heart, Act::Like, 0, (song.liked ? "Unlike " : "Like ") + song.title, {heartBox.x - 8 * s, std::min(heartBox.y, heartY - 20 * s), heartBox.w + 16 * s, heartBox.y + parts - std::min(heartBox.y, heartY - 20 * s)});
+    Want &gives = sign(giveId + there, signs::Give, heartBox.x + heartBox.w / 2 + 1 * s, giveY, std::clamp(.72f * large, 14 * s, 18 * s), (place_ == Place::Into ? .3f : .75f) * awake);
+    gives.swell = .16f;
+    gives.wait = after;
+    if (place_ != Place::Into)
+        spot(gives, Act::Give, 0, "Put into a playlist: " + song.title, {heartBox.x - 8 * s, heartBox.y + parts, heartBox.w + 16 * s, std::max(2 * low, 22 * s)});
 
     // The line of the song is drawn by itself; its two times are words. Under the hand the time stands in it.
     const float up = 1 - lineDeep_, small_ = (.75f + .25f * world_.day().dark) * up;
@@ -441,10 +484,10 @@ void Scene::arrangeSong()
     // How loud: a slim wedge, filled as far as the needle.
     const Box &r = l_.rail;
     const float at = r.w * std::min(1.f, float(now.volume) / float(most_));
-    const auto rail = [&](int64_t id, const char *name, bool volume, const std::function<void(QPainter &, qreal)> &draw) -> Want & {
+    const auto rail = [&](int64_t id, const char *name, const std::function<void(QPainter &, qreal)> &draw) -> Want & {
         Want w;
         w.id = id + there;
-        w.ink = things_.inks.get(name + num(r.w) + num(s * 10) + (volume ? QString::number(now.volume) + "/" + QString::number(most_) : QString()), [&](QPainter &p) {
+        w.ink = things_.inks.get(name + num(r.w) + num(s * 10) + QString::number(now.volume) + "/" + QString::number(most_), [&](QPainter &p) {
             p.translate(2, Inks::height / 2.);
             p.setPen(Qt::NoPen);
             p.setBrush(Qt::white);
@@ -468,8 +511,8 @@ void Scene::arrangeSong()
         const QPointF q[] = {{a, -high_(a, most)}, {b, -high_(b, most)}, {b, high_(b, most)}, {a, high_(a, most)}};
         p.drawPolygon(q, 4);
     };
-    rail(volumeId + 1, "r", true, [&](QPainter &p, qreal most) { part(p, at, r.w, most); }).show = .34f;
-    Want &full = rail(volumeId, "f", true, [&](QPainter &p, qreal most) { part(p, 0, at, most); });
+    rail(volumeId + 1, "r", [&](QPainter &p, qreal most) { part(p, at, r.w, most); }).show = .34f;
+    Want &full = rail(volumeId, "f", [&](QPainter &p, qreal most) { part(p, 0, at, most); });
     tint(full, colour_);
     spot(full, Act::Volume, 0, "Volume " + QString::number(now.volume) + (now.volume > 100 ? ", more than is safe for your ears" : ""), {r.x - 5 * s, middle(r) - 16 * s, r.w + 14 * s, 32 * s});
     Want &needle = bar(volumeId + 2 + there, r.x + at - .9f * s, middle(r) - 9 * s, 1.8f * s, 18 * s);
@@ -484,22 +527,26 @@ void Scene::arrangeSong()
 }
 
 // As far to the right as the next songs' covers may look out.
-float Scene::beside() const { return atHome() ? l_.beside ? l_.title.x : l_.w : l_.folded ? l_.title.x : l_.rows.x - 14 * l_.s; }
+float Scene::beside() const { return place_ == Place::Mine || drifting_ ? l_.title.x : atHome() ? l_.beside ? l_.title.x : l_.w : l_.folded ? l_.title.x : l_.rows.x - 14 * l_.s; }
 
 // The line at the top: what one looks for, and the settings.
 void Scene::arrangeTop()
 {
-    const bool typing = types(), home = atHome(), large = l_.raised;
+    const bool typing = types() && !changing_, home = atHome(), large = l_.raised;
     if (starting()) { // the search lies below
         Want &gear = sign(gearId, signs::Settings, l_.gear.x + l_.gear.w / 2, middle(l_.gear), std::min(l_.gear.h - 4 * l_.s, 21 * l_.s), quiet);
         return spot(gear, Act::Go, int(Place::Settings), "Settings", l_.gear);
     }
     const float s = l_.s, seen = home && !here() ? 0 : 1, y = middle(l_.search);
     const bool words = l_.wideSearch || typing;
-    const float x = l_.search.x + (large ? 2 : 32) * s, room = l_.search.w - (large ? 8 : 36) * s, size = large ? 30 * s : home ? 13 * s : std::clamp(l_.h / s / (l_.folded ? 52 : 59), 14.f, l_.folded ? 21.f : 18.f) * s;
+    const float x = l_.search.x + (large ? 2 : 32) * s, size = large ? 30 * s : home ? 13 * s : std::clamp(l_.h / s / (l_.folded ? 52 : 59), 14.f, l_.folded ? 21.f : 18.f) * s;
+    // A new playlist is made beside the search, or where that takes all of the line at its end.
+    const float needs = float(wide("New playlist", plain(size))) + 6, right = l_.gear.x - 10 * s - (l_.search.x + l_.search.w);
+    const bool makes = place_ == Place::Mine, narrow = makes && right < 42 * s;
+    const float room = l_.search.w - (large ? 8 : 36) * s - (narrow ? 34 * s : 0);
     const auto shown = [&](const QString &t) { return hides() ? QString(std::min<qsizetype>(t.size(), 40), QChar(0x2022)) : t; };
-    const QString typed = shown(typed_), composed = shown(composing_), text = typed + composed;
-    const QString hint = place_ == Place::Another ? asksOther() ? "" : "Address or path of a source" : leaves_ ? "" : place_ == Place::Server ? !server() || connecting() ? "" : entering_ == 3 ? "Your password there" : entering_ == 2 ? "Your name there" : server()->address.isEmpty() || entering_ ? "Address of your server" : "Another server's address" : pasting_ ? pasting_ == 1 ? "oauth_token" : "oauth_refresh_token" : place_ == Place::Folder ? asks() || player_.offer().busy ? "" : "Or type a folder's path" : place_ == Place::Who && names_ ? !player_.account().step.isEmpty() || (!player_.account().name.isEmpty() && !player_.account().ended) || (source(ofPage()) && !source(ofPage())->on) ? "" : "Your name on SoundCloud" : home ? "Type to search" : looksIn();
+    const QString typed = changing_ ? QString() : shown(typed_), composed = changing_ ? QString() : shown(composing_), text = typed + composed;
+    const QString hint = place_ == Place::Into ? given_.opens ? "Name of the new playlist" : "Playlist, or a new name" : place_ == Place::Another ? asksOther() ? "" : "Address or path of a source" : leaves_ ? "" : place_ == Place::Server ? !server() || connecting() ? "" : entering_ == 3 ? "Your password there" : entering_ == 2 ? "Your name there" : server()->address.isEmpty() || entering_ ? "Address of your server" : "Another server's address" : pasting_ ? pasting_ == 1 ? "oauth_token" : "oauth_refresh_token" : place_ == Place::Folder ? asks() || player_.offer().busy ? "" : "Or type a folder's path" : place_ == Place::Who && names_ ? !player_.account().step.isEmpty() || (!player_.account().name.isEmpty() && !player_.account().ended) || (source(ofPage()) && !source(ofPage())->on) ? "" : "Your name on SoundCloud" : home ? "Type to search" : looksIn();
     const bool nothing = typing && text.isEmpty() && hint.isEmpty(); // to write
     if (large) {
         const float under = y + .92f * size;
@@ -508,6 +555,41 @@ void Scene::arrangeTop()
         Want &look = sign(searchId, signs::Search, l_.search.x + (words ? 17 * s : l_.search.w / 2), y, (home ? 17 : 20) * s, nothing ? 0 : .9f * seen);
         if (!typing && place_ != Place::Mine)
             spot(look, Act::Go, int(Place::Mine), "Your music", l_.search);
+    }
+    if (place_ == Place::Home && words && !turn_.key.isEmpty() && !afloat().open()) {
+        // Keep the whole search target and enough room for the bottle's longest reply.
+        static const std::pair<QString, Place> ways[] = {{"Playlists", Place::Mine}, {"Up next", Place::Next}, {"Lyrics", Place::Words}};
+        float at = l_.search.x + l_.search.w + 10 * s;
+        const float end = bottle_.signAt().x - 18 * s - float(wide("Something came back", plain(size)));
+        const Face face = plain(end - at >= 185 * s ? size : 12 * s);
+        float room = end - at;
+        for (const auto &way : ways)
+            room -= float(wide(way.first, face)) + 5;
+        const float gap = std::min(28 * s, room / 2), pad = std::min(8 * s, gap * .42f);
+        if (gap >= 12 * s) {
+            int64_t id = wayId;
+            for (const auto &[name, to] : ways) {
+                Want &w = line(id++, name, face, at, y, 1000, 1, 0, way_ ? 1 : .94f * seen);
+                w.quick = 120;
+                w.swell = .04f;
+                w.leaves = 26;
+                if (w.id == way_)
+                    tint(w, colour_);
+                spot(w, Act::Go, int(to), name, {at - pad, y - 16 * s, w.w + 2 * pad, 32 * s});
+                at += w.w + gap;
+            }
+        } else
+            way_ = 0;
+    } else {
+        way_ = 0;
+        if (makes) { // as the ways from the song are
+            const float at = l_.search.x + l_.search.w + (narrow ? -26 : 12) * s;
+            const bool whole = needs + 38 * s < right;
+            sign(plusId, signs::More, at + 8 * s, y, 15 * s, quiet);
+            if (whole)
+                line(freshId, "New playlist", plain(size), at + 21 * s, y, needs, 1, 0, .94f).swell = .04f;
+            spot(wants_.back(), Act::Fresh, 0, "New playlist", {at - 8 * s, y - 18 * s, (whole ? needs + 21 * s : 16 * s) + 16 * s, 36 * s});
+        }
     }
     if (text.isEmpty()) {
         if (words && !hint.isEmpty())
@@ -532,6 +614,7 @@ void Scene::arrangeTop()
         });
         w.w = w.ink.w;
         w.quick = 200;
+        tells(typedId, text, {x, y - size, most, 2 * size});
         caretX_ = w.x + w.w - 6;
     }
     caretY_ = y;
@@ -550,16 +633,18 @@ void Scene::arrangeHeading()
     const float s = l_.s;
     if (place_ == Place::Who && !rows_.empty() && l_.rows.h > 330 * s)
         line(headId, "Which one is you?", plain(17 * s), dive_.words, l_.rows.y + 24 * s, 600 * s, 1, 0, quiet);
-    if (place_ == Place::Folder || place_ == Place::Source || place_ == Place::Server || place_ == Place::Another || (place_ == Place::Who && rows_.empty())) { // the page of a source
+    if (place_ == Place::Folder || place_ == Place::Source || place_ == Place::Server || place_ == Place::Another || place_ == Place::Into || (place_ == Place::Who && rows_.empty())) { // the page of a source
         const bool low = l_.rows.h <= 330 * s;
         const Player::Source *o = source(ofPage());
         const float y = l_.rows.y + (low ? 10 : 24) * s;
+        if (place_ == Place::Into && !low)
+            line(headId, given_.opens ? "A new playlist" : given_.songs.size() == 1 ? "Put “" + withoutBrackets(player_.song(given_.songs[0]).title.simplified()) + "” into" : QString("Put these %1 songs into").arg(given_.songs.size()), plain(17 * s), dive_.words, y, dive_.right - dive_.words, 1, 0, quiet * float(1 - std::clamp(scroll_, 0., 1.))); // rows pass there
         if (o && !low)
             line(headId, called(o->name), plain(17 * s), dive_.words, y, 600 * s, 1, 0, quiet);
         spot(sign(outId, signs::Back, dive_.words - 24 * s, y, 15 * s), Act::Return, 0, "Back", {dive_.words - 44 * s, y - 20 * s, 40 * s, 40 * s});
     }
     if ((place_ == Place::Sound || place_ == Place::Keys || place_ == Place::Self) && !l_.folded)
-        line(headId, place_ == Place::Sound ? "Equaliser" : place_ == Place::Self ? "Afloat" : "Keys", plain(17 * s), dive_.words, l_.rows.y + 24 * s, 600 * s, 1, 0, quiet);
+        line(headId, place_ == Place::Sound ? "Equaliser" : place_ == Place::Self ? "Afloat" : "Keys", plain(17 * s), l_.narrow ? l_.rows.x + 8 * s : dive_.words, l_.rows.y + 24 * s, 600 * s, 1, 0, quiet);
     if (const Box o = origin(); o.w > 0)
         line(originId, "from " + player_.words().from, plain((l_.narrow ? 13 : 15) * s), o.x, o.y + o.h / 2, o.w + 2, 1, 0, quiet);
     if (place_ != Place::Likes && place_ != Place::Inside)
@@ -576,7 +661,11 @@ void Scene::arrangeHeading()
     const bool narrow = l_.narrow;
     const float shuffle = d.right - (narrow ? 15 : 22) * s, step = (narrow ? 42 : 55) * s, play = shuffle - step, keeps = play - step;
     const bool others = list && list == &player_.openedList().list, keepable = list && (others ? player_.openedList().done && !list->keys.isEmpty() : list->kept);
-    const float room = (keepable ? keeps : play) - (narrow ? 24 : 36) * s - d.words, most = 75 * d.unit;
+    const bool own = list && list->own;
+    if (own)
+        name = changing_ ? (typed_ + composing_).isEmpty() ? QString(" ") : typed_ + composing_ : name;
+    const float gives = keepable && !own ? keeps - step : keeps; // the one furthest to the left
+    const float room = gives - (narrow ? 24 : 36) * s - d.words, most = 75 * d.unit;
     const float share = std::clamp(room / float(wide(name, serif(most)) + 4), .42f, 1.f), large = most * share, small = std::min(43 * d.unit, large), size = large + (small - large) * d.open;
     // It is painted once and only shown smaller further down.
     Want &w = line(headId, name, serif(large), d.words, d.base - .36f * size, room * large / size, size / large);
@@ -586,6 +675,16 @@ void Scene::arrangeHeading()
     back.quick = 40;
     spot(back, Act::Out, 0, !came_.empty() ? came_.back().place == Place::Home ? "Back to the song" : "Back to where you were" : looked_.isEmpty() ? "Back to your music" : "Back to what was found", {d.words - 64 * s, d.signs - 22 * s, 44 * s, 44 * s});
     const int n = int(rows_.size());
+    if (own)
+        arrangeOwn(play, d.signs, step, (narrow ? 20 : 24) * s, name);
+    if (changing_) { // the name is written where it stands
+        const float end = w.x + w.w - 4 * s, half = .5f * size;
+        if (std::fmod(time_ - typedAt_, 1.06) < .6)
+            bar(nameCaretId, (typed_ + composing_).isEmpty() ? d.words : end, w.y - half * .9f, std::max(1.f, 1.6f * s), half * 1.8f).quick = 200;
+        caretX_ = end;
+        caretY_ = w.y;
+        spot(w, Act::Name, 0, "Name: " + (typed_ + composing_), {d.words - 6 * s, w.y - .7f * size, room + 6 * s, 1.4f * size});
+    }
     if (!n)
         return;
     const QString of = list ? list->id : QString(), from = originOf(of), brief = originOf(of, true), many = n == 1 ? "1 song" : QString::number(n) + " songs";
@@ -596,7 +695,14 @@ void Scene::arrangeHeading()
     else
         say(aboutId + 5, QString("%1 of %2").arg(std::clamp(int(std::lround(scroll_)) + 1, 1, n)).arg(n), 2 * along - 1);
     const float half = (narrow ? 20 : 24) * s;
-    if (keepable) {
+    if (changing_)
+        return;
+    if (!own) {
+        Want &g = sign(allGiveId, signs::Give, gives, d.signs, (narrow ? 18 : 23) * s, quiet);
+        g.quick = 40;
+        spot(g, Act::GiveAll, 0, "Put all of it into a playlist: " + name, {gives - half, d.signs - half, 2 * half, 2 * half});
+    }
+    if (keepable && !own) {
         Want &k = sign(allId + 5, list->kept ? signs::Liked : signs::Heart, keeps, d.signs, (narrow ? 19 : 25) * s);
         k.quick = 40;
         if (list->kept)
@@ -652,13 +758,15 @@ void Scene::arrangeNotes()
             offer(Act::ToSources, "Choose where music comes from", x, y + down);
         break;
     }
+    case Place::Into: // a new one is always there
+        break;
     case Place::Likes:
         quietly("No liked songs yet");
         break;
     case Place::Inside: {
         const Player::Opened &o = player_.openedList();
         const bool others = player_.list(list_) == &o.list;
-        quietly(others && !o.done ? "Looking…" : others && !o.note.isEmpty() ? o.note : list_.startsWith("soundcloud:@") ? "No public songs" : "Nothing in this list");
+        quietly(others && !o.done ? "Looking…" : others && !o.note.isEmpty() ? o.note : list_.startsWith("soundcloud:@") ? "No public songs" : ownList() ? "Nothing in it yet. Type to look for songs, and put them in with the sign beside their hearts" : "Nothing in this list");
         break;
     }
     case Place::Next:
@@ -667,7 +775,7 @@ void Scene::arrangeNotes()
     case Place::Words:
         if (const float y = quietly(turn_.key.isEmpty() ? "No song plays" : player_.words().key != turn_.key ? "Looking for the words…" : player_.words().note.isEmpty() ? "No words for this song" : player_.words().note);
             !turn_.key.isEmpty() && player_.words().key == turn_.key)
-            offer(Act::File, "Use an .lrc file of your own", x, y + down * .8f, 0, 0, l_.narrow ? 15 : 17);
+            offer(Act::File, "Use an .lrc file of your own", x, y + down * .8f, l_.narrow ? 15 : 17);
         break;
     default:
         break;
@@ -733,7 +841,7 @@ void Scene::arrangeRows()
         return;
     const float s = l_.s, far = std::clamp(l_.rows.h / (987 * s), .55f, 1.2f) * s, narrow = l_.narrow;
     const bool settings = sheet(), flat = l_.rows.h < 225 * s;
-    const float pitch = flat ? std::clamp(l_.rows.h / s / 3, 35.f, 46.f) : place_ == Place::Mine ? narrow ? 60 : 78 : settings ? narrow ? 40 : 54 : narrow ? 56 : 68;
+    const float pitch = flat ? std::clamp(l_.rows.h / s / 3, 35.f, 46.f) : settings ? narrow ? 40 : 54 : narrow ? 56 : 68;
     // Nothing is left of it at the edge of the view and below what stands above the list, wherever the row in hand stands.
     const bool headed = place_ == Place::Likes || place_ == Place::Inside;
     const float least = 1.6f * pitch * s, sheets = std::min(430 * far, .74f * std::max(l_.h - dive_.focus, 180 * s)); // of keys and settings many are to be seen at once
@@ -818,22 +926,24 @@ float Scene::fades(float y) const
 Scene::Told Scene::told(int i) const
 {
     const Row &r = rows_[size_t(i)];
+    if (place_ == Place::Into)
+        return toldInto(r);
     if (place_ == Place::Search && r.list == "+")
         return {"Look on " + namesOf(addable()) + (addable().size() > 1 ? ", too" : " too"), addable().size() > 1 ? "They aren't searched yet" : "It isn't searched yet"};
     const auto songs = [](qsizetype n) { return n == 1 ? QString("1 song") : QString::number(n) + " songs"; };
     const auto one = [&](const QString &title, qsizetype n, const QString &list) -> Told {
         const QString all = originOf(list), brief = originOf(list, true), many = QString::number(n);
         if (all.isEmpty())
-            return {title, songs(n), int(n), false, {many}};
-        return {title, songs(n) + "  ·  " + all, int(n), false, {many + "  ·  " + all, many + "  ·  " + brief, brief}};
+            return {title, songs(n), false, {many}};
+        return {title, songs(n) + "  ·  " + all, false, {many + "  ·  " + all, many + "  ·  " + brief, brief}};
     };
     if (place_ == Place::Mine) {
         if (r.n == signsIn)
-            return {"Sign in to SoundCloud", "your likes, playlists and mixes", -1};
+            return {"Sign in to SoundCloud", "your likes, playlists and mixes"};
         if (r.n < 0)
             return one("Likes", player_.likes().size(), {});
         const Player::List &l = player_.lists()[size_t(r.n)];
-        return one(l.title.left(300).simplified(), l.keys.size(), l.id);
+        return one(l.title.simplified(), l.keys.size(), l.id);
     }
     if (place_ == Place::Who) {
         const auto &all = player_.people().all;
@@ -843,10 +953,17 @@ Scene::Told Scene::told(int i) const
         const auto many = [](int n, const char *one) { return (n ? QString::number(n) : "no") + " " + one + (n == 1 ? "" : "s"); };
         return {p.name, many(p.likes, "like") + "  ·  " + many(p.lists, "playlist")};
     }
-    if (const Player::Set *l = r.list.isEmpty() ? nullptr : player_.foundList(r.key))
-        return {l->title.left(300).simplified(), l->artist ? QString("Artist") : "Playlist" + (l->by.isEmpty() ? QString() : " by " + l->by.simplified()) + (l->count ? "  ·  " + songs(l->count) : QString())};
+    if (const Player::Set *l = r.list.isEmpty() ? nullptr : player_.foundList(r.key)) {
+        const QString what = l->artist ? "Artist" : "Playlist", of = originOf(l->id), from = of.isEmpty() ? of : "  ·  " + of;
+        const QString who = l->artist ? QString() : l->by.simplified(), by = what + (who.isEmpty() ? QString() : " by " + who), many = l->count ? "  ·  " + songs(l->count) : QString();
+        QStringList briefer{by + from};
+        for (const int most : {28, 20, 12}) // the beginning of a long name says more than none
+            if (who.size() > most + 2)
+                briefer << what + " by " + who.left(who[most - 1].isHighSurrogate() ? most - 1 : most).trimmed() + "…" + from;
+        return {l->title.left(300).simplified(), by + many + from, false, briefer << what + from};
+    }
     const Player::Song &s = player_.song(r.key);
-    return {s.title.left(300).simplified(), named(s), 0, place_ == Place::Next ? i == player_.at() : r.key == turn_.key};
+    return {s.title.left(300).simplified(), named(s), place_ == Place::Next ? i == player_.at() : r.key == turn_.key};
 }
 
 // What one can do with a song in a list. x: the right one's middle.
@@ -855,6 +972,20 @@ void Scene::handles(int i, float x, float y, float dx, float dy, float show)
     const Row &r = rows_[size_t(i)];
     const Player::Song &s = player_.song(r.key);
     const float u = l_.s, half = 15 * u;
+    if (changing_) { // it goes to another place, or out
+        const bool held = carry_.on && carry_.at == i;
+        Want &g = sign(r.id + Gives, signs::Grip, x, y, 19 * u, held ? 1 : quiet * show);
+        g.swell = .2f;
+        if (held)
+            tint(g, colour_);
+        spot(g, Act::Grip, i, held ? "Lay it down here: " + s.title : "Move " + s.title, {x - half, y - half - 4 * u, 2 * half, 2 * half + 8 * u});
+        if (carry_.on)
+            return;
+        Want &m = sign(r.id + More, signs::Less, x + dx * 1.1f, y + dy, 17 * u, quiet * show);
+        m.swell = .2f;
+        spot(m, Act::MoreRow, i, "Take out " + s.title, {x + dx * 1.1f - half, y + dy - half, 2 * half, 2 * half});
+        return;
+    }
     const bool less = place_ == Place::Next;
     if (!less || i != player_.at()) {
         Want &m = sign(r.id + More, less ? signs::Less : signs::More, x, y, 17 * u, quiet * show);
@@ -866,6 +997,9 @@ void Scene::handles(int i, float x, float y, float dx, float dy, float show)
         tint(h, colour_);
     h.swell = .2f;
     spot(h, Act::LikeRow, i, (s.liked ? "Unlike " : "Like ") + s.title, {x + dx - half, y + dy - half, 2 * half, 2 * half});
+    Want &g = sign(r.id + Gives, signs::Give, x + 2 * dx, y + 2 * dy, 16 * u, quiet * show);
+    g.swell = .2f;
+    spot(g, Act::Give, i, "Put into a playlist: " + s.title, {x + 2 * dx - half, y + 2 * dy - half, 2 * half, 2 * half});
 }
 
 // How much of its names a list shows: one that flies by has only its covers, or they would lie in heaps.
@@ -893,7 +1027,7 @@ void Scene::rowOnBend(int i)
     if (r > 9.5f || (legible() < .05f && !things_.has(row.id + Name)))
         return;
 
-    const bool full = r < .5f, song = place_ != Place::Mine && place_ != Place::Who && row.list.isEmpty();
+    const bool full = r < .5f, song = place_ != Place::Who && row.list.isEmpty();
     const float size = std::max(full ? 32 * k : 21 * k, 12 * l_.s), foot = std::max(size * (full ? .56f : .74f), 10.5f * l_.s);
     float most = (full ? 700 : 256) * (full ? .96f : .66f) * k;
     if (const Berth one = bend(l_, 0), next = bend(l_, 1); full && next.y + next.side / 2 + 62 * k > one.y + one.side / 2 + 40 * k) // in small views the next one lies beside the name
@@ -920,7 +1054,7 @@ void Scene::rowOnBend(int i)
     float y = b.y + b.side / 2 + 10 * k + size * .7f;
     Want &w = line(row.id + Name, t.title.left(at).trimmed(), face, x, y, most, 1, b.deep, show);
     like(w);
-    if (t.plays || (place_ == Place::Mine && row.n == signsIn))
+    if (t.plays)
         tint(w, colour_);
     spot(w, Act::Row, i, !song ? t.title + ", " + t.below : t.below, box);
     if (at < t.title.size())
@@ -937,19 +1071,20 @@ void Scene::rowOnBend(int i)
 // Says whether the next one is still in the view.
 bool Scene::rowInColumn(int i)
 {
-    const bool lists = place_ == Place::Mine, song = !lists && place_ != Place::Who && rows_[size_t(i)].list.isEmpty(), narrow = l_.narrow;
+    const bool song = place_ != Place::Who && rows_[size_t(i)].list.isEmpty(), narrow = l_.narrow;
     const float s = l_.s;
-    const double at = lineOf(i) - lineOf(scroll_), away = i - scroll_;
-    const float down = ladder_.at(at), y = dive_.focus + down, z = ladder_.deep(down), size = smaller(z), open = opened(at), r = std::abs(float(away));
+    const bool held = carry_.on && carry_.at == i, byHand = held && carry_.by == Carry::Hand && carry_.pulled;
+    const double at = held && !byHand ? 0 : lineOf(i) - lineOf(scroll_), away = held && !byHand ? 0 : i - scroll_;
+    const float down = byHand ? carry_.y - dive_.focus : ladder_.at(at), y = dive_.focus + down, z = held ? 0 : ladder_.deep(down), size = smaller(z), open = opened(at), r = std::abs(float(away));
     if (y < -60 * s || y > l_.h + 40 * s)
         return false;
     const Row &row = rows_[size_t(i)];
     const Told t = told(i);
     const bool lying = time_ - opened_ < .9, full = r < .5f;
-    const float quick = lying ? 12 : 70, wait = std::abs(aim_ - scroll_) > 1.5 || !lying ? 0 : std::min(.4f, .03f * r);
+    const float quick = lying ? 12 : !held && (carry_.on || time_ - carry_.moved < .3) ? 16 : 70, wait = std::abs(aim_ - scroll_) > 1.5 || !lying ? 0 : std::min(.4f, .03f * r);
     const float from = (ladder_.at(at - 1) + down) / 2, to = (ladder_.at(at + 1) + down) / 2;
     const Box box{l_.rows.x - 14 * s, dive_.focus + from, l_.rows.w + 28 * s, std::max(1.f, to - from)};
-    const float side = std::min((lists ? 66 + 46 * open : 58 + 44 * open) * (narrow ? .74f : 1) * size * s, dive_.cover - 4 * s);
+    const float side = std::min((58 + 44 * open) * (narrow ? .74f : 1) * size * s, dive_.cover - 4 * s);
     const bool headed = place_ == Place::Likes || place_ == Place::Inside; // nothing lies under what one can press
     const float searched = l_.search.y + l_.search.h;
     const float above = headed ? fades(y) : sinks(y) * (l_.folded ? ramp(l_.rows.y - 6 * s, l_.rows.y + 44 * s, y) : ramp(searched - 4 * s, searched + 22 * s, y - side / 2));
@@ -959,34 +1094,20 @@ bool Scene::rowInColumn(int i)
         w.swell = .02f;
         w.rise = .6f;
     };
-    const bool way = (lists && row.n == signsIn) || row.list == "+"; // no list, but something to press
+    const bool way = row.list == "+" && row.key.isEmpty(); // no list, but something to press
     Want &c = cover(row.id, row.key, dive_.cover - side / 2, y, side, z, way ? 0 : above);
     like(c);
     c.over = -1 - int(r + .5f);
+    if (held) {
+        c.over = 3;
+        c.x -= 10 * s;
+    }
     spot(c, Act::Row, i, {}, box);
-    if (legible() < .05f && !things_.has(row.id + Name))
+    if (!held && legible() < .05f && !things_.has(row.id + Name))
         return true;
 
-    const bool handy = song && std::abs(aim_ - scroll_) < 1 && (inside_ ? over_ / 8 == row.id / 8 : full);
-    const float seen = fades(y) * legible(), room = dive_.right - dive_.words - (song ? 106 : 8) * s;
-    if (lists) { // by name; how many are in it, and where it is from, small beside it, or below where the name needs the room
-        const float large = (narrow ? 25 : 40) * s, scale = (narrow ? 19 + 6 * open : 27 + 13 * open) * size * s / large, count = (narrow ? 13 : 16) * s;
-        QString small = t.briefer.value(0);
-        const float beside = t.many < 0 ? 0 : std::max(60 * s, float(wide(small, plain(count))) + 14 * s);
-        const bool under = !way && float(wide(t.title, serif(large))) + beside > room;
-        if (under)
-            small = fitting(t.briefer, plain(count), room);
-        const float fits = way ? std::min(1.f, room / float(wide(t.title, serif(large)) + 4)) : 1; // the way in is smaller rather than cut
-        Want &w = line(row.id + Name, t.title, serif(large), dive_.words, under ? y - count * size * .62f : y, way ? 1000 : std::min(under ? room : room - beside, 1000.f), scale * fits, z, seen);
-        like(w);
-        if (way)
-            tint(w, colour_);
-        spot(w, Act::Row, i, t.title + ", " + t.below, box);
-        const float x = under ? dive_.words : w.x + w.w + (narrow ? 4 : 9) * s, at = under ? y + large * scale * .5f + count * size * .22f : y - large * scale * .2f; // before wants_ grows
-        if (t.many >= 0)
-            like(line(row.id + Below, small, plain(count), x, at, under ? room : 1000, size, z, seen * quiet));
-        return true;
-    }
+    const bool handy = held || (changing_ && song && !carry_.on) || (song && !carry_.on && std::abs(aim_ - scroll_) < 1 && (inside_ ? over_ / 8 == row.id / 8 : full));
+    const float seen = held ? 1 : fades(y) * legible(), room = dive_.right - dive_.words - (song ? changing_ ? 106 : 138 : 8) * s;
     // The one in hand shows a long name whole, on two lines.
     const float large = (narrow ? 21 : 32) * s, px = (narrow ? 16 + 5 * open : 21 + 11 * open) * size * s, foot = (narrow ? 14 : 17) * s, below = (narrow ? 13 + open : 15 + 2 * open) * size * s;
     const float usual = (narrow ? 16 : 21) * s;
@@ -1003,16 +1124,18 @@ bool Scene::rowInColumn(int i)
     for (int n = 0; n < (two ? 2 : 1); ++n) {
         Want &w = line(row.id + (n ? Second : Name), two ? n ? t.title.mid(cut).trimmed() : t.title.left(cut).trimmed() : t.title, serif(large), dive_.words, y - high / 2 + line_ * (float(n) + .5f), inked, scale, z, shown);
         like(w);
+        if (held)
+            tint(w, colour_), w.over = 3;
         if (!n)
-            spot(w, Act::Row, i, song ? t.below : t.title + ", " + t.below, box);
+            spot(w, Act::Row, i, carry_.on && !held ? "Lay it here: " + t.below : song ? t.below : t.title + ", " + t.below, box);
     }
     const float under = y + high / 2 - below * .75f, footRoom = room * foot / below;
     // How much room it has changes with every picture: a few steps are enough.
     const float steps = std::round(footRoom / (40 * s)) * 40 * s;
-    like(song ? byline(row.id + Below, player_.song(row.key), plain(foot), dive_.words, under, steps, below / foot, z, shown * quiet) : line(row.id + Below, t.below, plain(foot), dive_.words, under, steps, below / foot, z, shown * quiet));
+    like(song ? byline(row.id + Below, player_.song(row.key), plain(foot), dive_.words, under, steps, below / foot, z, shown * quiet) : line(row.id + Below, t.briefer.isEmpty() ? t.below : fitting(QStringList(t.below) + t.briefer, plain(foot), room), plain(foot), dive_.words, under, steps, below / foot, z, shown * quiet));
     if (t.plays) {
         const bool plays = player_.now().playing || player_.now().waiting;
-        Want &w = sign(row.id + Plays, plays ? signs::Play : signs::Pause, dive_.right - (handy ? 78 : 13) * s, y, 15 * s, shown);
+        Want &w = sign(row.id + Plays, plays ? signs::Play : signs::Pause, dive_.right - (changing_ ? 82 : handy ? 110 : 13) * s, y, 15 * s, shown);
         w.deep = z;
         like(w);
         tint(w, colour_);
@@ -1096,27 +1219,54 @@ void Scene::sungLine(int i)
     verse(i, text, 46 * unit, x, y, room, .74f + .26f * std::exp(-r * r * .9f), std::min(.95f, 1 - std::exp(-std::pow(r / 4.2f, 1.7f))), show, 24 - 13 * std::min(1.f, r / 9), 0);
 }
 
+// What a key does, and the key.
+void Scene::keyLine(int i)
+{
+    const Chart a = chartOf(l_, int(rows_.size()));
+    const KeyLine &k = keyLines()[size_t(rows_[size_t(i)].n)];
+    const int64_t id = rows_[size_t(i)].id;
+    const float s = l_.s, y = a.first + a.apart * float(i) - a.over * float(scroll_ / std::max(1., double(rows_.size()) - 1));
+    const float show = a.over > 0 ? std::min(ramp(a.first - .8f * a.apart, a.first - .1f * a.apart, y), 1 - ramp(a.last + .1f * a.apart, l_.h + .3f * a.apart, y)) : 1;
+    if (show <= 0)
+        return;
+    const float x = l_.narrow ? l_.rows.x + 8 * s : dive_.words, right = dive_.right - 8 * s;
+    const QString what = QString::fromUtf8(k.what), key = QString::fromUtf8(k.keys);
+    Face face = serif(a.size * .92f, .01f);
+    face.weight = 400;
+    if (const std::pair now{a.size, right - x}; std::exchange(keysFor_, now) != now) { // the longest one says how large they all are
+        keysFit_ = 1;
+        for (const KeyLine &q : keyLines())
+            keysFit_ = std::min(keysFit_, (right - x - 28 * s) / float(wide(QString::fromUtf8(q.what), serif(a.size)) + wide(QString::fromUtf8(q.keys), face)));
+    }
+    Want &w = line(id + Name, what, serif(a.size), x, y, 1000 * s, keysFit_, 0, show);
+    spot(w, Act::Row, i, what + ", " + key, {l_.rows.x - 14 * s, y - a.apart / 2, l_.rows.w + 28 * s, a.apart});
+    Want &v = line(id + Below, key, face, right, y, 1000 * s, keysFit_, 0, show);
+    v.x = std::round(right - v.w + 6 * keysFit_);
+}
+
 void Scene::setting(int i)
 {
+    if (place_ == Place::Keys)
+        return keyLine(i);
     const double away = i - scroll_;
     const float s = l_.s, down = ladder_.at(away), y = dive_.focus + down, deep = .36f * ladder_.deep(down), x = l_.narrow ? l_.rows.x + 8 * s : dive_.words, right = dive_.right - 8 * s;
-    const float from = l_.rows.y + (place_ != Place::Settings && !l_.folded ? 62 * s : 0); // below the heading
+    const float from = place_ != Place::Settings && !l_.folded ? std::min(l_.rows.y + 62 * s, dive_.focus - 14 * s) : l_.rows.y; // below the heading, and the one in hand is always clear
     const float show = std::min(ramp(from - 20 * s, from + 14 * s, y), 1 - ramp(l_.h - 60 * s, l_.h - 14 * s, y)), large = (l_.narrow ? 18 : 26) * s, size = .84f + .16f * opened(away);
     if (show <= 0)
         return;
     const bool one = place_ == Place::Sound; // of many
-    const bool sheet = place_ == Place::Keys, self = place_ == Place::Self;
+    const bool self = place_ == Place::Self;
     const Player::Source *const origin = place_ == Place::Sources ? source(rows_[size_t(i)].key) : nullptr;
-    const QString name = sheet ? QString::fromUtf8(keyLines()[size_t(i)].what) : self ? selfName(rows_[size_t(i)].n) : one ? player_.sounds().value(i) : origin ? origin->name.simplified() : table()[size_t(rows_[size_t(i)].n)].name, value = sheet ? QString::fromUtf8(keyLines()[size_t(i)].keys) : self ? selfValue(rows_[size_t(i)].n) : origin ? state(*origin) : !one ? settingValue(rows_[size_t(i)].n) : name == player_.now().sound ? "chosen" : "";
+    const QString name = self ? selfName(rows_[size_t(i)].n) : one ? player_.sounds().value(i) : origin ? origin->name.simplified() : table()[size_t(rows_[size_t(i)].n)].name, value = self ? selfValue(rows_[size_t(i)].n) : origin ? state(*origin) : !one ? settingValue(rows_[size_t(i)].n) : name == player_.now().sound ? "chosen" : "";
     const QStringList &asked = player_.self().also;
     const bool names = self && !asked.isEmpty() && (rows_[size_t(i)].n == Also || (rows_[size_t(i)].n == Keep && player_.self().from.isEmpty()));
     const float above = (ladder_.at(away - 1) + down) / 2, below = (ladder_.at(away + 1) + down) / 2; // halfway to its neighbours
     const Box box{l_.rows.x - 14 * s, dive_.focus + above, l_.rows.w + 28 * s, below - above};
     // What is chosen may be somebody's name: it gives way.
     Face face = serif(large * .92f, .01f);
-    face.italic = !sheet;
+    face.italic = true;
     face.weight = 400;
-    const float taken = float(wide(name, serif(large))) + 14 * s, most = sheet ? right - x - float(wide(value, face)) - 14 * s : (right - x) * .72f;
+    const float taken = float(wide(name, serif(large))) + 14 * s, most = (right - x) * .72f;
     Want &w = line(rows_[size_t(i)].id + Name, name, serif(large), x, y, std::max(right - x, taken), size * std::min(1.f, most / taken), deep, show);
     w.swell = .02f;
     spot(w, Act::Row, i, value.isEmpty() ? name : name + ", " + value, box);
@@ -1140,8 +1290,7 @@ void Scene::setting(int i)
     Want &v = line(rows_[size_t(i)].id + Below, said, face, right, y, std::max(90 * s, (right - x) / size - std::min(taken, most)), size, deep, show);
     v.x = std::round(right - v.w + 6 * size);
     v.swell = .02f;
-    if (!sheet)
-        tint(v, colour_);
+    tint(v, colour_);
 }
 
 Box Scene::caret() const { return noteTakes() ? bottle_.caret() : Box{caretX_, caretY_ - 14 * l_.s, 2, 28 * l_.s}; }

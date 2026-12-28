@@ -1,14 +1,17 @@
 package player
 
 import (
+	"archive/zip"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"afloat/internal/listfile"
@@ -104,6 +107,61 @@ func TestListsFromAFileAgain(t *testing.T) {
 }
 
 // Songs that are here already are those, and a private name isn't told.
+// The same playlists come again in another order, and now another is the one
+// that finds no room: it keeps the songs that its file still has.
+func TestListThatIsCutLosesNothing(t *testing.T) {
+	defer func(n int) { listfile.SongLimit = n }(listfile.SongLimit)
+	listfile.SongLimit = 10
+	at(t, func(d *desk) {
+		rows := func(who string, n int) (all []string) {
+			for i := range n {
+				all = append(all, fmt.Sprintf("%s %d,Ana,200000", who, i))
+			}
+			return all
+		}
+		v := d.window(nil, nil)
+		old, fresh := csv(t, "Old.csv", rows("old", 8)...), csv(t, "New.csv", rows("new", 6)...)
+		v.ask(ask{Do: "lists", Values: []string{old}})
+		v.ask(ask{Do: "take", On: true})
+		for _, first := range []string{fresh, csv(t, "Newer.csv", rows("newer", 9)...)} { // four of the eight have room, then one
+			v.ask(ask{Do: "lists", Values: []string{first, old}})
+			if !strings.Contains(v.offer.Text, "One is here already, with the same songs. ") || !strings.Contains(v.offer.Text, " more are left out") {
+				t.Error(v.offer.Text)
+			}
+			v.ask(ask{Do: "take", On: true})
+		}
+		had := map[string]int{}
+		for _, l := range v.lists {
+			had[l.Title] = len(l.Keys)
+		}
+		if len(v.lists) != 3 || had["Old"] != 8 || had["New"] != 6 || had["Newer"] != 9 {
+			t.Error(had)
+		}
+	})
+}
+
+// One file in Spotify's zip is damaged: the listener hears that not all is there.
+func TestPartOfTheZip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "my_spotify_data.zip")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	z := zip.NewWriter(f)
+	for name, text := range map[string]string{
+		"Playlist1.json": `{"playlists":[{"name":"One","items":[{"track":{"trackName":"A","artistName":"B"}}]}]}`,
+		"Playlist2.json": `{"playlists":[{"name":"Two","items":[{"track":{"trackName":"C","artistName":"D"}}]},{"na`} {
+		w, _ := z.Create(name)
+		io.WriteString(w, text)
+	}
+	z.Close()
+	f.Close()
+	at(t, func(d *desk) {
+		d.want(`(?s)^“One”, 1 song\. .* A part of my_spotify_data\.zip can't be read\.`, "keep "+path)
+		d.want(`^Added: One, 1 song$`, "keep "+path+" yes")
+	})
+}
+
 func TestListsFromAFileMeetTheLibrary(t *testing.T) {
 	at(t, func(d *desk) {
 		liked, private, file := place(sc(1), "One"), place(sc(2), "Two"), place(library.KeyOf(library.File, testpath.Of("/songs/three.mp3")), "Three")
@@ -167,12 +225,12 @@ func TestManyListsFromAFile(t *testing.T) {
 func TestListsFromAFileInTheTerminal(t *testing.T) {
 	at(t, func(d *desk) {
 		path := filepath.Join(t.TempDir(), "Mix.csv")
-		if err := os.WriteFile(path, []byte("Track URI,Track Name,Artist Name(s)\nspotify:track:1,One,Someone\nspotify:track:2,Two,Someone\nspotify:local:3,Mine,Me\n"), 0o600); err != nil {
+		if err := os.WriteFile(path, []byte("Track URI,Track Name,Artist Name(s)\nspotify:track:1,One,Someone\nspotify:track:2,Two,Someone\nspotify:local:3,Mine,Me\nSPOTIFY:local:4,Mine too,Me\nFile:///Music/me.mp3,Mine again,Me\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		d.want(`^Added`, "keep "+path+" yes")
 		d.want(`Mix`, "lists")
-		d.want(`(?s)One – Someone  · not looked for yet\n.*Mine – Me  · a file that isn't here$`, "lists 1")
+		d.want(`(?s)One – Someone  · not looked for yet\n.*Mine – Me  · a file that isn't here\n.*Mine too – Me  · a file that isn't here\n.*Mine again – Me  · a file that isn't here$`, "lists 1")
 		p := place(yt(1), "One")
 		d.w.yt = []library.Place{p}
 		d.want(`One`, "play 1")
@@ -183,6 +241,89 @@ func TestListsFromAFileInTheTerminal(t *testing.T) {
 			if strings.Contains(a, "Mine") {
 				d.t.Errorf("a file of the listener's own was named: %v", d.w.asked)
 			}
+		}
+	})
+}
+
+// A listener agreed to automatic lookup at the two sites named at import.
+// Neither a third search source nor a connected server is among them.
+func TestImportSearchRecipients(t *testing.T) {
+	atHomeServer(t, func(d *desk, n *nas, v *view) {
+		other := &third{}
+		n.at = "nas:4533"
+		d.on(func() (string, error) {
+			d.from.All = append(d.from.All, other.source())
+			d.out = d.from
+			return "", nil
+		})
+		path := csv(t, "Travel.csv", "Lake,Ana,200000", "Hill,Ana,210000")
+		v.ask(ask{Do: "lists", Values: []string{path}})
+		v.ask(ask{Do: "take", On: true})
+		good := place(yt(4), "Lake")
+		good.Artist = "Ana"
+		d.w.yt = []library.Place{good}
+		v.ask(ask{Do: "play", Keys: v.lists[0].Keys})
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if !slices.Contains(d.w.asked, "sc Ana Hill") || !slices.Contains(d.w.asked, "yt Ana Hill") || !v.now.Playing {
+			t.Fatalf("no lookup for next song: %v", d.w.asked)
+		}
+		if len(other.told) > 0 || slices.ContainsFunc(d.w.asked, func(s string) bool { return strings.HasPrefix(s, "server ") }) {
+			t.Errorf("extra recipients: %q, %q", other.told, d.w.asked)
+		}
+		d.want("off", "sources youtube off")
+		d.want("off", "sources soundcloud off")
+		other.told = nil
+		d.w.forget()
+		name := library.NameOnly("Lake", "Ana", 0, true)
+		d.from.Seek(d.t.Context(), name, func([]library.Place) bool { return false })
+		d.from.Find(d.t.Context(), name)
+		if len(other.told) > 0 || len(d.w.all()) > 0 {
+			t.Errorf("when disabled: %q, %q", other.told, d.w.all())
+		}
+		v.ask(ask{Do: "search", Text: "Lake"})
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if !slices.Contains(other.told, "search Lake") || !slices.Contains(d.w.all(), "server Lake") {
+			t.Errorf("explicit search: %v %v", other.told, d.w.all())
+		}
+	})
+}
+
+func TestCancelBetweenPlaylistChunks(t *testing.T) {
+	at(t, func(d *desk) {
+		var rows []string
+		for i := range 5 * atOnce {
+			rows = append(rows, fmt.Sprintf("Road %d,Ana,120000", i))
+		}
+		o, _, err := d.offered([]string{csv(d.t, "Travel.csv", rows...)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, stop := context.WithCancel(d.t.Context())
+		defer stop()
+		d.loop.Do(func() { d.slow = time.Second })
+		done := make(chan error, 1)
+		go func() { _, err := d.takeOffer(ctx, o); done <- err }()
+		// A second turn on the same loop can interrupt a partial import.
+		synctest.Wait()
+		started := 0
+		for range 3 {
+			d.loop.Do(func() {
+				started = len(d.Library.At(library.Name))
+				if started > 0 {
+					stop()
+				}
+			})
+			if started > 0 {
+				break
+			}
+		}
+		if started == 0 || started >= len(rows) {
+			d.t.Fatalf("expected partial progress, got %d names", started)
+		}
+		if err := <-done; !errors.Is(err, context.Canceled) || len(d.Library.Lists()) != 0 || d.taking {
+			t.Fatalf("canceled import left lists or stayed busy: %v", err)
 		}
 	})
 }

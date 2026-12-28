@@ -20,8 +20,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
-	"unicode/utf16"
-	"unicode/utf8"
+
+	"afloat/internal/writing"
 )
 
 // List is a playlist, in the order of its file.
@@ -29,6 +29,7 @@ type List struct {
 	Title string
 	Liked bool // the songs that were liked there
 	Songs []Song
+	Cut   bool // the file has more of it, beyond the limits
 }
 
 // Song is what the file says of one.
@@ -52,6 +53,7 @@ var (
 	ErrNone   = errors.New("no playlists in it")
 	ErrLarge  = errors.New("it is too large")
 	ErrBroken = errors.New("it can't be read")
+	ErrPart   = errors.New("a part of it can't be read") // and the rest is there
 )
 
 // Patterns are what the names of such files are like, for a dialog.
@@ -66,7 +68,8 @@ func Is(name string) bool {
 	return false
 }
 
-// Read reads the lists in a file. left counts the songs beyond the limits.
+// Read reads the lists in a file. left counts the songs beyond the limits. With
+// ErrPart the lists are those that could be read.
 func Read(name string) (lists []List, left int, err error) {
 	f, err := os.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0) // a pipe would wait for whoever writes to it
 	if err != nil {
@@ -101,7 +104,10 @@ func Read(name string) (lists []List, left int, err error) {
 	if len(t.lists) == 0 {
 		return nil, 0, ErrNone
 	}
-	return t.lists, t.left, nil
+	if t.broken {
+		err = ErrPart
+	}
+	return t.lists, t.left, err
 }
 
 // taken is what is kept of what is read. Whatever a file holds, that is never
@@ -110,6 +116,8 @@ type taken struct {
 	lists []List
 	songs int
 	left  int
+
+	broken bool // a part of the file couldn't be read
 }
 
 // into adds a song to the list numbered at, or to a new one if that is -1, and
@@ -120,7 +128,9 @@ func (t *taken) into(at int, l List, s Song) int {
 		return at
 	}
 	if t.songs >= SongLimit || at < 0 && len(t.lists) >= listLimit {
-		t.left++
+		if t.left++; at >= 0 {
+			t.lists[at].Cut = true
+		}
 		return at
 	}
 	if at < 0 {
@@ -151,7 +161,7 @@ func (t *taken) zip(b []byte) error {
 	if err != nil {
 		return ErrBroken
 	}
-	room, broken := openLimit, false
+	room := openLimit
 	files := slices.DeleteFunc(slices.Clone(zr.File), func(f *zip.File) bool {
 		name := inside(f)
 		return !ours.MatchString(name) || strings.HasPrefix(name, "._") || !f.Mode().IsRegular()
@@ -163,7 +173,7 @@ func (t *taken) zip(b []byte) error {
 	for _, f := range files {
 		r, err := f.Open()
 		if err != nil {
-			broken = true
+			t.broken = true
 			continue
 		}
 		most := min(room, fileLimit)
@@ -174,10 +184,10 @@ func (t *taken) zip(b []byte) error {
 		}
 		room -= int64(len(text))
 		if err != nil || errors.Is(t.one(inside(f), text), ErrBroken) {
-			broken = true
+			t.broken = true
 		}
 	}
-	if len(t.lists) == 0 && broken {
+	if len(t.lists) == 0 && t.broken {
 		return ErrBroken
 	}
 	return nil
@@ -202,7 +212,7 @@ func natural(a, b string) int {
 var digits = regexp.MustCompile(`\d+`)
 
 func (t *taken) one(name string, b []byte) error {
-	text := decoded(b)
+	text := writing.Text(b)
 	if first := strings.TrimSpace(text[:min(len(text), 1000)]); !strings.HasPrefix(first, "{") && !strings.HasPrefix(first, "[") {
 		return t.table(name, text)
 	}
@@ -213,38 +223,6 @@ func (t *taken) one(name string, b []byte) error {
 		*t = was
 	}
 	return err
-}
-
-// decoded is the text of a file that may not say how it is written.
-func decoded(b []byte) string {
-	switch {
-	case bytes.HasPrefix(b, []byte("\xef\xbb\xbf")):
-		b = b[3:]
-	case bytes.HasPrefix(b, []byte("\xff\xfe")), bytes.HasPrefix(b, []byte("\xfe\xff")):
-		high, low := 1, 0
-		if b[0] == 0xfe {
-			high, low = 0, 1
-		}
-		var out strings.Builder
-		for b = b[2:]; len(b) > 1; b = b[2:] {
-			r := rune(b[high])<<8 | rune(b[low])
-			if utf16.IsSurrogate(r) && len(b) > 3 {
-				if both := utf16.DecodeRune(r, rune(b[2+high])<<8|rune(b[2+low])); both != utf8.RuneError {
-					r, b = both, b[2:]
-				}
-			}
-			out.WriteRune(r)
-		}
-		return out.String()
-	}
-	if utf8.Valid(b) {
-		return string(b)
-	}
-	var out strings.Builder // an old table program's: Latin-1
-	for _, c := range b {
-		out.WriteRune(rune(c))
-	}
-	return out.String()
 }
 
 // --- Spotify's own data ---
@@ -258,9 +236,9 @@ func (t *taken) spotify(text string) error {
 			return array(dec, func() error { return t.playlist(dec) })
 		case "tracks":
 			return array(dec, func() error {
-				var o struct{ Artist, Track, URI string }
-				err := read(dec, &o)
-				liked = t.into(liked, List{Title: "Liked on Spotify", Liked: true}, Song{o.Track, o.Artist, 0, local(o.URI)})
+				var song Song
+				err := spotifySong(dec, &song, "track", "artist")
+				liked = t.into(liked, List{Title: "Liked on Spotify", Liked: true}, song)
 				return err
 			})
 		}
@@ -283,14 +261,23 @@ func (t *taken) playlist(dec *json.Decoder) error {
 			return read(dec, &title)
 		case "items":
 			return array(dec, func() error {
-				type track struct{ TrackName, ArtistName, TrackURI string }
-				var o struct{ Track, LocalTrack *track }
-				err := read(dec, &o)
-				if one := o.Track; one != nil {
-					at = t.into(at, List{Title: title}, Song{one.TrackName, one.ArtistName, 0, local(one.TrackURI)})
-				} else if one := o.LocalTrack; one != nil {
-					at = t.into(at, List{Title: title}, Song{one.TrackName, one.ArtistName, 0, true})
+				var song, own Song
+				err := object(dec, func(key string) error {
+					switch key {
+					case "track":
+						return spotifySong(dec, &song, "trackname", "artistname")
+					case "localtrack":
+						return readLocalTrack(dec, &own)
+					case "uri", "trackuri":
+						return readURI(dec, &song)
+					}
+					return skip(dec)
+				})
+				if song.Title == "" {
+					song = own
 				}
+				song.Local = song.Local || own.Local
+				at = t.into(at, List{Title: title}, song)
 				return err
 			})
 		}
@@ -299,6 +286,50 @@ func (t *taken) playlist(dec *json.Decoder) error {
 	if at >= 0 {
 		t.lists[at].Title = cut(title) // it may stand behind the songs
 	}
+	return err
+}
+
+// A normal entry has localTrack: null. Even an empty object, or a
+// second localTrack field beside a streaming track, marks a local file.
+func readLocalTrack(dec *json.Decoder, own *Song) error {
+	track := new(struct{ TrackName, ArtistName string })
+	if err := read(dec, &track); err != nil {
+		return err
+	}
+	if track != nil {
+		own.Local = true
+		if track.TrackName != "" {
+			own.Title, own.Artist = track.TrackName, track.ArtistName
+		}
+	}
+	return nil
+}
+
+func spotifySong(dec *json.Decoder, song *Song, title, artist string) error {
+	return object(dec, func(key string) error {
+		switch key {
+		case title:
+			return read(dec, &song.Title)
+		case artist:
+			return read(dec, &song.Artist)
+		case "localtrack":
+			var own Song
+			err := readLocalTrack(dec, &own)
+			song.Local = song.Local || own.Local
+			return err
+		case "uri", "trackuri":
+			return readURI(dec, song)
+		}
+		return skip(dec)
+	})
+}
+
+// Repeated keys and case variants count too. A later streaming address
+// must not erase the indication that this is a file.
+func readURI(dec *json.Decoder, song *Song) error {
+	var uri string
+	err := read(dec, &uri)
+	song.Local = song.Local || local(uri)
 	return err
 }
 
@@ -366,7 +397,10 @@ func read(dec *json.Decoder, v any) error {
 	return err
 }
 
-func local(uri string) bool { return strings.HasPrefix(uri, "spotify:local") }
+func local(uri string) bool {
+	uri = strings.ToLower(strings.TrimSpace(uri))
+	return strings.HasPrefix(uri, "spotify:local") || strings.HasPrefix(uri, "file:")
+}
 
 // --- tables ---
 
@@ -383,7 +417,13 @@ var columns = map[string][]string{
 
 var letters = regexp.MustCompile(`[^a-z]+`)
 
+// parted is the line in which Excel says how the cells are.
+var parted = regexp.MustCompile(`(?i)^\s*"?sep=.?"?[;,\t]*\r?\n`)
+
 func (t *taken) table(name, text string) error {
+	if i := parted.FindStringIndex(text); i != nil {
+		text = text[i[1]:]
+	}
 	var head []string
 	var rows *lines
 	at := map[string]int{}
@@ -414,13 +454,24 @@ func (t *taken) table(name, text string) error {
 	if rows == nil {
 		return ErrNone
 	}
+	// A secondary URI column can mark a file even if the primary is blank.
+	var uris []int
+	for i, h := range head {
+		if slices.Contains(columns["uri"], h) {
+			uris = append(uris, i)
+		}
+	}
 	unit := time.Millisecond
 	if i, ok := at["length"]; ok {
 		if h := head[i]; !strings.HasSuffix(h, "ms") {
 			unit = 0 // each says itself
 		}
 	}
-	where, any := map[string]int{}, false
+	type group struct {
+		name  string
+		liked bool
+	}
+	where, any := map[group]int{}, false
 	for {
 		row, err := rows.read()
 		if err == io.EOF {
@@ -448,12 +499,13 @@ func (t *taken) table(name, text string) error {
 		if list == "" && (strings.Contains(kind, "favo") || strings.Contains(kind, "like")) {
 			l = List{Title: "Liked songs", Liked: true}
 		}
-		i, ok := where[list]
+		i, ok := where[group{list, l.Liked}]
 		if !ok {
 			i = -1
 		}
-		if i = t.into(i, l, Song{cell("title"), artists(cell("artist")), length(cell("length"), unit), local(cell("uri"))}); !ok && i >= 0 {
-			where[strings.Clone(list)] = i
+		own := slices.ContainsFunc(uris, func(i int) bool { return i < len(row) && local(row[i]) })
+		if i = t.into(i, l, Song{cell("title"), artists(cell("artist")), length(cell("length"), unit), own}); !ok && i >= 0 {
+			where[group{strings.Clone(list), l.Liked}] = i
 		}
 	}
 }

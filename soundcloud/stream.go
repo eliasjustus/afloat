@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"afloat/signin"
 	"afloat/source"
 )
 
@@ -25,39 +26,8 @@ type Stream struct {
 	HLS    bool          // an HLS playlist; else a progressive file
 	Length time.Duration // as offered; 0 when SoundCloud names none
 
-	Song Song // with a refusal of a public song: which one it is
-}
-
-// Song is what a public song is known by elsewhere.
-type Song struct {
-	Title            string
-	Artist, Uploader string // as named with the recording ("" where none is), and whose page it is on
-	Length           time.Duration
-}
-
-// publicSong reads the song out of a track's answer; nothing for a private one.
-func publicSong(body []byte) Song {
-	var t struct {
-		Title    string `json:"title"`
-		Sharing  string `json:"sharing"`
-		Full     int64  `json:"full_duration"`
-		Duration int64  `json:"duration"`
-		User     struct {
-			Name string `json:"username"`
-		} `json:"user"`
-		Publisher *struct {
-			Artist string `json:"artist"`
-		} `json:"publisher_metadata"`
-	}
-	if json.Unmarshal(body, &t) != nil || t.Sharing != "public" {
-		return Song{}
-	}
-	s := Song{Title: t.Title, Length: time.Duration(max(t.Full, t.Duration)) * time.Millisecond}
-	s.Uploader = strings.TrimSpace(t.User.Name)
-	if t.Publisher != nil {
-		s.Artist = strings.TrimSpace(t.Publisher.Artist)
-	}
-	return s
+	// Excerpt says that it is only a part of the song, for whoever asked.
+	Excerpt bool
 }
 
 func isTrack(body []byte) bool {
@@ -106,9 +76,12 @@ var (
 // repeat of the refused request.
 func (c *Client) Stream(ctx context.Context, page, access string, containsToken func(string) bool) (Stream, error) {
 	secret := shareSecret(page)
+	late := false
 	if access == "" && c.Access != nil {
 		soon, stop := context.WithTimeout(ctx, signInWait)
-		access, _ = c.Access(soon, "") // without it one is a guest
+		var err error
+		access, err = c.Access(soon, "") // without it one is a guest
+		late = errors.Is(err, signin.ErrRenewal) || soon.Err() != nil
 		stop()
 	}
 	l := &streamLookup{c: c, access: access}
@@ -133,10 +106,7 @@ func (c *Client) Stream(ctx context.Context, page, access string, containsToken 
 		c.Private(key(s.ID))
 	}
 	if err != nil {
-		if secret != "" {
-			return Stream{}, err
-		}
-		return Stream{Song: publicSong(body)}, err
+		return Stream{}, err
 	}
 	u, err := url.Parse(kind.URL)
 	if err != nil || !apiOrigin(u) || u.Fragment != "" {
@@ -165,7 +135,8 @@ func (c *Client) Stream(ctx context.Context, page, access string, containsToken 
 		strings.IndexFunc(answer.URL, func(r rune) bool { return r <= ' ' || r == 0x7f }) >= 0 {
 		return Stream{}, notUnderstood("the stream address is not https without a user part")
 	}
-	return Stream{URL: answer.URL, HLS: kind.hls, Length: kind.length}, nil
+	// The account may have more of it than a guest is given in its place.
+	return Stream{URL: answer.URL, HLS: kind.hls, Length: kind.length, Excerpt: kind.Snipped && !late}, nil
 }
 
 // streamLookup is one lookup's client id and its one renewal.
@@ -194,7 +165,7 @@ func (l *streamLookup) get(ctx context.Context, base string, query url.Values, t
 	c := l.c
 	for {
 		if l.id == "" {
-			id, err := c.id(ctx, "")
+			id, err := c.id(ctx)
 			if err != nil {
 				return nil, lookupFailure(ctx, err, l.renewed, false)
 			}
@@ -223,7 +194,7 @@ func (l *streamLookup) get(ctx context.Context, base string, query url.Values, t
 		}
 		if errors.As(err, &h) && (h.Status == 401 || h.Status == 403) && !l.renewed {
 			l.renewed = true
-			if c.reject(l.id) {
+			if c.reject(l.id, h.Status) {
 				l.id = ""
 				if l.apart != "" { // it wasn't the account
 					l.access, l.apart, l.before = l.apart, "", ""
@@ -385,10 +356,14 @@ func chooseKind(body []byte) (kind, error) {
 	return k, nil
 }
 
-// shareSecret is the secret of a share link (…/<user>/<track>/s-…), or "".
+// shareSecret is the secret of a share link (…/<user>/<track>/s-…), or "". A
+// song or a list can have a name that begins like one.
 func shareSecret(page string) string {
 	u, err := url.Parse(page)
 	if err != nil {
+		return ""
+	}
+	if named := webSite + strings.TrimSuffix(u.Path, "/"); trackPage(named) || listPage(named) {
 		return ""
 	}
 	last := path.Base(strings.TrimSuffix(u.Path, "/"))

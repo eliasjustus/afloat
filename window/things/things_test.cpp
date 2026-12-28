@@ -13,7 +13,7 @@ constexpr int W = 960, H = 600;
 struct Desk {
     World world;
     Things things;
-    std::vector<Want> wants;
+    Wants wants;
 
     bool open()
     {
@@ -112,6 +112,12 @@ void words()
           }
         }
     }
+    // Nor is a line that has the room it was measured to need.
+    for (const char *text : {"from lrclib.net", "Message in a bottle", "Search your music, SoundCloud or YouTube", "1:02:45"})
+        for (const Face::Kind kind : {Face::Small, Face::Serif, Face::Mono})
+            for (qreal size = 9; size < 90; size += .25)
+                if (const Face at{kind, size}; !whole(text, at, wide(text, at) + .01))
+                    return check(false, std::string("it is cut in its own room at ") + std::to_string(size) + ": " + text);
     check(width("") == 0 && width("a\nb\tc") > 0, "an empty title");
 }
 
@@ -247,6 +253,36 @@ void pictures()
     check(cover && cover->side >= 64 && std::abs(cover->r[1000] - 220 / 255.f) < .02f, "the river gets no cover");
     const auto c = d.things.pictures.colour(red);
     check(c[0] > .9f && c[1] > .4f && c[1] < .95f, "its colour can't be read on it");
+    Pictures &images = d.things.pictures;
+    const auto wait = [&] {
+        for (int i = 0; i < 500 && images.busy(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(3));
+            images.take();
+        }
+        check(!images.busy(), "reading never ends");
+    };
+    const int layer = images.find(wide, false).layer;
+    QFile::remove(wide);
+    images.find(wide, true);
+    wait();
+    check(images.failed(wide) && layer >= 0 && images.find(wide, false).layer == layer, "a missing large picture took the small one with it");
+    for (int i = 0; i < 30; ++i) {
+        images.take();
+        images.find(wide, true);
+    }
+    check(!images.busy(), "a missing picture is asked for over and over");
+    save("wide.jpg", 400, 100, QColor(20, 200, 20));
+    for (int i = 0; i < 300; ++i)
+        images.take();
+    images.find(wide, true);
+    wait();
+    check(!images.failed(wide) && images.cover(wide) && images.find(wide, false).layer == layer, "a missing large picture never comes back");
+    images.find(bad.fileName(), true);
+    wait();
+    check(images.failed(bad.fileName()), "an unreadable cover seems to have arrived");
+    for (int i = 0; i < 1500; ++i)
+        images.take();
+    check(!images.failed(bad.fileName()), "an unused failed cover stays for ever");
     d.close();
 }
 
@@ -265,7 +301,7 @@ void flies()
     const auto list = [&](int from) {
         d.wants.clear();
         for (int i = 0; i < 14; ++i) {
-            const int n = (from + i) % 2000;
+            const int n = from + i;
             Want w = d.word(1000 + n * 2, "Song " + QString::number(n), 560, 40 + 38.f * i);
             w.h = 40;
             w.w = w.w * 40 / Inks::height;

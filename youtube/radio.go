@@ -20,12 +20,13 @@ func (c *Client) Radio(ctx context.Context, id string) ([]library.Place, error) 
 
 // Further is what YouTube Music plays behind what Radio or Further gave for
 // the video last. It stays near that video, however far it goes. Without an
-// error and without songs there is no more.
+// error and without songs there is no more. Where that isn't known any more, it
+// begins anew.
 func (c *Client) Further(ctx context.Context, id string) ([]library.Place, error) {
 	c.pages.Lock()
-	page := c.pages.next[id]
+	page, known := c.pages.next[id]
 	c.pages.Unlock()
-	if page == "" {
+	if known && page == "" {
 		return nil, nil
 	}
 	return c.radio(ctx, id, page)
@@ -57,6 +58,11 @@ func (c *Client) radio(ctx context.Context, id, page string) ([]library.Place, e
 	add := func(panel map[string]any) {
 		songs, _ := panel["contents"].([]any)
 		for _, song := range songs { // in their order
+			if row, ok := song.(map[string]any); ok {
+				if pair, ok := row["playlistPanelVideoWrapperRenderer"].(map[string]any); ok {
+					song = pair["primaryRenderer"] // with it comes its video, the same song once more
+				}
+			}
 			each(song, "playlistPanelVideoRenderer", func(v map[string]any) {
 				if t, ok := panelTrack(v); ok && len(out) < 100 {
 					out = append(out, t)

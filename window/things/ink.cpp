@@ -52,7 +52,17 @@ qreal lower(const Face &face)
     return (m.ascent() - m.descent()) / 2;
 }
 
-qreal wide(const QString &text, const Face &face) { return QFontMetricsF(fontOf(face)).horizontalAdvance(text.left(2000).simplified()); }
+qreal wide(const QString &text, const Face &as)
+{
+    const QString line = text.left(2000).simplified();
+    const auto drawn = [&](qreal room) { // in whole pixels, and shown so much larger
+        Face face = as;
+        const qreal larger = fitted(face, room);
+        return larger * QFontMetricsF(fontOf(face)).horizontalAdvance(line);
+    };
+    const qreal w = drawn(1);
+    return w > 990 ? std::max(w, drawn(w)) : w; // a long one is drawn smaller
+}
 
 qreal fitted(Face &face, qreal &room)
 {
@@ -66,6 +76,13 @@ bool whole(const QString &text, Face face, qreal room)
 {
     fitted(face, room);
     return wide(text, face) <= room;
+}
+
+QString bothEnds(const QString &text, Face face, qreal room)
+{
+    fitted(face, room);
+    const QString name = text.size() > 2000 ? text.left(990) + "…" + text.right(990) : text;
+    return QFontMetricsF(fontOf(face)).elidedText(name, Qt::ElideMiddle, room - 2);
 }
 
 qsizetype broken(const QString &text, const Face &as, qreal widest)
@@ -112,8 +129,6 @@ void Inks::open()
     glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     sheet_ = QImage(width, height, QImage::Format_ARGB32_Premultiplied);
-    sheet_.fill(Qt::transparent);
-    used_ = 0;
 }
 
 void Inks::close()
@@ -147,35 +162,38 @@ Inks::Ink Inks::get(const QString &key, const std::function<qreal(QPainter &)> &
         all_.erase(old);
     }
 
-    if (used_)
-        for (int y = 0; y < height; ++y)
-            std::fill_n(reinterpret_cast<QRgb *>(sheet_.scanLine(y)), used_, 0u);
+    sheet_.fill(Qt::transparent); // letters may reach beyond where they say they end
     qreal right = 0;
     {
         QPainter p(&sheet_);
         p.setRenderHints(QPainter::Antialiasing | QPainter::TextAntialiasing);
         right = draw(p);
     }
-    used_ = width; // letters may reach beyond where they say they end
     const float w = float(std::clamp<qreal>(right + 8, 1, width));
 
     // Its smaller sizes by hand: the card would make those of every other one again. The lightest of the three colours is
     // how much there is, so that a coloured sign (emoji) is still a picture and not a blot.
     int across = std::min(width, (int(std::ceil(w)) + margin + 31) / 32 * 32), down = height;
     std::vector<uint8_t> a(size_t(across) * down);
+    int first = down, last = 0; // lines with ink
     for (int y = 0; y < down; ++y) {
         const auto *line = reinterpret_cast<const QRgb *>(sheet_.constScanLine(y));
         for (int x = 0; x < std::min(across, int(std::ceil(w))); ++x)
             a[size_t(y) * across + x] = uint8_t(std::max({qRed(line[x]), qGreen(line[x]), qBlue(line[x])}));
+        if (std::any_of(a.begin() + qsizetype(y) * across, a.begin() + qsizetype(y + 1) * across, [](uint8_t v) { return v; })) {
+            first = std::min(first, y);
+            last = y + 1;
+        }
     }
+    first = std::min(first, last);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D_ARRAY, texture_);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     for (int level = 0; level < levels; ++level) {
         glTexSubImage3D(GL_TEXTURE_2D_ARRAY, level, 0, 0, layer, across, down, 1, GL_RED, GL_UNSIGNED_BYTE, a.data());
-        const int half = across / 2, low = std::max(1, down / 2);
-        if (half < 1)
+        if (level + 1 == levels)
             break;
+        const int half = across / 2, low = std::max(1, down / 2);
         std::vector<uint8_t> b(size_t(half) * low);
         for (int y = 0; y < low; ++y)
             for (int x = 0; x < half; ++x) {
@@ -188,5 +206,5 @@ Inks::Ink Inks::get(const QString &key, const std::function<qreal(QPainter &)> &
     }
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
     keys_[layer] = key;
-    return all_.insert(key, {{layer, w}, now_})->ink;
+    return all_.insert(key, {{layer, w, float(first) / height, float(last) / height}, now_})->ink;
 }

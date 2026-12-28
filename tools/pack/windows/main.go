@@ -4,11 +4,15 @@
 //	go run ./tools/pack/windows one STARTER ARCHIVE OUT
 //	go run ./tools/pack/windows carries FILE ARCHIVE   whether it does
 //	go run ./tools/pack/windows signer PACKED SIGNED   who signed what was packed
+//	go run ./tools/pack/windows unsigned OUT SIGNED FOLDER...   copies to OUT what has to be signed, but for what SIGNED has
+//	go run ./tools/pack/windows put SIGNED FOLDER...   puts what was signed in its places
+//	go run ./tools/pack/windows whole ONE ARCHIVE PROGRAM...   whether every program in there is signed
 //	go run ./tools/pack/windows about VERSION WHAT ICON MANIFEST OUT.rc
 package main
 
 import (
 	"bytes"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -34,10 +38,16 @@ func run(words []string) error {
 		return carries(words[1], words[2])
 	case len(words) == 3 && words[0] == "signer":
 		return signer(words[1], words[2])
+	case len(words) > 3 && words[0] == "unsigned":
+		return unsigned(words[1], words[2], words[3:])
+	case len(words) > 2 && words[0] == "put":
+		return put(words[1], words[2:])
+	case len(words) > 2 && words[0] == "whole":
+		return whole(words[1], words[2], words[3:])
 	case len(words) == 6 && words[0] == "about":
 		return about(words[1], words[2], words[3], words[4], words[5])
 	}
-	return errors.New("usage: one STARTER ARCHIVE OUT, or: carries FILE ARCHIVE, or: signer PACKED SIGNED, or: about VERSION WHAT ICON MANIFEST OUT.rc")
+	return errors.New("usage: one STARTER ARCHIVE OUT, or: carries FILE ARCHIVE, or: signer PACKED SIGNED, or: unsigned OUT SIGNED FOLDER..., or: put SIGNED FOLDER..., or: whole ONE ARCHIVE PROGRAM..., or: about VERSION WHAT ICON MANIFEST OUT.rc")
 }
 
 func one(starter, archive, to string) error {
@@ -83,17 +93,21 @@ func carries(name, archive string) error {
 }
 
 func signer(packed, signed string) error {
-	a, err := os.ReadFile(packed)
-	b, err2 := os.ReadFile(signed)
-	if err := errors.Join(err, err2); err != nil {
-		return err
-	}
-	c, err := carry.Signer(a, b)
+	c, err := who(packed, signed)
 	if err != nil {
 		return err
 	}
 	fmt.Printf("signed for Windows by %s, whose certificate from %s ends on %s\n", c.Subject.CommonName, c.Issuer.CommonName, c.NotAfter.Format("2 January 2006"))
 	return nil
+}
+
+func who(packed, signed string) (*x509.Certificate, error) {
+	a, err := os.ReadFile(packed)
+	b, err2 := os.ReadFile(signed)
+	if err := errors.Join(err, err2); err != nil {
+		return nil, err
+	}
+	return carry.Signer(a, b)
 }
 
 func about(v, what, icon, manifest, to string) error {

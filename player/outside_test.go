@@ -196,7 +196,7 @@ func TestFailingSourceIsPassedOver(t *testing.T) {
 				d.Player.Event(engine.Event{Kind: engine.Ended, Gen: d.s.gen, Final: 200 * time.Second, Length: 200 * time.Second})
 				return "", nil
 			})
-			for range 60 {
+			for range 11 * 60 { // longer than it waits for a connection
 				synctest.Wait()
 				d.on(func() (string, error) {
 					if d.Player.at.Source() == "standin" && d.Player.gen != 0 {

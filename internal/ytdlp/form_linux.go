@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"afloat/internal/programs"
 )
 
 // The release for Linux is a Python zip application: one file, run by the
@@ -17,8 +19,10 @@ import (
 const (
 	release = "yt-dlp"
 	begins  = "__main__.py" // what is run of an unpacked one
-	unfit   = "The newest yt-dlp doesn't run here: it needs Python 3.11 or newer."
 )
+
+// unfit is what the listener is told of one that doesn't run here.
+func unfit() string { return "The newest yt-dlp doesn't run here: it needs Python 3.11 or newer." }
 
 func unpacks(b []byte) bool { return bytes.HasPrefix(b, []byte("#!")) && bytes.IndexByte(b, '\n') > 0 }
 
@@ -56,7 +60,7 @@ func interpreter(line string) (string, error) {
 	f := strings.Fields(line)
 	switch {
 	case len(f) == 2 && filepath.Base(f[0]) == "env":
-		return LookAbs(f[1])
+		return programs.LookAbs(f[1])
 	case len(f) == 1 && filepath.IsAbs(f[0]):
 		return exec.LookPath(f[0])
 	}

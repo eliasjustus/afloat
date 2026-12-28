@@ -17,16 +17,19 @@ public:
 
 private:
     struct Mark {
-        qint64 at = 0, size = -1; // none: there is no file
+        QString text;
+        qint64 at = 0;
+        bool exists = false;
         bool operator==(const Mark &) const = default;
     };
     QString file_;
     Mark seen_;
+    QString before_; // from another window, kept until the next news()
     std::mutex now_;
     std::optional<QString> next_; // to be written
     bool busy_ = false, safe_ = true;
     QThreadPool beside_; // whoever closes it waits for it
 
-    Mark mark() const;
-    bool write(const QString &) const;
+    std::optional<Mark> read() const;
+    bool write(const QString &);
 };

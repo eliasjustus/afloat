@@ -6,7 +6,6 @@
 #include <cmath>
 
 using world::Box;
-using world::ramp;
 
 namespace {
 
@@ -23,8 +22,10 @@ bool Scene::inSong() const { return place_ == Place::Settings && !turn_.key.isEm
 
 Layout Scene::lays(float w, float h) const
 {
-    const Layout l = layoutOf(w, h, place_ == Place::Home || place_ == Place::Settings || starts(w, h));
-    Layout is = place_ != Place::Settings || (l.threads && !turn_.key.isEmpty()) ? l : layoutOf(w, h, false);
+    if ((place_ == Place::Mine || drifting_) && !turn_.key.isEmpty())
+        return playlists(w, h, scale);
+    const Layout l = layoutOf(w, h, place_ == Place::Home || place_ == Place::Settings || starts(w, h), scale);
+    Layout is = place_ != Place::Settings || (l.threads && !turn_.key.isEmpty()) ? l : layoutOf(w, h, false, scale);
     if (const float s = is.s, down = 30 * s; raised_ && !is.folded && place_ != Place::Home && !starts(w, h) && is.rows.h - down >= 330 * s) {
         is.raised = is.wideSearch = true;
         is.search.y = 12 * s;
@@ -45,22 +46,20 @@ const std::array<Scene::Setting, Scene::Settings_> &Scene::table()
              const auto &all = s.player_.sources();
              return !s.player_.account().step.isEmpty() ? "signing in…" : s.player_.account().ended ? "sign in again" : QString("%1 of %2 on").arg(std::count_if(all.begin(), all.end(), gives)).arg(all.size() - size_t(std::count_if(all.begin(), all.end(), spare)));
          }, .here = [](S &s) { return QString(!s.player_.account().step.isEmpty() ? "Sources: signing in…" : s.player_.account().ended ? "Sources: sign in again" : "Sources"); }},
-        {.at = On::Search, .name = "Curved lists", .is = [](S &s) { return int(s.bends); }, .to = [](Scene &s, int to) { s.bends = to, emit s.chosen(); }},
-        {.at = On::Title, .name = "Tidy titles", .is = [](S &s) { return int(s.player_.now().titles); }, .to = [](Scene &s, int to) { s.player_.setTitles(to); }},
-        {.at = On::Title, .name = "Live lyrics", .is = [](S &s) { return int(s.player_.now().sung); }, .to = [](Scene &s, int to) { s.player_.setSung(to); },
-         .value = [](S &s) { return QString(s.player_.now().sung ? "on, from lrclib.net" : "off (from lrclib.net)"); }, // what leaves the computer
-         .here = [](S &) { return QString("Live lyrics, from lrclib.net"); }},
-        {.at = On::Cover, .name = "How the river runs", .is = [](S &s) { return s.still ? 0 : s.calm > .75f ? 1 : s.calm > .25f ? 2 : 3; }, .to = [](Scene &s, int to) {
+        {.at = On::Search, .name = "Lists along a curve", .is = [](S &s) { return int(s.bends); }, .to = [](Scene &s, int to) { s.bends = to, emit s.chosen(); }},
+        {.at = On::Title, .name = "Clean up song titles", .is = [](S &s) { return int(s.player_.now().titles); }, .to = [](Scene &s, int to) { s.player_.setTitles(to); }},
+        {.at = On::Title, .name = "Find lyrics on lrclib.net", .is = [](S &s) { return int(s.player_.now().sung); }, .to = [](Scene &s, int to) { s.player_.setSung(to); }},
+        {.at = On::Cover, .name = "The river is", .is = [](S &s) { return s.still ? 0 : s.calm > .75f ? 1 : s.calm > .25f ? 2 : 3; }, .to = [](Scene &s, int to) {
              s.still = to == 0; // nothing at all moves then
              if (to)
                  s.world_.calm(s.calm = to == 1 ? 1 : to == 2 ? .5f : 0);
              emit s.chosen();
-         }, .ways = {"nothing moves", "slow", "usual", "lively"}},
-        {.at = On::Cover, .name = "When you drag the river", .is = [](S &s) { return s.hand == Light ? 0 : s.hand == Wake ? 1 : 2; }, .to = [](Scene &s, int to) { s.hand = to == 0 ? Light : to == 1 ? Wake : Along, emit s.chosen(); }, .ways = {"lights up", "stirs", "comes along"}},
-        {.at = On::Cover, .name = "Light river on light covers", .is = [](S &s) { return int(s.light); }, .to = [](Scene &s, int to) { s.light = to, emit s.chosen(); }},
+         }, .ways = {"still", "slow", "usual", "lively"}},
+        {.at = On::Cover, .name = "Drag it and it", .is = [](S &s) { return s.hand == Light ? 0 : s.hand == Wake ? 1 : 2; }, .to = [](Scene &s, int to) { s.hand = to == 0 ? Light : to == 1 ? Wake : Along, emit s.chosen(); }, .ways = {"lights up", "stirs", "comes along"}},
+        {.at = On::Cover, .name = "Bright river for bright covers", .is = [](S &s) { return int(s.light); }, .to = [](Scene &s, int to) { s.light = to, emit s.chosen(); }},
         {.at = On::Volume, .name = "Equaliser", .opens = Place::Sound, .value = [](S &s) { return s.player_.now().sound; }, .here = [](S &s) { return "Equaliser: " + s.player_.now().sound.simplified(); }},
-        {.at = On::Volume, .name = "Every song equally loud", .is = [](S &s) { return int(s.player_.now().even); }, .to = [](Scene &s, int to) { s.player_.setEven(to); }, .here = [](S &) { return QString("All equally loud"); }},
-        {.at = On::Line, .name = "Similar songs after the last one", .is = [](S &s) { return int(s.player_.now().autoplay); }, .to = [](Scene &s, int to) { s.player_.setAutoplay(to); }, .here = [](S &) { return QString("Then similar songs"); }},
+        {.at = On::Volume, .name = "Equal loudness", .is = [](S &s) { return int(s.player_.now().even); }, .to = [](Scene &s, int to) { s.player_.setEven(to); }},
+        {.at = On::Line, .name = "Keep playing similar songs", .is = [](S &s) { return int(s.player_.now().autoplay); }, .to = [](Scene &s, int to) { s.player_.setAutoplay(to); }},
         {.at = On::Sign, .name = "Start at login", .is = [](S &s) { return int(s.player_.now().starts == "on"); }, .to = [](Scene &s, int to) { s.player_.setStarts(to); }},
         {.at = On::Sign, .name = "Keyboard shortcuts", .opens = Place::Keys, .value = [](S &) { return QString("show"); }},
         {.at = On::Nothing, .name = "Afloat", .opens = Place::Self, .value = [](S &s) {
@@ -118,6 +117,7 @@ std::vector<int> Scene::selfLines() const
         v.push_back(Also);
     if (!player_.self().ready.isEmpty()) // below what one may be about to press
         v.push_back(Renew);
+    v.push_back(Background);
     v.push_back(Licence);
     if (player_.self().goes)
         v.push_back(Remove);
@@ -127,6 +127,7 @@ std::vector<int> Scene::selfLines() const
 QString Scene::selfName(int n) const
 {
     switch (n) {
+    case Background: return "Keep playing after close";
     case Version: return "Version";
     case Keep: return player_.self().from.isEmpty() ? "Source updates" : "Updates";
     case Also: return "For sources";
@@ -146,6 +147,7 @@ QString Scene::selfValue(int n) const
 {
     const Player::Self &self = player_.self();
     switch (n) {
+    case Background: return player_.now().background ? "on" : "off";
     case Version: return self.line;
     case Keep: // what leaves the computer
         if (!self.from.isEmpty())
@@ -168,7 +170,9 @@ QString Scene::selfValue(int n) const
 
 void Scene::selfPressed(int n)
 {
-    if (n == Keep)
+    if (n == Background)
+        player_.setBackground(!player_.now().background);
+    else if (n == Keep)
         player_.setKeeps(player_.self().keeps != "on");
     else if (n == Renew && (!starter || !starter("restart")))
         say("Afloat can't restart itself here. Close it and open it again.");
@@ -321,7 +325,7 @@ float Scene::arrangeWays(int i, float x, float y, float size, float room, float 
     const Setting &set = table()[size_t(r.n)];
     const QStringList &all = set.ways;
     const int is = set.is(*this);
-    const QString lead = r.n == Runs ? "River" : "Dragged, it";
+    const QString lead = set.name;
     const float s = l_.s, gap = size * 1.15f, before = float(wide(lead, slanted(size * .9f))) + gap * .7f;
     float sum = before - gap;
     for (const QString &t : all)

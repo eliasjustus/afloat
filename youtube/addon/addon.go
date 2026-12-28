@@ -47,7 +47,7 @@ func run(answers youtube.Answers) error {
 		// It runs only while it is wanted. Before it is asked anything it is told
 		// whether it may keep yt-dlp up to date.
 		look.Keeper = ytdlp.Keep(ctx, folder, false, func() bool { return true }, log)
-		look.Keeper.Changed = s.Tell
+		look.Keeper.OnChange(s.Tell)
 		return nil
 	}
 	err := s.Run(ctx, os.Stdin, os.Stdout)

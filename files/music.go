@@ -17,8 +17,17 @@ import (
 
 const mostSeen = 200_000 // files looked at to find the newest
 
+// Some says of the songs that Newest gives that they aren't all.
+type Some struct {
+	Of   int      // so many there are, where that is more than are taken
+	Away []string // what lies in the folder and can't be looked into now, such as a link to a drive that isn't there
+}
+
+func (s *Some) Error() string { return "not all of the folder's songs" }
+
 // Newest are the songs in a folder and those inside it, the one that came last
-// first and at most Most, as Read gives them.
+// first and at most Most, as Read gives them. Where those aren't all it gives
+// a *Some with them.
 func Newest(ctx context.Context, folder string, known map[string]string) ([]library.Place, error) {
 	d, err := os.Open(folder)
 	if err == nil {
@@ -31,9 +40,13 @@ func Newest(ctx context.Context, folder string, known map[string]string) ([]libr
 	if err != nil && err != io.EOF {
 		return nil, ErrAway
 	}
-	paths, err := within(ctx, folder, mostSeen)
+	paths, away, err := within(ctx, folder, mostSeen)
 	if err != nil {
 		return nil, err
+	}
+	some := &Some{Away: away}
+	if len(paths) > Most {
+		some.Of = len(paths)
 	}
 	came := map[string]time.Time{}
 	for _, p := range paths {
@@ -42,7 +55,11 @@ func Newest(ctx context.Context, folder string, known map[string]string) ([]libr
 		}
 	}
 	slices.SortStableFunc(paths, func(a, b string) int { return came[b].Compare(came[a]) })
-	return all(ctx, paths[:min(Most, len(paths))], patience, known)
+	songs, err := all(ctx, paths[:min(Most, len(paths))], patience, known)
+	if (err == nil || errors.Is(err, ErrNone)) && (some.Of > 0 || len(away) > 0) {
+		return songs, some
+	}
+	return songs, err
 }
 
 var numbered = regexp.MustCompile(`\s*\[(\d{6,15})\]$`)

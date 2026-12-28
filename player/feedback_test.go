@@ -20,13 +20,9 @@ import (
 	"afloat/library"
 )
 
-type way func(*http.Request) (*http.Response, error)
-
-func (f way) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
-
 // writes gives the desk a box; answer is the inbox's.
 func (d *desk) writes(answer func(context.Context, string) int) {
-	s := feedback.NewSender("http://127.0.0.1:9/messages").Through(way(func(r *http.Request) (*http.Response, error) {
+	s := feedback.NewSender("http://127.0.0.1:9/messages").Through(roundTrip(func(r *http.Request) (*http.Response, error) {
 		var m struct{ Text string }
 		json.NewDecoder(r.Body).Decode(&m)
 		code := answer(r.Context(), m.Text)

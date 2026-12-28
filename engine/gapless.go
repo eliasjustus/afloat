@@ -65,6 +65,18 @@ func (p *Player) LookAhead(gen uint64, page string) bool {
 	return true
 }
 
+// Poise opens src for a Load from its start that may come, as the listener
+// points at it: that one is heard at once. Only one is; the zero Source lets
+// go of it. The locations near it are only looked up. What plays goes on
+// untouched.
+func (p *Player) Poise(src Source, near ...string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.closed {
+		p.b.Poise(src.Location, src.Duration, near...)
+	}
+}
+
 // setLookAhead is called with mu held. Only a caller that publishes a page
 // has a lookup to clear on stop or close.
 func (p *Player) setLookAhead(page string) {
@@ -204,8 +216,8 @@ func (p *Player) drop(job *prepJob, tok uint64) { p.endPrep(job, tok, false) }
 
 // withdraw drops the preparation for a pause or seek; called without mu,
 // right after taking it. A switch that has already happened is adopted and
-// reported; withdraw reports whether one was.
-func (p *Player) withdraw(job *prepJob, tok uint64) bool {
+// reported.
+func (p *Player) withdraw(job *prepJob, tok uint64) {
 	ev, next, kick, ok := p.endPrep(job, tok, true)
 	if ok {
 		go func() {
@@ -213,7 +225,6 @@ func (p *Player) withdraw(job *prepJob, tok uint64) bool {
 			p.watch(next, kick)
 		}()
 	}
-	return ok
 }
 
 // switched returns the backend's switch to the preparation, if it has
@@ -244,7 +255,7 @@ func (p *Player) adopt(job *prepJob, t Transition) (Event, uint64, chan struct{}
 	p.plan = nil
 	p.src, p.opening, p.started = job.plan.Src, false, true
 	p.hasSeek, p.seeking = false, false
-	p.pos, p.dur, p.posAt, p.shown = 0, job.plan.Src.Duration, p.clk.Now(), 0
+	p.pos, p.dur, p.posAt, p.movedAt, p.shown = 0, job.plan.Src.Duration, p.clk.Now(), p.clk.Now(), 0
 	p.moving = !p.paused
 	p.posSeq++
 	kick := make(chan struct{}, 1)

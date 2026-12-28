@@ -2,6 +2,7 @@ package signin
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -15,8 +16,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"log/slog"
 )
 
 // A real browser and an invented site, in a box without a network. Slow: they
@@ -63,15 +62,24 @@ func really(t *testing.T, name, line, process string, pairs int32, told, says st
 		w.Header().Set("Content-Type", "text/html")
 		fmt.Fprint(w, `<title>x</title><script>if(location.pathname=="/signin")setTimeout(()=>fetch("/renew"),5000)</script>signed in`)
 	}))
+	defer site.Close()
 	u, _ := url.Parse(site.URL)
 	os.Mkdir("/tmp/run", 0o700)
 	os.Mkdir("/tmp/groups", 0o700)
 	os.WriteFile("/tmp/"+name, []byte("#!/bin/sh\n"+line+"\n"), 0o700)
-	b := Browser{Folder: "/tmp/run", Groups: "/tmp/groups", Log: slog.Default(), program: "/tmp/" + name, every: time.Second}
+	b := Browser{Folder: "/tmp/run", Groups: "/tmp/groups", program: "/tmp/" + name, every: time.Second}
 	start := time.Now()
+	var settings []byte
 	got, err := b.Ask(t.Context(), At{site.URL + "/signin", u.Hostname(), there.Cookies}, func() {
 		t.Logf("open after %v", time.Since(start))
-		os.CopyFS("/tmp/seen", os.DirFS(b.Folder))
+		files, err := filepath.Glob(filepath.Join(b.Folder, "*", told))
+		if err != nil || len(files) != 1 {
+			t.Errorf("settings at open: %v, %v", files, err)
+			return
+		}
+		if settings, err = os.ReadFile(files[0]); err != nil {
+			t.Error(err)
+		}
 	})
 	n := visits.Load()
 	t.Logf("%q %v after %v; the site gave %d pairs", got, err, time.Since(start), n)
@@ -85,9 +93,8 @@ func really(t *testing.T, name, line, process string, pairs int32, told, says st
 	if out, _ := exec.Command("pgrep", "-l", process).Output(); len(strings.TrimSpace(string(out))) != 0 {
 		t.Errorf("still there: %s", out)
 	}
-	if p, _ := filepath.Glob("/tmp/seen/*/" + told); len(p) == 1 {
-		raw, _ := os.ReadFile(p[0])
-		t.Logf("it is as it was told: %v", strings.Contains(string(raw), says))
+	if !strings.Contains(string(settings), says) {
+		t.Errorf("%s at open lacked %q", told, says)
 	}
 	filepath.Walk("/home/x", func(path string, info os.FileInfo, err error) error {
 		if err == nil && !info.IsDir() && touched(path) {
@@ -128,7 +135,6 @@ func TestFirefoxTellsNobody(t *testing.T) {
 	if boxed(t) {
 		return
 	}
-	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "sign in") }))
 	var all sync.WaitGroup
 	for name, spoil := range map[string]string{"as it is opened": "true", "without the settings": `sed -i '/telemetry\|usage\|normandy\|studies/d' "$P/user.js"`} {
 		var mu sync.Mutex
@@ -159,10 +165,22 @@ X
 exec /tmp/fox/firefox $A
 `), 0o700)
 		all.Go(func() {
+			defer proxy.Close()
+			var visited atomic.Bool
+			site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/signin" {
+					visited.Store(true)
+				}
+				fmt.Fprint(w, "sign in")
+			}))
+			defer site.Close()
 			ctx, stop := context.WithTimeout(t.Context(), 45*time.Second)
 			defer stop()
-			b := Browser{Folder: at, Groups: at + "/groups", Log: slog.Default(), program: at + "/firefox", every: time.Second}
-			b.Ask(ctx, At{site.URL + "/signin", "127.0.0.1", there.Cookies}, nil)
+			b := Browser{Folder: at, Groups: at + "/groups", program: at + "/firefox", every: time.Second}
+			_, err := b.Ask(ctx, At{site.URL + "/signin", "127.0.0.1", there.Cookies}, nil)
+			if !visited.Load() || !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("%s: visited %v, browser ended with %v", name, visited.Load(), err)
+			}
 			mu.Lock()
 			defer mu.Unlock()
 			told := 0

@@ -49,6 +49,13 @@ type Commands struct {
 	// Measured is told a new one. Nil: every song plays as loud as it is.
 	Loudness func(page string) (lufs float64, known bool)
 	Measured func(page string, lufs float64)
+	// Drops are a page's drops where they were looked for before in a sound
+	// of that length (0: unknown), and Dropped is told new ones, also that
+	// there are none. Nil: nobody wants to know.
+	Drops   func(page string, long time.Duration) (found []Drop, known bool)
+	Dropped func(page string, long time.Duration, found []Drop)
+
+	audioWait, readWait time.Duration // in place of the constants, for a test that has them pass; 0: those
 }
 
 // Want is what a page is looked up for.
@@ -57,6 +64,9 @@ type Want struct {
 	// CutOff: the last address was refused in the middle, and so was a fresh
 	// one. Another way to the sound, if there is one, comes first.
 	CutOff bool
+	// Early: nobody asked for the song yet. What is learnt of it changes
+	// nothing, and the same question may come again.
+	Early bool
 }
 
 // Found is where the sound of a page is, and what fetching it takes. What of
@@ -68,6 +78,7 @@ type Found struct {
 	Length  time.Duration // 0: unknown
 	Headers map[string]string
 	Cookies string // "name=value; Domain=d; Path=p; Secure; Expires=n; ..." for each
+	Quiet   bool   // it was found, but wants to be asked less
 	// By names what found it, also with an error, for Again and Played. "":
 	// neither is told.
 	By string
@@ -88,4 +99,10 @@ func SetCommands(c Commands) { ownCommands.Store(&c) }
 // WaitCommands waits up to d for every helper process to be reaped, and for
 // every fetch feeding a decoder to end, after their loads ended, and returns
 // how many still run.
-func WaitCommands(d time.Duration) int { return waitOwn(d) }
+func WaitCommands(d time.Duration) int {
+	left := func() int64 { return ownRunning.Load() + ownFetching.Load() }
+	for deadline := time.Now().Add(d); left() > 0 && time.Now().Before(deadline); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	return int(left())
+}

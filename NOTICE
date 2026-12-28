@@ -10,7 +10,7 @@ Afloat uses code from cliamp (https://github.com/bjarneo/cliamp), release v2.3.0
 - engine/backend.go: the player's rules (one generation per load, the wanted pause, the natural end's
   tail, gapless preparation with its record, retried seeks, the look-ahead), adapted from cliamp's
   player/player.go;
-- engine/helpers.go: yt-dlp's format choice, from cliamp's player/ytdl.go.
+- internal/ytdlp/query/query.go: yt-dlp's format choice, from cliamp's player/ytdl.go.
 
 These parts keep cliamp's licence, which follows.
 

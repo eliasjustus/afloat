@@ -38,7 +38,6 @@ type cloud struct {
 	refuse func(n int, path string) (status int, after string)
 	down   bool
 	each   time.Duration
-	times  []time.Time
 	paths  []string
 }
 
@@ -50,7 +49,7 @@ func (f *cloud) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.times, f.paths = append(f.times, time.Now()), append(f.paths, r.URL.Path)
+	f.paths = append(f.paths, r.URL.Path)
 	if f.down {
 		return nil, errors.New("no network")
 	}
@@ -59,7 +58,7 @@ func (f *cloud) RoundTrip(r *http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: code, Header: h, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
 	}
 	if f.refuse != nil {
-		if code, after := f.refuse(len(f.times), r.URL.Path); code != 0 {
+		if code, after := f.refuse(len(f.paths), r.URL.Path); code != 0 {
 			if after != "" {
 				h.Set("Retry-After", after)
 			}
@@ -119,7 +118,7 @@ func (f *cloud) RoundTrip(r *http.Request) (*http.Response, error) {
 	return answer(404, "")
 }
 
-func (f *cloud) n() int { f.mu.Lock(); defer f.mu.Unlock(); return len(f.times) }
+func (f *cloud) n() int { f.mu.Lock(); defer f.mu.Unlock(); return len(f.paths) }
 
 // real gives the desk the real client.
 func real(d *desk, f *cloud) {
@@ -378,7 +377,7 @@ func TestRefusedWithoutEnd(t *testing.T) {
 				}
 				begin := time.Now()
 				d.reader.sync(d.t.Context())
-				if took := time.Since(begin); took > 20*time.Minute || f.n() > from+8 {
+				if took := time.Since(begin); took > 20*time.Minute || f.n() < max(1, from) || f.n() > from+8 {
 					t.Errorf("after %q from the %dth: %v, %d requests", after, from, took, f.n())
 				}
 			})

@@ -269,7 +269,7 @@ func (d *door) callOff() (was bool) {
 const signedOut = "You are signed out here. SoundCloud ends it for good in its own settings, with Revoke all."
 
 // signOut takes the sign-in away here, and with it what only it showed.
-func (d *door) signOut(ctx context.Context) (string, error) {
+func (d *door) signOut() (string, error) {
 	off := d.callOff()
 	if o := d.from.account(); d.AddOns != nil && o.Empty() && d.AddOns.Left(o.ID) {
 		stays := false
@@ -416,7 +416,7 @@ func (d *door) windowSign(w *window, a ask) {
 	case "signinstop":
 		d.callOff()
 	case "signout":
-		text, err := d.signOut(d.ctx)
+		text, err := d.signOut()
 		if note = text; err != nil {
 			note = err.Error()
 		}

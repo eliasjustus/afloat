@@ -21,10 +21,7 @@ import (
 // ends when its input does, once what can't be repeated is finished.
 
 // Line is the number of the line's form, for whoever makes an add-on.
-const (
-	Line     = 1
-	contract = Line
-)
+const Line = 1
 
 // hello is an add-on's first line.
 type hello struct {
@@ -50,6 +47,7 @@ type question struct {
 	ID      string `json:"id,omitempty"`
 	CutOff  bool   `json:"cutoff,omitempty"`
 	Way     string `json:"way,omitempty"`
+	Early   bool   `json:"early,omitempty"`
 	By      string `json:"by,omitempty"`
 	Kind    string `json:"kind,omitempty"` // of what went wrong
 	Why     string `json:"why,omitempty"`
@@ -173,6 +171,8 @@ type saidStream struct {
 	Length  float64           `json:"length,omitempty"` // seconds
 	Headers map[string]string `json:"headers,omitempty"`
 	Cookies string            `json:"cookies,omitempty"`
+	Excerpt bool              `json:"excerpt,omitempty"`
+	Quiet   bool              `json:"quiet,omitempty"`
 }
 
 // song has no source in it: a program speaks for itself only.
@@ -202,7 +202,7 @@ func (s *songs) UnmarshalJSON(text []byte) error {
 	} else if first != json.Delim('[') {
 		return errors.New("not a list of songs")
 	}
-	for *s = nil; from.More() && len(*s) <= songsMax; {
+	for *s = nil; from.More() && len(*s) <= SongsMax; {
 		var one song
 		if err := from.Decode(&one); err != nil {
 			return err
@@ -229,13 +229,16 @@ func seconds(s float64) time.Duration {
 	return time.Duration(math.Round(s * float64(time.Second)))
 }
 
+// SongsMax is how many songs an add-on may give at once. The first Afloat took
+// 10,000, so an add-on is told (AFLOAT_SONGS).
+const SongsMax = 50000
+
 const (
-	most     = 4 << 20 // bytes of one line
-	songsMax = 10000
-	piece    = 500 // songs in one line
+	most  = 4 << 20 // bytes of one line
+	piece = 500     // songs in one line
 	// An account has likes, lists and what is put together for it, each with
 	// so many songs at most.
-	accountMax = 4 * songsMax
+	accountMax = 4 * SongsMax
 )
 
 // kinds are the words for what went wrong. Any other says nothing more.

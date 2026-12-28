@@ -34,7 +34,9 @@ public:
 
 private:
     static constexpr int threads = 20;
-    world::Program program_;
+    world::Program program_, column_;
+    world::Sheet runs_; // where the threads run, for each column of pixels from left_ on
+    float left_ = 0;
     GLuint points_ = 0, columns_ = 0, threads_ = 0, memory_ = 0;
     State s_;
     std::vector<float> loud_;
@@ -45,6 +47,9 @@ private:
     float phase_ = 0;                                  // the cover's own bend
     std::array<float, 3> heardInk_{}, otherInk_{}, waitInk_{};
 
+    bool shows() const { return s_.deep <= .99f && columns_ && threads_ && memory_; }
+    void tell(world::Program &);
+    void run();
     void lay(Crest &);
     void remember();
 };

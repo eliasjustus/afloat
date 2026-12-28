@@ -27,11 +27,9 @@ type Fake struct {
 	mu         sync.Mutex
 	gate       chan struct{}
 	seekGate   chan struct{}
-	stall      chan struct{}          // non-nil while stalled; closed to end the stall
-	OpenErr    error                  // the next open that is released fails with it
-	OpenCheck  func(loc string) error // when set, every open that is released fails with what it returns
-	Err        error                  // StreamErr
-	Lost       error                  // OutputErr
+	stall      chan struct{} // non-nil while stalled; closed to end the stall
+	OpenErr    error         // the next open that is released fails with it
+	Err        error         // StreamErr
 	gen        uint64
 	playGen    uint64 // the generation of the stream playing
 	playing    bool
@@ -40,8 +38,6 @@ type Fake struct {
 	heardLate  int  // stalled reads that reached the speaker when released
 	Unpaused   int  // starts that began playing, not paused
 	drained    bool
-	eq         [10]float64
-	even       bool
 	pos, dur   time.Duration
 	clk        *clock.Fake
 	polls      int           // PositionAndDuration calls
@@ -63,15 +59,12 @@ type Fake struct {
 	muted      bool           // a cancelled seek left the source muted, as the backend does
 	cancelGate chan struct{}
 
-	// Generation publications in call order, guarded by mu.
-	generationCalls []GenerationCall
-	lookaheadCalls  []string // next-page publications in call order
+	lookaheadCalls []string // next-page publications in call order
 
 	// Preparation: preparations block on prepGate as opens do on gate.
 	prepGate   chan struct{}
-	prepLinger chan struct{}          // see SetPrepLinger
-	PrepErr    error                  // the next preparation that is released fails with it
-	PrepCheck  func(loc string) error // when set, every preparation released fails with what it returns
+	prepLinger chan struct{} // see SetPrepLinger
+	PrepErr    error         // the next preparation that is released fails with it
 	preloadGen uint64
 	next       *fakeNext // the armed preparation
 	Prepared   []string  // every location whose preparation began, in order
@@ -119,32 +112,15 @@ func (f *Fake) stalled() {
 	}
 }
 
-// GenerationCall records a caller's choice to cut the output or let it drain.
-type GenerationCall struct {
-	Gen     uint64
-	Advance bool
-}
-
 func (f *Fake) SetGeneration(g uint64) {
 	f.mu.Lock()
 	f.gen = g
-	f.generationCalls = append(f.generationCalls, GenerationCall{Gen: g})
 	f.mu.Unlock()
 }
 
-func (f *Fake) AdvanceGeneration(g uint64) {
-	f.mu.Lock()
-	f.gen = g
-	f.generationCalls = append(f.generationCalls, GenerationCall{Gen: g, Advance: true})
-	f.mu.Unlock()
-}
+func (f *Fake) AdvanceGeneration(g uint64) { f.SetGeneration(g) }
 
-// GenerationCalls returns the generation publications in call order.
-func (f *Fake) GenerationCalls() []GenerationCall {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return append([]GenerationCall(nil), f.generationCalls...)
-}
+func (f *Fake) Poise(string, time.Duration, ...string) {}
 
 func (f *Fake) LookAhead(page string) {
 	f.mu.Lock()
@@ -173,11 +149,6 @@ func (f *Fake) Play(ctx context.Context, loc string, d, offset time.Duration, g 
 	f.active--
 	if ended {
 		return ctx.Err()
-	}
-	if f.OpenCheck != nil {
-		if err := f.OpenCheck(loc); err != nil {
-			return err
-		}
 	}
 	if err := f.OpenErr; err != nil {
 		f.OpenErr = nil
@@ -321,12 +292,17 @@ func (f *Fake) PositionAndDuration() (time.Duration, time.Duration) {
 }
 
 func (f *Fake) StreamErr() error    { f.mu.Lock(); defer f.mu.Unlock(); return f.Err }
-func (f *Fake) OutputErr() error    { f.mu.Lock(); defer f.mu.Unlock(); return f.Lost }
+func (f *Fake) OutputErr() error    { return nil }
 func (f *Fake) SetVolume(v float64) { f.mu.Lock(); f.volume = v; f.mu.Unlock() }
 func (f *Fake) Volume() float64     { f.mu.Lock(); defer f.mu.Unlock(); return f.volume }
 
-func (f *Fake) SetEQBand(band int, db float64) { f.mu.Lock(); f.eq[band] = db; f.mu.Unlock() }
-func (f *Fake) SetEven(on bool)                { f.mu.Lock(); f.even = on; f.mu.Unlock() }
+func (f *Fake) SetEQBand(band int, _ float64) {
+	if band < 0 || band >= 10 {
+		panic("invalid EQ band")
+	}
+}
+
+func (f *Fake) SetEven(bool) {}
 
 func (f *Fake) Peaks(context.Context, string, time.Duration, int) ([]float32, error) {
 	return nil, errors.New("the stand-in has no sound")
@@ -458,11 +434,6 @@ func (f *Fake) Preload(ctx context.Context, loc string, d time.Duration, g uint6
 	f.prepActive--
 	if ended {
 		return ctx.Err()
-	}
-	if f.PrepCheck != nil {
-		if err := f.PrepCheck(loc); err != nil {
-			return err
-		}
 	}
 	if err := f.PrepErr; err != nil {
 		f.PrepErr = nil

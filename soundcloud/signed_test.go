@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"afloat/library"
+	"afloat/signin"
 )
 
 // account answers as site does, but only to who shows the value good, and
@@ -262,5 +263,29 @@ func streamWithoutTheSignIn(t *testing.T) {
 		if len(shown) > 4 || time.Since(start) > signInWait+time.Second {
 			t.Errorf("%s: %q in %v", name, shown, time.Since(start))
 		}
+	}
+}
+
+// Without a connection the sign-in can't be renewed. That is no refusal of it.
+func TestSignInCantBeRenewedNow(t *testing.T) {
+	c, _ := account(t, "invented-new", mine())
+	c.Access = func(context.Context, string) (string, error) { return "", signin.ErrRenewal }
+	if _, _, err := c.Library(t.Context(), 7, true, nil, nil); errors.Is(err, ErrSignIn) || !Passing(err) {
+		t.Errorf("%v", err)
+	}
+}
+
+// Where none of the lists that SoundCloud put together can be read, they aren't gone.
+func TestNoMixCouldBeRead(t *testing.T) {
+	answers := mine()
+	for k := range answers {
+		if strings.HasPrefix(k, "/system-playlists/") {
+			answers[k] = `{"kind":"system-playlist"}`
+		}
+	}
+	c, _ := account(t, "invented-new", answers)
+	parts, _, err := c.Library(t.Context(), 7, true, nil, nil)
+	if err == nil || slices.ContainsFunc(parts, func(p library.Part) bool { return p.Name == "together" }) {
+		t.Errorf("given as if there were none: %+v, %v", parts, err)
 	}
 }

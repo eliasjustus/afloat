@@ -94,11 +94,13 @@ type sound struct {
 	loads  []load
 	plan   *engine.Plan
 	ahead  string
+	poised []string
 	pos    time.Duration
 	length time.Duration
 	sw     *engine.Event // a switch made and not told yet
 	paused bool
 	closed bool
+	still  time.Duration
 	loaded func(gen uint64)
 }
 
@@ -125,6 +127,9 @@ func (s *sound) Prepare(p *engine.Plan) (engine.Event, bool) {
 	return engine.Event{}, false
 }
 func (s *sound) LookAhead(_ uint64, page string) bool { s.ahead = page; return true }
+func (s *sound) Poise(src engine.Source, near ...string) {
+	s.poised = append(append(s.poised, src.Location), near...)
+}
 func (s *sound) TakeSwitch(uint64) (engine.Event, bool) {
 	if s.sw == nil {
 		return engine.Event{}, false
@@ -141,7 +146,7 @@ func (s *sound) SeekTo(_ uint64, to time.Duration) bool {
 	s.pos = to
 	return true
 }
-func (s *sound) Heard() engine.Reading               { return engine.Reading{Gen: s.gen, Pos: s.pos} }
+func (s *sound) Heard() engine.Reading               { return engine.Reading{Gen: s.gen, Pos: s.pos, Still: s.still} }
 func (s *sound) Settle(time.Duration) engine.Reading { return s.Heard() }
 func (s *sound) Duration() time.Duration             { return s.length }
 func (s *sound) Stop()                               {}
@@ -331,6 +336,7 @@ func TestClassify(t *testing.T) {
 		{gone, refused}, {offline, passing}, {isLocked, locked}, {garbled, unclear}, {tooMany, limited}, {outputErr, silent}, {nil, unclear}, {noProgram, lacking},
 		{fmt.Errorf("x: %w", youtube.ErrNetwork), passing}, {&soundcloud.HTTPError{Status: 503}, passing}, {io.EOF, unclear},
 		{errors.New("yt-dlp: exit status 1: ERROR: [youtube] x: Video unavailable"), refused},
+		{errors.New("yt-dlp: exit status 1: HTTP error 429: video unavailable: try again"), limited}, {errors.New("yt-dlp: exit status 1: HTTP error 429: not a bot"), limited},
 		{errors.New("yt-dlp: <urlopen error [Errno 101] Network is unreachable>"), passing},
 		{fmt.Errorf("stream seek: %w", engine.Fail(engine.Passing, "stream: HTTP error 403")), passing}, // the address ran out
 		{engine.Fail(engine.Gone, "x"), refused}, {engine.Fail(engine.Refused, "x"), refused}, {engine.Fail(engine.Limited, "x"), limited}, {engine.Fail(engine.Locked, "x"), locked}, {engine.Fail(engine.Unclear, "x"), unclear},
@@ -353,7 +359,7 @@ func TestStartsSilentAndKeepsItsPlace(t *testing.T) {
 		}
 		r.starts()
 		r.plays(35 * time.Second)
-		_, offset, err := read(t, r.saved["queue"])
+		_, offset, err := read(t, r.saved["queue"], r.saved["place"])
 		if err != nil || offset < 65*time.Second {
 			t.Fatalf("saved at %v while it plays, %v", offset, err)
 		}
@@ -370,13 +376,67 @@ func TestStartsSilentAndKeepsItsPlace(t *testing.T) {
 }
 
 // read reads a saved queue as the next start would, without its library.
-func read(t *testing.T, raw []byte) (*library.Queue, time.Duration, error) {
+func read(t *testing.T, raw []byte, place ...[]byte) (*library.Queue, time.Duration, error) {
 	t.Helper()
 	d := state.Dirs{State: t.TempDir()}
 	if err := state.WriteAtomic(d.QueueFile(), raw); err != nil {
 		t.Fatal(err)
 	}
+	for _, raw := range place {
+		if err := state.WriteAtomic(d.PlaceFile(), raw); err != nil {
+			t.Fatal(err)
+		}
+	}
 	return d.LoadQueue(library.New())
+}
+
+// The queue can be megabytes: while a song plays only the place in it is written.
+func TestThePlaceIsKeptWithoutTheQueue(t *testing.T) {
+	in(t, 3, func(r *room) {
+		r.Play()
+		r.starts()
+		queues, places := 0, 0
+		save := r.save
+		r.save = func(part string, raw []byte) {
+			switch part {
+			case "queue":
+				queues++
+			case "place":
+				places++
+			}
+			save(part, raw)
+		}
+		r.plays(150 * time.Second)
+		if queues > 1 || places < 3 {
+			t.Fatalf("written while it plays: the queue %d times, the place %d times", queues, places)
+		}
+		if q, at, err := read(t, r.saved["queue"], r.saved["place"]); err != nil || q.Pos() != 0 || at < 115*time.Second || at > 150*time.Second {
+			t.Fatalf("after a crash: song %d at %v, %v", q.Pos(), at, err)
+		}
+		r.Next() // the place of the song before doesn't count for this one
+		r.starts()
+		r.run()
+		if q, at, err := read(t, r.saved["queue"], r.saved["place"]); err != nil || q.Pos() != 1 || at > time.Second {
+			t.Fatalf("after a step: song %d at %v, %v", q.Pos(), at, err)
+		}
+	})
+	// Nor does an earlier hearing's place count for a song that was begun again.
+	for how, again := range map[string]func(r *room){
+		"from its start": func(r *room) { r.Previous(); r.starts() },
+		"by a seek":      func(r *room) { r.Seek(0) },
+		"and stopped":    func(r *room) { r.Pause(); r.Seek(0) },
+	} {
+		in(t, 1, func(r *room) {
+			r.Play()
+			r.starts()
+			r.plays(150 * time.Second)
+			again(r)
+			r.run()
+			if _, at, err := read(t, r.saved["queue"], r.saved["place"]); err != nil || at > 2*time.Second {
+				t.Errorf("begun again %s: at %v, %v", how, at, err)
+			}
+		})
+	}
 }
 
 func TestStepsThroughTheQueue(t *testing.T) {
@@ -457,8 +517,6 @@ func TestGoesToAnotherPlaceOfTheSong(t *testing.T) {
 	}
 }
 
-// A song offered only encrypted is looked for elsewhere, once, and what is
-// found is remembered with the song.
 // A program that isn't there is named, and the songs that do without it play.
 func TestMissingProgram(t *testing.T) {
 	in(t, 2, func(r *room) {
@@ -470,18 +528,38 @@ func TestMissingProgram(t *testing.T) {
 		}
 		r.at(2, page(yt(7)), page(yt(8)), page(sc(1)))
 		r.starts()
-		if s := r.Now(); !s.Playing || s.Note != "Skipped, yt-dlp isn't installed: Song 8, Seven" && s.Note != "Skipped, yt-dlp isn't installed: Eight, Seven" {
+		if s := r.Now(); !s.Playing || s.Note != "Skipped, yt-dlp isn't installed: Eight, Seven" {
 			t.Errorf("%+v", s)
 		}
-		r.Queue.Autoplay = false
+
 		r.Next()
 		r.fails(noProgram)
 		if s := r.Now(); s.Playing || s.Waiting || s.Note != "Could not play, yt-dlp isn't installed: Seven" {
 			t.Errorf("at the end: %+v", s)
 		}
 	})
+	// It is kept up to date, and why there is none is known: that is said.
+	for trouble, says := range map[string]string{
+		"The newest yt-dlp doesn't run here: it needs Python 3.11 or newer.":      "Could not play, the newest yt-dlp doesn't run here, it needs Python 3.11 or newer: Seven",
+		"Afloat can't fetch a newer yt-dlp. Install one yourself and it is used.": "Could not play, Afloat can't fetch a newer yt-dlp: Seven",
+		"": "Could not play, yt-dlp isn't installed: Seven",
+	} {
+		in(t, 1, func(r *room) {
+			r.Library.Put(place(yt(7), "Seven"))
+			r.kit = func() source.Tool { return source.Tool{Program: "yt-dlp", Kept: true, Trouble: trouble} }
+			r.PlayAll([]library.Key{yt(7)}, 0, library.Origin{})
+			r.run()
+
+			r.fails(noProgram)
+			if s := r.Now(); s.Playing || s.Note != says {
+				t.Errorf("%q, not %q", s.Note, says)
+			}
+		})
+	}
 }
 
+// A song offered only encrypted is looked for elsewhere, once, and what is
+// found is remembered with the song.
 func TestLockedSongIsFoundElsewhere(t *testing.T) {
 	in(t, 2, func(r *room) {
 		r.out.find = func(p library.Place) ([]library.Place, error) {
@@ -803,17 +881,106 @@ func TestNextLockedSongIsFoundAhead(t *testing.T) {
 		}
 		r.Play()
 		r.starts()
-		r.Locked(page(sc(2)))
+		r.NotWhole(page(sc(2)), false)
 		r.run()
 		if r.s.plan == nil || r.s.plan.Src.Location != page(sc(3)) {
 			t.Fatalf("prepared %+v", r.s.plan)
 		}
-		r.Locked(page(sc(3)))
+		r.NotWhole(page(sc(3)), false)
 		r.run()
 		if r.s.plan == nil || r.s.plan.Src.Location != page(yt(3)) || r.s.ahead != page(yt(3)) {
 			t.Fatalf("prepared %+v, ahead %q", r.s.plan, r.s.ahead)
 		}
 	})
+}
+
+// Of a song that was whole only an excerpt is offered now. The whole one is
+// looked for elsewhere, and where there is none, only a listener who chose it
+// hears the excerpt.
+func TestOnlyAnExcerptNow(t *testing.T) {
+	short := fmt.Errorf("lookup: %w", source.ErrExcerpt)
+	for name, c := range map[string]struct {
+		found, chosen bool
+		at            int
+		loads         []string
+	}{
+		"it is elsewhere":              {true, true, 0, []string{page(sc(1)), page(yt(1))}},
+		"it is nowhere, and chosen":    {false, true, 0, []string{page(sc(1)), page(sc(1))}},
+		"it is elsewhere, and is next": {true, false, 1, []string{page(sc(1)), page(sc(2)), page(yt(1))}},
+		"it is nowhere, and is next":   {false, false, 2, []string{page(sc(1)), page(sc(2)), page(sc(3))}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			in(t, 3, func(r *room) {
+				r.out.find = func(p library.Place) ([]library.Place, error) {
+					if !c.found {
+						return nil, nil
+					}
+					return []library.Place{place(yt(1), p.Title)}, nil
+				}
+				r.Play()
+				k := sc(1)
+				if !c.chosen {
+					r.starts()
+					r.wait(time.Second)
+					r.ends(nil)
+					k = sc(2)
+				}
+				r.fails(short)
+				r.wait(2 * time.Second)
+				r.at(c.at, c.loads...)
+				if !r.Library.Place(k).Preview {
+					t.Error("it still counts as whole")
+				}
+				if r.fails(short); r.gen != 0 && r.last().at == page(k) {
+					t.Error("it is tried again and again")
+				}
+			})
+		})
+	}
+}
+
+// An artist goes by another name now: at its old address the song isn't found,
+// by its number it is.
+func TestSongOfARenamedArtist(t *testing.T) {
+	const now = "https://soundcloud.com/another/one"
+	for name, public := range map[string]bool{"renamed": true, "private": false} {
+		t.Run(name, func(t *testing.T) {
+			in(t, 2, func(r *room) {
+				r.out.ask = func(p library.Place) ([]library.Place, error) {
+					if time.Sleep(time.Second); !public {
+						return nil, fmt.Errorf("soundcloud: %w", source.Fail(source.Missing, "not there"))
+					}
+					p.Address, p.Public, p.Unsure = now, true, false
+					return []library.Place{p}, nil
+				}
+				r.Play()
+				r.fails(gone)
+				if _, named := r.Library.Name(sc(1)); named {
+					t.Error("it may be named before it is known to be public")
+				}
+				r.wait(2 * time.Second)
+				_, named := r.Library.Name(sc(1))
+				if public {
+					r.at(0, page(sc(1)), now)
+					r.starts()
+				} else {
+					r.at(1, page(sc(1)), page(sc(2)))
+				}
+				if named != public || slices.ContainsFunc(r.out.asked, func(a string) bool { return strings.HasPrefix(a, "find ") }) {
+					t.Errorf("named %v, asked %v", named, r.out.asked)
+				}
+				// It ends also where the new address leads nowhere.
+				if public {
+					r.wait(time.Second)
+					r.fails(gone)
+					r.wait(2 * time.Second)
+					if r.Queue.Pos() != 1 {
+						t.Errorf("asked %v", r.out.asked)
+					}
+				}
+			})
+		})
+	}
 }
 
 // What stays here isn't looked for outside.
@@ -879,8 +1046,8 @@ func TestBackPastFailuresReturns(t *testing.T) {
 	})
 }
 
-// Without a connection the song is tried again twice, keeps its place, and
-// starts again only when the listener says so.
+// Without a connection the song keeps its place and is tried again for ten
+// minutes. After that it starts only when the listener says so.
 func TestNoConnection(t *testing.T) {
 	in(t, 2, func(r *room) {
 		r.Play()
@@ -896,14 +1063,26 @@ func TestNoConnection(t *testing.T) {
 		if len(r.s.loads) != 3 || r.last().from != 30*time.Second {
 			t.Fatalf("%+v", r.s.loads)
 		}
-		r.fails(offline)
+		began := time.Now()
+		for r.gen != 0 && time.Since(began) < time.Hour {
+			r.fails(offline)
+			if s := r.Now(); !r.paused && (!s.Waiting || s.Note != "No connection. Trying again…") {
+				t.Fatalf("%+v", s)
+			}
+			r.wait(21 * time.Second)
+		}
+		if d := time.Since(began); d < 9*time.Minute || d > 11*time.Minute {
+			t.Fatalf("tried for %v", d)
+		}
 		if s := r.Now(); s.Waiting || s.Position != 30*time.Second || s.Note != "No connection. Play goes on from here." || r.Queue.Pos() != 0 {
 			t.Fatalf("%+v", s)
 		}
+		n := len(r.s.loads)
 		r.wait(time.Hour)
-		if len(r.s.loads) != 3 {
+		if len(r.s.loads) != n {
 			t.Fatal("started by itself")
 		}
+		r.s.loads = r.s.loads[:3] // as many as before
 		r.Play()
 		r.starts()
 		if s := r.Now(); !s.Playing || r.last().from != 30*time.Second || s.Note != "" {
@@ -922,6 +1101,60 @@ func TestNoConnection(t *testing.T) {
 		r.wait(time.Minute)
 		if len(r.s.loads) != 5 || !strings.HasPrefix(r.note, "The source asks us to wait.") {
 			t.Fatalf("%d openings, %q", len(r.s.loads), r.note)
+		}
+	})
+}
+
+// The connection comes back after some minutes: the music goes on where it was.
+func TestConnectionComesBack(t *testing.T) {
+	in(t, 2, func(r *room) {
+		r.Play()
+		r.starts()
+		r.plays(30 * time.Second)
+		r.ends(offline)
+		r.wait(4 * time.Second)
+		for range 12 {
+			r.fails(offline)
+			r.wait(21 * time.Second)
+		}
+		r.starts()
+		if s := r.Now(); !s.Playing || r.last().from != 30*time.Second || s.Note != "" || r.Queue.Pos() != 0 {
+			t.Fatalf("%+v", s)
+		}
+		// The next time it is gone counts anew.
+		r.plays(time.Minute)
+		r.ends(offline)
+		r.wait(4 * time.Second)
+		for range 20 {
+			r.fails(offline)
+			r.wait(21 * time.Second)
+		}
+		if s := r.Now(); !s.Waiting || r.paused {
+			t.Fatalf("%+v", s)
+		}
+		// A pause in the middle of it holds.
+		r.fails(offline)
+		r.Pause()
+		n := len(r.s.loads)
+		r.wait(5 * time.Minute)
+		if len(r.s.loads) != n || !r.paused {
+			t.Fatal("went on although it was paused")
+		}
+	})
+}
+
+// A computer that slept while it waited doesn't start to play once it wakes.
+func TestNoMusicAfterSleep(t *testing.T) {
+	in(t, 1, func(r *room) {
+		r.Play()
+		r.starts()
+		r.plays(30 * time.Second)
+		r.ends(offline)
+		r.try.since = r.try.since.Add(-8 * time.Hour) // its timers stand still meanwhile
+		n := len(r.s.loads)
+		r.wait(time.Minute)
+		if s := r.Now(); len(r.s.loads) != n || !r.paused || s.Note != "No connection. Play goes on from here." || s.Position != 30*time.Second {
+			t.Fatalf("%+v", s)
 		}
 	})
 }
@@ -984,6 +1217,27 @@ func TestNoSoundOutputKeepsThePlace(t *testing.T) {
 			t.Fatalf("%+v", s)
 		}
 	})
+}
+
+// Where the disk or the memory is full no song can be opened: the queue stays
+// where it is instead of running through.
+func TestFullComputerKeepsThePlace(t *testing.T) {
+	for _, says := range []string{"yt-dlp: it could not be started: no space left on device", "ffmpeg: helper: it could not be started: cannot allocate memory", "yt-dlp: exit status 255: could not create temporary directory"} {
+		in(t, 3, func(r *room) {
+			r.Play()
+			r.run()
+			r.fails(errors.New(says))
+			r.wait(time.Minute)
+			if s := r.Now(); len(r.s.loads) != 1 || r.Queue.Pos() != 0 || s.Playing || s.Waiting || s.Note != "This computer's disk or memory is full, so no song can be opened. Play goes on from here." {
+				t.Fatalf("%s: song %d, %d loads, %+v", says, r.Queue.Pos(), len(r.s.loads), s)
+			}
+			r.Play() // there is room again
+			r.starts()
+			if s := r.Now(); !s.Playing || s.Note != "" || r.Queue.Pos() != 0 {
+				t.Fatalf("%+v", s)
+			}
+		})
+	}
 }
 
 // An excerpt or a blocked song plays elsewhere if it can, an excerpt also
@@ -1293,6 +1547,83 @@ func TestLackIsSaidAtTheEnd(t *testing.T) {
 		r.wait(time.Second)
 		if s := r.Now(); s.Playing || s.Waiting || s.Note != "Skipped, yt-dlp isn't installed: Song 1. The queue has ended." {
 			t.Fatalf("%+v", s)
+		}
+	})
+}
+
+// Paused while the connection is tried again: nothing is tried any more, so
+// nothing may say that it is.
+func TestNoteAfterPause(t *testing.T) {
+	in(t, 2, func(r *room) {
+		r.Play()
+		r.starts()
+		r.plays(30 * time.Second)
+		r.ends(offline)
+		if s := r.Now(); s.Note != "No connection. Trying again…" {
+			t.Fatalf("before: %+v", s)
+		}
+		r.Pause()
+		n := len(r.s.loads)
+		r.wait(time.Hour)
+		if len(r.s.loads) != n {
+			t.Errorf("retried while paused: %v", r.s.loads[n:])
+		}
+		if s := r.Now(); s.Note == "No connection. Trying again…" {
+			t.Errorf("an hour after the pause, with nothing tried, it still says %q (playing %v, waiting %v)", s.Note, s.Playing, s.Waiting)
+		}
+	})
+}
+
+// The connection froze in the middle of a song: what was fetched has played,
+// and nothing more is heard. It is said that it waits, until it goes on.
+func TestStandsStill(t *testing.T) {
+	in(t, 2, func(r *room) {
+		r.Play()
+		r.starts()
+		r.plays(30 * time.Second)
+		is := func(when string, still time.Duration, waits bool) {
+			t.Helper()
+			r.s.still = still
+			r.Tick()
+			r.run()
+			if s := r.Now(); s.Playing == waits || s.Waiting != waits || (s.Note != "") != waits || s.Position != r.s.pos {
+				t.Errorf("%s: %+v", when, s)
+			}
+		}
+		is("it plays", 400*time.Millisecond, false)
+		is("it stands still", 4*time.Second, true)
+		is("it goes on", 0, false)
+		is("it stands still again", 4*time.Second, true)
+		if n := len(r.s.loads); n != 1 || r.paused {
+			t.Errorf("%d loads, paused %v", n, r.paused)
+		}
+		r.Pause()
+		if s := r.Now(); s.Playing || s.Waiting || s.Note != "" {
+			t.Errorf("paused: %+v", s)
+		}
+	})
+}
+
+// A song of which only an excerpt was offered once is whole again: heard so
+// where it was chosen, no list steps over it any more.
+func TestExcerptIsWholeAgain(t *testing.T) {
+	in(t, 3, func(r *room) {
+		r.out.find = func(library.Place) ([]library.Place, error) { return nil, nil }
+		again := func(d time.Duration) {
+			r.Jump(1)
+			r.run()
+			r.starts()
+			r.plays(d)
+		}
+		r.Play()
+		r.starts()
+		r.ends(nil)
+		r.fails(fmt.Errorf("lookup: %w", source.ErrExcerpt)) // song 2
+		if again(30 * time.Second); !r.Library.Place(sc(2)).Preview {
+			t.Error("an excerpt that was chosen counts as the song")
+		}
+		if again(70 * time.Second); r.Library.Place(sc(2)).Preview {
+			t.Error("the whole song still counts as an excerpt")
 		}
 	})
 }

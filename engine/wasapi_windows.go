@@ -198,6 +198,15 @@ func (d *wasapiDevice) Write(frames [][2]float32) (int, error) {
 	return n, nil
 }
 
+func (d *wasapiDevice) Behind() int {
+	var held uint32
+	var later int64 // in 100 ns
+	if d.client.Call(6, uintptr(unsafe.Pointer(&held))) != nil || d.client.Call(5, uintptr(unsafe.Pointer(&later))) != nil {
+		return -1
+	}
+	return int(held) + int(later*sampleRate/int64(time.Second/100))
+}
+
 func (d *wasapiDevice) Drop() {
 	d.mu.Lock()
 	defer d.mu.Unlock()

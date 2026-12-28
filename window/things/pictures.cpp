@@ -62,7 +62,7 @@ Pictures::Lies Pictures::find(const QString &path, bool large)
         return {};
     Kept &k = all_[path];
     k.used = now_;
-    if (k.layer[large] < 0 && !k.asked[large] && !k.failed) {
+    if (k.layer[large] < 0 && !k.asked[large] && now_ >= k.retry[large]) {
         k.asked[large] = true;
         {
             std::lock_guard g(shared_);
@@ -79,7 +79,7 @@ Pictures::Lies Pictures::find(const QString &path, bool large)
 bool Pictures::failed(const QString &path) const
 {
     const auto i = all_.constFind(path);
-    return i != all_.constEnd() && i->failed;
+    return i != all_.constEnd() && (i->retry[0] || i->retry[1]);
 }
 
 std::shared_ptr<const world::Cover> Pictures::cover(const QString &path) const
@@ -115,11 +115,13 @@ void Pictures::take()
         const auto k = all_.find(r.path);
         if (k == all_.end())
             continue;
+        const int i = r.large;
+        k->asked[i] = false;
         if (r.levels.empty()) {
-            k->failed = true;
+            k->retry[i] = now_ + 240;
             continue;
         }
-        const int i = r.large;
+        k->retry[i] = 0;
         Shelf &s = shelves_[i];
         size_t layer = 0;
         long oldest = now_;
@@ -133,7 +135,6 @@ void Pictures::take()
         if (!s.held[layer].isEmpty()) {
             const auto old = all_.find(s.held[layer]);
             old->layer[i] = -1;
-            old->asked[i] = false;
             if (r.large)
                 old->cover.reset();
             if (old->layer[!i] < 0 && !old->asked[!i])
@@ -151,8 +152,8 @@ void Pictures::take()
         for (size_t l = 0; l < r.levels.size(); ++l)
             glTexSubImage3D(GL_TEXTURE_2D_ARRAY, GLint(l), 0, 0, GLint(layer), sides[i] >> l, sides[i] >> l, 1, GL_RGBA, GL_UNSIGNED_BYTE, r.levels[l].data());
     }
-    if (all_.size() > 4000) // those that never came
-        all_.removeIf([this](const QHash<QString, Kept>::iterator &k) { return k->layer[0] < 0 && k->layer[1] < 0 && (k->failed || !k->asked[0]) && !k->asked[1] && k->used < now_ - 1000; });
+    if (now_ % 240 == 0 || all_.size() > 4000) // those that never came
+        all_.removeIf([this](const QHash<QString, Kept>::iterator &k) { return k->layer[0] < 0 && k->layer[1] < 0 && !k->asked[0] && !k->asked[1] && k->used < now_ - 1000; });
 }
 
 void Pictures::work()
@@ -235,6 +236,10 @@ Pictures::Read Pictures::read(const Job &j)
 
     int at = want;
     for (int l = 0; l < levels[j.large]; ++l) {
+        if (l + 1 == levels[j.large]) {
+            r.levels.push_back(std::move(px));
+            break;
+        }
         r.levels.push_back(px);
         const int half = at / 2;
         std::vector<uint32_t> q(size_t(half) * half);

@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <cmath>
 
-using world::Box;
 using world::ramp;
 
 namespace {
@@ -102,8 +101,7 @@ QString Scene::goesTo() const
             to << called(inWords(o));
     if (to.isEmpty())
         return player_.sources().empty() ? "" : "What you search for stays on this computer.";
-    const QString last = to.takeLast();
-    return "What you search for goes to " + (to.isEmpty() ? last : to.join(", ") + " and " + last) + ".";
+    return "What you search for goes to " + joined(to) + ".";
 }
 
 bool Scene::lacks() const
@@ -133,7 +131,7 @@ QString Scene::toAdd() const
     if (!lost.isEmpty())
         notes << "This Afloat doesn't know where " + lost.join(" and ") + " can be fetched. A file of one can be added under Another source.";
     if (!names.isEmpty())
-        notes << "Add " + names.join(" and ") + " for songs from there. " + (names.size() > 1 ? "They are" : "It is") + " fetched from " + from.join(" and ") + ", and what you search for then goes there too." + (page && page->id == cloud ? " You don't need an account." : "");
+        notes << "Add " + names.join(" and ") + " for songs from there. " + (names.size() > 1 ? "They are" : "It is") + " fetched from " + from.join(" and ") + ", and what you search for then goes there too." + (page && (page->id == cloud || page->id == QLatin1String("youtube")) ? " You don't need an account." : "");
     return notes.join(' ');
 }
 
@@ -338,18 +336,13 @@ void Scene::openSource(const QString &id)
         return;
     if (o && o->missing && streams()) // what that means stands beside it
         return player_.addSource(id);
-    if (o && (o->missing || o->addOn.damaged)) {
-        if (place_ == Place::Source && which_ != id)
+    if ((o && (o->missing || o->addOn.damaged)) || (id != own && id != cloud && id != home)) {
+        if (place_ == Place::Source && which_ != id) // from one page to the next
             offered_ = -1, leaves_ = false, opened_ = turned_ = time_;
         which_ = id;
         return go(Place::Source);
     }
-    if (id != own && id != cloud && id != home) {
-        if (place_ == Place::Source && which_ != id) // from one page to the next
-            offered_ = -1, leaves_ = false, opened_ = turned_ = time_;
-        which_ = id;
-    }
-    go(id == own ? Place::Folder : id == home ? Place::Server : id == cloud ? Place::Who : Place::Source);
+    go(id == own ? Place::Folder : id == home ? Place::Server : Place::Who);
 }
 
 void Scene::sourcesChanged(const std::vector<Player::Source> &was)
@@ -391,8 +384,7 @@ bool Scene::starts(float w, float h) const
 {
     if (!turn_.key.isEmpty() || place_ != Place::Sources || player_.sources().empty())
         return false;
-    const Layout l = layoutOf(w, h, true);
-    return l.art.h >= 130 * l.s && (l.beside ? l.title.x - l.art.x : l.title.w) >= 230 * l.s;
+    return roomy(w, h);
 }
 
 bool Scene::streams() const

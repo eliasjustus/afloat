@@ -13,9 +13,11 @@
 package programs
 
 import (
+	"crypto/rand"
 	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -88,6 +90,75 @@ func (f Folder) At(link string) string {
 		return ""
 	}
 	return v
+}
+
+// CanQueue says whether v is newer than the current version and any
+// runnable one waiting. Check again under the lock after a download.
+func (f Folder) CanQueue(v string) bool {
+	now, next := f.At(Now), f.At(Next)
+	return (now == "" || version.Newer(v, now)) && (!f.Runs(next) || version.Newer(v, next))
+}
+
+// A window that takes a long time lets other starts through. Its result
+// matters only until another start, even of the same version.
+const waiting = ".afloat-waiting"
+
+var waitMark = regexp.MustCompile(`^start-[A-Z2-7]{26,}$`)
+
+// HasWaiter says a slow start may still act on its result. A click
+// without the folder lock cannot supersede it.
+func (f Folder) HasWaiter() bool {
+	_, err := os.Lstat(filepath.Join(string(f), waiting))
+	return !errors.Is(err, os.ErrNotExist)
+}
+
+// Starting supersedes a slow window. The folder is locked. The mark
+// has its own directory so a read-only parent needn't prevent a new start.
+func (f Folder) Starting() error {
+	dir := filepath.Join(string(f), waiting)
+	info, err := os.Lstat(dir)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return nil
+	case err != nil:
+		return err
+	case !info.IsDir():
+		return nil
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if entry.IsDir() && waitMark.MatchString(entry.Name()) {
+			if err := os.Remove(filepath.Join(dir, entry.Name())); err != nil {
+				return err
+			}
+		}
+	}
+	os.Remove(dir) // only if empty and the parent lets it go
+	return nil
+}
+
+// Waiting marks a slow start before giving up the lock. Once locked again,
+// the returned function clears the mark if it is still this start's.
+func (f Folder) Waiting() func() bool {
+	dir := filepath.Join(string(f), waiting)
+	path := filepath.Join(dir, "start-"+rand.Text())
+	err := os.Mkdir(dir, 0o700)
+	if err == nil {
+		err = os.Mkdir(path, 0o700)
+	}
+	return func() bool {
+		if err != nil {
+			return false
+		}
+		if current, err := os.Lstat(path); err != nil || !current.IsDir() {
+			return false
+		}
+		f.Starting()
+		return true
+	}
 }
 
 // Point has a link lead to v, or takes it away for "".

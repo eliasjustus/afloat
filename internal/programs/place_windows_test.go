@@ -45,10 +45,25 @@ func TestAStarterIsAlwaysThere(t *testing.T) {
 				time.Sleep(200 * time.Millisecond)
 			}
 			var gone atomic.Int32
+			scanned := false
+			if c.scanned {
+				was := step
+				defer func() { step = was }()
+				// Take the scanner's handle after the file reaches disk and before the rename.
+				step = func() {
+					name, _ := windows.UTF16PtrFromString(starter + fresh)
+					h, err := windows.CreateFile(name, windows.GENERIC_READ, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, 0, 0)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					scanned = true
+					time.AfterFunc(time.Second, func() { windows.CloseHandle(h) })
+				}
+			}
 			stop, over := make(chan bool), make(chan bool)
 			go func() {
 				defer close(over)
-				held := false
 				for {
 					select {
 					case <-stop:
@@ -57,13 +72,6 @@ func TestAStarterIsAlwaysThere(t *testing.T) {
 					}
 					if _, err := os.Lstat(starter); os.IsNotExist(err) {
 						gone.Add(1)
-					}
-					if c.scanned && !held { // as a virus scanner does: nobody else may take it away meanwhile
-						name, _ := windows.UTF16PtrFromString(starter + fresh)
-						if h, err := windows.CreateFile(name, windows.GENERIC_READ, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, 0, 0); err == nil {
-							held = true
-							time.AfterFunc(time.Second, func() { windows.CloseHandle(h) })
-						}
 					}
 				}
 			}()
@@ -76,7 +84,9 @@ func TestAStarterIsAlwaysThere(t *testing.T) {
 			if err != nil || gone.Load() != 0 || !bytes.Equal(is, c.becomes) || took > c.most {
 				t.Errorf("%v after %v; %d times none was there; %d bytes", err, took, gone.Load(), len(is))
 			}
-			time.Sleep(1200 * time.Millisecond) // the scanner has let go
+			if c.scanned && (!scanned || took < time.Second) {
+				t.Error("the scanner never held up the rename")
+			}
 			if all, _ := os.ReadDir(filepath.Dir(starter)); len(all) != 1 && !c.scanned {
 				t.Errorf("left %v", all)
 			}

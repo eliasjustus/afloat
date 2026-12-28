@@ -44,6 +44,8 @@ const (
 	// process not get to run.
 	passFrames   = 2 * outputChunk
 	deviceFrames = 4 * passFrames
+	// usuallyBehind is for a device that can't say how far behind it is.
+	usuallyBehind = deviceFrames + 2*passFrames
 )
 
 // device is an open sound device (alsa.go; a seam for tests).
@@ -54,6 +56,10 @@ type device interface {
 	// Write gives the device frames, as many as it has room for, and never
 	// waits.
 	Write(frames [][2]float32) (int, error)
+	// Behind is how many frames are to be heard before what it is given
+	// next, those on their way to the loudspeaker too: with headphones over
+	// the air that is a quarter of a second. Less than 0 where it can't say.
+	Behind() int
 	// Drop silences what the device holds.
 	Drop()
 	Close()
@@ -86,7 +92,8 @@ type audioOutput struct {
 	mu  sync.Mutex
 	src streamer // what plays; guarded by mu
 
-	gen atomic.Uint64
+	gen   atomic.Uint64
+	heard atomic.Int64 // when the last frame that was read is heard; 0: not known
 
 	devMu   sync.Mutex
 	wake    *sync.Cond // on devMu
@@ -324,6 +331,11 @@ func (o *audioOutput) give(dev device, g uint64) (done bool, _ error) {
 	}
 	n, err := dev.Write(o.left)
 	o.left = o.left[n:]
+	if behind := dev.Behind(); behind < 0 {
+		o.heard.Store(0)
+	} else if err == nil {
+		o.heard.Store(time.Now().UnixNano() + int64(behind+len(o.left))*int64(time.Second)/sampleRate)
+	}
 	if o.since += n; o.since >= sampleRate {
 		o.lostAt = time.Time{}
 	}
@@ -356,6 +368,15 @@ func (o *audioOutput) read(g uint64) bool {
 		o.frames[i] = [2]float32{float32(max(-1, min(s[0], 1))), float32(max(-1, min(s[1], 1)))}
 	}
 	return true
+}
+
+// behind is how many frames were read and are not heard yet.
+func (o *audioOutput) behind() int64 {
+	at := o.heard.Load()
+	if at == 0 {
+		return usuallyBehind
+	}
+	return max(0, min(at-time.Now().UnixNano(), int64(time.Second))) * sampleRate / int64(time.Second)
 }
 
 func (o *audioOutput) held() bool { return o.hold != nil && o.hold.Load() }

@@ -315,7 +315,7 @@ func (p *Program) source() Source {
 			}
 		case "stream":
 			s.Stream = func(ctx context.Context, w Want) (Stream, error) {
-				a, err := p.ask(ctx, question{Ask: can, Address: w.Address, CutOff: w.CutOff, Way: w.Way})
+				a, err := p.ask(ctx, question{Ask: can, Address: w.Address, CutOff: w.CutOff, Way: w.Way, Early: w.Early})
 				if err != nil {
 					return Stream{By: a.By}, err
 				}
@@ -596,12 +596,12 @@ func (p *Program) stream(a answer) (Stream, error) {
 		return s, Fail(Unclear, p.said.ID+": not an address of a stream")
 	}
 	s.URL, s.Plain, s.HLS, s.Length = a.Stream.URL, plain, a.Stream.HLS, seconds(a.Stream.Length)
-	s.Headers, s.Cookies = a.Stream.Headers, a.Stream.Cookies
+	s.Headers, s.Cookies, s.Excerpt, s.Quiet = a.Stream.Headers, a.Stream.Cookies, a.Stream.Excerpt, a.Stream.Quiet
 	return s, nil
 }
 
 func (p *Program) places(a answer) (out []library.Place, err error) {
-	most := songsMax
+	most := SongsMax
 	if a.Parts != nil {
 		most = accountMax
 	}
@@ -639,7 +639,7 @@ func free(host string) bool {
 
 // fits says that h is who may answer here.
 func (p *Program) fits(h hello) bool {
-	if h.Afloat != contract || p.said.ID != "" && h.ID != p.said.ID {
+	if h.Afloat != Line || p.said.ID != "" && h.ID != p.said.ID {
 		return false
 	}
 	if p.Known != nil {
@@ -971,7 +971,7 @@ func (r *run) write() {
 // limit is how many bytes one answer may have in all its lines.
 func (p *Program) limit() int {
 	if p.Known != nil {
-		return 32 * most
+		return 64 * most
 	}
 	return 8 * most
 }

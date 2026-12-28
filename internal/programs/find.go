@@ -31,6 +31,11 @@ func find(own, name string) (string, error) {
 			return p, nil
 		}
 	}
+	return LookAbs(name)
+}
+
+// LookAbs finds name on PATH as an absolute path.
+func LookAbs(name string) (string, error) {
 	p, err := exec.LookPath(name)
 	if err != nil {
 		return "", err

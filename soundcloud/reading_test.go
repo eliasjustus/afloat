@@ -191,10 +191,13 @@ func TestWhyNoClientID(t *testing.T) {
 		if r.URL.Path == "/" {
 			return idResponse(200, `<script src="https://a-v2.sndcdn.com/a.js"></script><script src="https://a-v2.sndcdn.com/b.js"></script>`)
 		}
+		if r.URL.Path == "/b.js" {
+			return idResponse(404, "")
+		}
 		return idResponse(403, "")
 	})
 	var h *HTTPError
-	if _, err := c.id(t.Context(), ""); !errors.As(err, &h) || h.Status != 403 {
+	if _, err := c.id(t.Context()); !errors.As(err, &h) || h.Status != 403 {
 		t.Fatalf("%v", err)
 	}
 }

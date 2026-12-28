@@ -3,6 +3,7 @@
 #include "ink.h"
 #include "pictures.h"
 #include <cmath>
+#include <deque>
 #include <map>
 #include <vector>
 
@@ -18,6 +19,7 @@ struct Want {
     float x = 0, y = 0, w = 0, h = 0; // left, middle, width and height, in the river's pixels
     float deep = 0, show = 1;         // 0 on top, 1 at the ground
     float r = .95f, g = .955f, b = .965f;
+    bool drifts = false; // this movement alone needs no extra frames
     bool lit = false;    // under the hand: it comes up and grows a little
     float swell = .07f;  // this much
     float quick = 14;    // how fast it follows; over 100 at once
@@ -30,6 +32,7 @@ struct Want {
     float shine = 1;     // of a picture: how bright it is
     float edge = 0;      // more than 0: a picture larger than this many pixels is drawn from its large copy
 };
+using Wants = std::deque<Want>; // one that is there stays where it is when more come: whoever arranges them holds on to some
 
 struct Thing : Want {
     float X = 0, Y = 0, S = 0; // where it is: left, middle, height
@@ -50,7 +53,7 @@ public:
 
     // near: about how large a usual thing is, by which small ways are measured (a pixel of a usual window).
     // unit: how large a pixel of a usual window is here, by which what lies deep is blurred.
-    void advance(double dt, const std::vector<Want> &, const world::River &, float near, float unit = 1);
+    void advance(double dt, const Wants &, const world::River &, float near, float unit = 1);
     // A new one begins here, and not where it is wanted first.
     struct From { float left = 0, middle = 0, height = 0, deep = 1, show = 0; };
     void start(int64_t id, const From &);
@@ -59,11 +62,11 @@ public:
 
     const std::map<int64_t, Thing> &all() const { return all_; }
     bool moves() const; // something is on its way that an eye follows
-    void shift(float dx, float dy); // the view was laid elsewhere in the river
     void settle(); // all is where it is wanted
 
 private:
-    world::Program program_;
+    world::Program program_, told_; // the second for coarse water, made when it is first needed
+    bool toldFails_ = false;
     GLuint points_ = 0, buffer_ = 0;
     std::map<int64_t, Thing> all_;
     std::vector<float> rows_;

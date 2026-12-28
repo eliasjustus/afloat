@@ -1,5 +1,4 @@
 #include "window.h"
-#include "kept.h"
 #include "names.h"
 #include <QAccessible>
 #include <QClipboard>
@@ -16,9 +15,11 @@
 #include <QProcess>
 #include <QUrl>
 #include <QScreen>
+#include <QTouchEvent>
 #include <QWheelEvent>
 #include <cmath>
 #include <cstdio>
+#include <tuple>
 #include <utility>
 
 Window::Window(Player &player) : scene(player), player_(player)
@@ -31,6 +32,8 @@ Window::Window(Player &player) : scene(player), player_(player)
     next_.setTimerType(Qt::PreciseTimer);
     connect(&next_, &QTimer::timeout, this, &QWindow::requestUpdate); // which comes once the window is seen
     connect(&scene, &Scene::woke, this, &Window::stir);
+    connect(&scene, &Scene::spoken, this, [this](const QString &what) { speaks(*this, what); });
+#ifndef INVENTED
     // A downloaded Afloat lies in a folder for its version, and the starter beside that.
 #ifdef _WIN32
     const QString starter = "/Afloat.exe";
@@ -39,12 +42,37 @@ Window::Window(Player &player) : scene(player), player_(player)
 #endif
     scene.starter = [starter](const QString &does) { return QProcess::startDetached(QFileInfo(QCoreApplication::applicationDirPath()).path() + starter, {does}); };
     up_ = qEnvironmentVariable("AFLOAT_UP"); // the starter waits for that file, see cmd/starter
+#endif
     connect(&player, &Player::opened, this, [this] { answered_ = true; });
     connect(&player, &Player::wantedInFront, this, &Window::come);
+    connect(&player, &Player::putAway, this, [this] {
+        answer_.stop();
+        leaving_ = false;
+        away_ = true;
+        scene.ends();
+        // The player can answer before the first frame, or both answers
+        // can arrive between frames. The starter needs proof of both.
+        if (pictures_ || up_.isEmpty())
+            putAway();
+    });
+    connect(&player, &Player::stays, this, [this] {
+        answer_.stop();
+        leaving_ = false;
+        if (away_)
+            showPlayer();
+    });
+    connect(&player, &Player::closed, this, [this] {
+        if (leaving_ || away_)
+            QCoreApplication::exit();
+    });
+    answer_.setSingleShot(true);
+    connect(&answer_, &QTimer::timeout, this, [] { QCoreApplication::exit(); });
 }
 
 Window::~Window()
 {
+    if (keep_.isActive())
+        save();
     if (begun_ && gl_.makeCurrent(this)) {
         scene.close();
         gl_.doneCurrent();
@@ -53,7 +81,7 @@ Window::~Window()
 
 void Window::remember(const QString &path)
 {
-    const Kept k = Kept::read(path);
+    const Kept k = path.isEmpty() ? Kept{} : Kept::read(path);
     QSize size(k.w, k.h);
     if (const QScreen *s = screen(); s && !QFile::exists(path)) // the first time it leaves room for its frame and a panel
         size = size.boundedTo({s->availableSize().width() * 24 / 25, s->availableSize().height() * 7 / 8}).expandedTo(minimumSize());
@@ -69,22 +97,27 @@ void Window::remember(const QString &path)
     scene.remember(QFileInfo(path).absolutePath());
     keep_.setSingleShot(true);
     keep_.setInterval(700); // a hand that is still pulling at the edge
-    connect(&keep_, &QTimer::timeout, this, [this, last = k]() mutable {
-        Kept k{last.w, last.h, scene.bends, scene.calm, int(scene.hand), scene.still, scene.light};
-        if (!(windowStates() & (Qt::WindowFullScreen | Qt::WindowMaximized))) {
-            k.w = width();
-            k.h = height();
-        }
-        if (!(k == last) && k.write(kept_))
-            last = k;
-    });
+    saved_ = k;
+    connect(&keep_, &QTimer::timeout, this, &Window::save);
     connect(&scene, &Scene::chosen, &keep_, qOverload<>(&QTimer::start));
+}
+
+void Window::save()
+{
+    Kept k{saved_.w, saved_.h, scene.bends, scene.calm, int(scene.hand), scene.still, scene.light};
+    if (!(windowStates() & (Qt::WindowFullScreen | Qt::WindowMaximized))) {
+        k.w = width();
+        k.h = height();
+    }
+    if (!(k == saved_) && k.write(kept_))
+        saved_ = k;
 }
 
 void Window::measure()
 {
     w_ = std::max(1, int(std::lround(width() * devicePixelRatio())));
     h_ = std::max(1, int(std::lround(height() * devicePixelRatio())));
+    scene.scale = float(devicePixelRatio());
 }
 
 bool Window::begin()
@@ -120,7 +153,7 @@ void Window::ease()
 
 void Window::stir()
 {
-    if (begun_ && !next_.isActive())
+    if (!away_ && begun_ && !next_.isActive())
         next_.start(0);
 }
 
@@ -164,18 +197,59 @@ void Window::turn()
         if (++pictures_ == 90)
             world::Program::keep();
         drew();
-        if (!up_.isEmpty() && answered_) { // it is there, with the player behind it
-            QFile sign(std::exchange(up_, {}));
-            if (!sign.open(QIODevice::WriteOnly))
-                std::fputs("Whoever started the window can't be told that it is there.\n", stderr);
-        }
+        if (away_)
+            return putAway();
+        started();
         letGo(); // whatever led to another page
         tell();
     }
     next_.start(std::max(0, int((due_ - now()) * 1000)));
 }
 
+void Window::started()
+{
+    if (up_.isEmpty() || !answered_ || !pictures_)
+        return;
+    QFile sign(std::exchange(up_, {}));
+    if (!sign.open(QIODevice::WriteOnly))
+        std::fputs("Whoever started the window can't be told that it is there.\n", stderr);
+}
+
+void Window::putAway()
+{
+    started();
+    if (begun_)
+        gl_.doneCurrent();
+    hide();
+}
+
 void Window::point(QPointF at) { scene.point(float(at.x() * devicePixelRatio()), float(at.y() * devicePixelRatio())); }
+
+// One finger is followed. Without this it would be taken for a pointer whose button is down from the start.
+void Window::touch(const QTouchEvent &e)
+{
+    using Finger = Scene::Finger;
+    if (!gl_.makeCurrent(this))
+        return;
+    const float d = float(devicePixelRatio());
+    const auto tell = [&](Finger what, QPointF at) { scene.finger(what, float(at.x()) * d, float(at.y()) * d, double(e.timestamp()) * 1e-3); };
+    if (e.type() == QEvent::TouchCancel) {
+        tell(Finger::Lost, {});
+        finger_ = -1;
+    } else
+        for (const QEventPoint &p : e.points()) {
+            if (p.state() == QEventPoint::Pressed && finger_ < 0) {
+                finger_ = p.id();
+                tell(Finger::Comes, p.position());
+            } else if (p.id() == finger_ && p.state() == QEventPoint::Updated)
+                tell(Finger::Moves, p.position());
+            else if (p.id() == finger_ && p.state() == QEventPoint::Released) {
+                finger_ = -1;
+                tell(Finger::Goes, p.position());
+            }
+        }
+    letGo();
+}
 
 void Window::act(const Scene::Spot &s)
 {
@@ -193,6 +267,12 @@ QRect Window::lies(const world::Box &b) const
 bool Window::event(QEvent *e)
 {
     switch (e->type()) {
+#ifndef INVENTED
+    case QEvent::Close:
+        e->ignore(); // the player decides whether to end, dismiss this window or keep it in the tray
+        leave(false);
+        return true;
+#endif
     case QEvent::UpdateRequest:
         turn();
         return true;
@@ -210,9 +290,9 @@ bool Window::event(QEvent *e)
 #endif
         if (!kept_.isEmpty())
             keep_.start();
-        if (const int w = w_, h = h_; begun_) {
+        if (const auto was = std::tuple(w_, h_, scene.scale); begun_) {
             measure();
-            if ((w != w_ || h != h_) && gl_.makeCurrent(this))
+            if (was != std::tuple(w_, h_, scene.scale) && gl_.makeCurrent(this))
                 scene.resize(w_, h_);
             stir();
         }
@@ -241,24 +321,30 @@ bool Window::event(QEvent *e)
     default:
         break;
     }
-    if (!begun_)
+    // Closing and quitting also work before the graphics card is ready.
+    if (!begun_ && e->type() != QEvent::KeyPress)
         return QWindow::event(e);
     // What is done may reach the card.
     switch (e->type()) {
     case QEvent::KeyPress: {
         auto *k = static_cast<QKeyEvent *>(e);
         const auto held = k->modifiers() & (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier);
+        const bool ctrl = held == Qt::ControlModifier;
+        const bool quit = ctrl && k->key() == Qt::Key_Q;
+        const bool copy = ctrl && k->key() == Qt::Key_C;
+        if (quit || k->matches(QKeySequence::Close) || (ctrl && k->key() == Qt::Key_W) || (copy && !scene.types() && !scene.noteTakes())) {
+            leave(quit);
+            return true;
+        }
+        if (!begun_)
+            return QWindow::event(e);
         gl_.makeCurrent(this);
         if (k->matches(QKeySequence::Paste))
             scene.write(QGuiApplication::clipboard()->text());
-        else if (k->matches(QKeySequence::Quit) || k->matches(QKeySequence::Close))
-            close();
         else if (k->key() == Qt::Key_F11)
             setWindowStates(windowStates() ^ Qt::WindowFullScreen);
         else if (scene.shortcut(k->key(), k->modifiers()))
             k->accept();
-        else if (held == Qt::ControlModifier && k->key() == Qt::Key_C && !scene.types() && !scene.noteTakes())
-            close();
         else if (held == Qt::NoModifier || held == (Qt::ControlModifier | Qt::AltModifier)) // the last one is AltGr on some systems
             k->setAccepted(scene.key(k->key(), k->text(), k->isAutoRepeat()));
         else
@@ -306,6 +392,13 @@ bool Window::event(QEvent *e)
         if (static_cast<QMouseEvent *>(e)->button() == Qt::LeftButton)
             scene.release();
         return true;
+    case QEvent::TouchBegin:
+    case QEvent::TouchUpdate:
+    case QEvent::TouchEnd:
+    case QEvent::TouchCancel:
+        touch(*static_cast<QTouchEvent *>(e));
+        e->accept();
+        return true;
     case QEvent::Leave:
         scene.leave();
         return true;
@@ -319,10 +412,49 @@ bool Window::event(QEvent *e)
     }
 }
 
+void Window::leave(bool quit)
+{
+#ifdef INVENTED
+    Q_UNUSED(quit);
+    close();
+#else
+    if (leaving_ && !quit)
+        return;
+    ++move_;
+    way_ = Way::none;
+    asked_ = false;
+    leaving_ = true;
+    answer_.start(5000);
+    if (player_.isOpen())
+        player_.leave(quit);
+    else if (player_.connecting())
+        connect(&player_, &Player::opened, this, [this, quit] { player_.leave(quit); }, Qt::SingleShotConnection);
+    else
+        QCoreApplication::exit(); // never start a player to quit it
+#endif
+}
+
 // The player hears that the window is there only once that is so: where it doesn't come, another one opens.
 void Window::come(const QString &token)
 {
+    if (!token.isEmpty())
+        qputenv("XDG_ACTIVATION_TOKEN", token.toUtf8());
     asked_ = true;
+    showPlayer();
+}
+
+void Window::showPlayer()
+{
+    if (leaving_)
+        return;
+    if (std::exchange(away_, false)) {
+        player_.shown();
+        setWindowStates(windowStates() & ~Qt::WindowMinimized);
+        show();
+        raise();
+        requestActivate();
+        return isHere();
+    }
 #ifdef _WIN32 // which brings a window that is told to, also from another desktop
     if (windowStates() & Qt::WindowMinimized)
         setWindowStates(windowStates() & ~Qt::WindowMinimized);
@@ -332,8 +464,6 @@ void Window::come(const QString &token)
     stir();
     return isHere();
 #endif
-    if (!token.isEmpty()) // it is taken from there
-        qputenv("XDG_ACTIVATION_TOKEN", token.toUtf8());
     if (way_ != Way::none)
         return;
     if (isActive() && isExposed())
@@ -342,16 +472,16 @@ void Window::come(const QString &token)
         return comeAnew();
     seen_ = true; // a picture that nobody sees isn't asked for again, and then it isn't exposed any more
     stir();
-    QTimer::singleShot(250, this, [this] {
-        if (way_ != Way::none)
+    QTimer::singleShot(250, this, [this, move = move_] {
+        if (move != move_ || way_ != Way::none)
             return;
         if (!isExposed())
             return comeAnew();
         isHere();
         raise();
         requestActivate();
-        QTimer::singleShot(400, this, [this] { // some desktops only mark it then
-            if (!isActive() && way_ == Way::none)
+        QTimer::singleShot(400, this, [this, move] { // some desktops only mark it then
+            if (move == move_ && !isActive() && way_ == Way::none)
                 comeAnew();
         });
     });
@@ -371,12 +501,16 @@ void Window::comeAnew()
     const bool plain = windowStates() == Qt::WindowNoState;
     if (!plain) // so that the desktop still knows its size without that
         setWindowStates(Qt::WindowNoState);
-    QTimer::singleShot(plain ? 0 : 150, this, [this] {
+    QTimer::singleShot(plain ? 0 : 150, this, [this, move = move_] {
+        if (move != move_)
+            return;
         if (QGuiApplication::platformName() == "xcb")
             setFramePosition(framePosition()); // else it finds another place
         gl_.doneCurrent(); // what it draws on goes, too
         setVisible(false);
-        QTimer::singleShot(60, this, [this] { // X11's window managers have to see it go first, or it may stay away
+        QTimer::singleShot(60, this, [this, move] { // X11's window managers have to see it go first, or it may stay away
+            if (move != move_)
+                return;
             way_ = Way::comes;
             setVisible(true);
             raise();

@@ -37,6 +37,9 @@ func (g *Group) Start(dies bool) error {
 	runtime.LockOSThread() // whose end the kernel would take for this process's
 	err := g.Cmd.Start()
 	runtime.UnlockOSThread()
+	if err == nil && g.Most > 0 { // it has done little by now; without it, it runs all the same
+		unix.Prlimit(g.Cmd.Process.Pid, unix.RLIMIT_DATA, &unix.Rlimit{Cur: uint64(g.Most), Max: uint64(g.Most)}, nil)
+	}
 	if g.held {
 		g.in.Close()
 		if err != nil {

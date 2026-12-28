@@ -2,7 +2,6 @@ package signin
 
 import (
 	"fmt"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -18,7 +17,7 @@ import (
 // The browser that this Windows has, and an invented site: its window opens,
 // the sign-in is read out of it, and nothing of it is left.
 func TestRealBrowser(t *testing.T) {
-	b := Browser{Folder: t.TempDir(), Groups: t.TempDir(), Log: slog.Default(), program: os.Getenv("AFLOAT_BROWSER")}
+	b := Browser{Folder: t.TempDir(), Groups: t.TempDir(), program: os.Getenv("AFLOAT_BROWSER")}
 	if b.program == "" {
 		b.program = find(t.Context())
 	}
@@ -56,7 +55,10 @@ func TestRealBrowser(t *testing.T) {
 	if left, _ := os.ReadDir(b.Folder); len(left) != 0 {
 		t.Errorf("left %v", left)
 	}
-	if out, _ := exec.Command("wmic", "process", "where", "commandline like '%afloat-signin-%' and not name='wmic.exe'", "get", "commandline").CombinedOutput(); strings.Contains(string(out), "afloat-signin-") {
-		t.Errorf("still there: %s", out)
+	out, err := exec.Command("powershell", "-NoProfile", "-Command", "Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { $_.CommandLine -like '*afloat-signin-*' -and $_.Name -ne 'powershell.exe' } | ForEach-Object { $_.ProcessId }").CombinedOutput()
+	if err != nil {
+		t.Errorf("could not check for browser processes: %v", err)
+	} else if strings.TrimSpace(string(out)) != "" {
+		t.Errorf("browser processes still there: %s", out)
 	}
 }

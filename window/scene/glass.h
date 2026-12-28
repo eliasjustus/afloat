@@ -23,12 +23,12 @@ public:
 
     std::string open();
     void close();
-    void paint(world::World &, const Bottle &, const world::Colour &ink, const world::Colour &accent, float unit, double time);
-    void paint(world::World &, const Paper &, const world::Colour &ink, const world::Colour &accent, float unit);
+    void paint(world::World &, const Bottle &, const world::Colour &accent, float unit, double time);
+    void paint(world::World &, const Paper &, const world::Colour &accent, float unit);
 
 private:
     world::Program bottle_, paper_;
     GLuint points_ = 0;
-    void begin(world::World &, world::Program &, float seen, const world::Colour &ink, const world::Colour &accent, float unit);
+    void begin(world::World &, world::Program &, float seen, const world::Colour &accent, float unit);
     void end();
 };

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"afloat/clock"
+	"afloat/internal/patient"
 )
 
 // realTimers is the fake backend with its clock's time but real timers: the
@@ -30,7 +31,7 @@ func next(t *testing.T, ev chan Event) Event {
 	select {
 	case e := <-ev:
 		return e
-	case <-time.After(2 * time.Second):
+	case <-patient.Context(t, 2*time.Second).Done():
 		t.Fatal("no event")
 	}
 	return Event{}
@@ -333,18 +334,17 @@ func within(t *testing.T, d time.Duration, what string, fn func()) {
 	go func() { fn(); close(done) }()
 	select {
 	case <-done:
-	case <-time.After(d):
+	case <-patient.Context(t, d).Done():
 		t.Fatalf("%s blocked", what)
 	}
 }
 
-// TestUICallsWhileAnEventWaits: an event waits for the UI loop to take it
-// (tea's Send blocks), and the UI loop meanwhile calls the player, as it
-// does for a key pressed at that moment.
+// Even while an event callback blocks waiting for the UI loop, the loop
+// can call the player to handle a key.
 func TestUICallsWhileAnEventWaits(t *testing.T) {
 	f := &Fake{}
 	entered := make(chan struct{}, 8)
-	ev := make(chan Event) // unbuffered, like tea.Program.Send
+	ev := make(chan Event)
 	p := New(realTimers{f}, func(e Event) { entered <- struct{}{}; ev <- e })
 	stop := make(chan struct{})
 	t.Cleanup(func() {
@@ -509,7 +509,7 @@ func TestReplacementStartsDuringAStall(t *testing.T) {
 		if e.Gen != gen || e.Kind != Started {
 			t.Fatalf("event %+v", e)
 		}
-	case <-time.After(time.Second):
+	case <-patient.Context(t, time.Second).Done():
 		t.Fatal("the next track did not start during the stall")
 	}
 }
@@ -559,8 +559,7 @@ func TestSeekShowsWhereItLanded(t *testing.T) {
 	}
 }
 
-// TestSeekFailureIsReported: a seek that fails is reported as a failure of
-// the load, at the seek's target.
+// A failed seek reports the load's failure at the last position heard.
 func TestSeekFailureIsReported(t *testing.T) {
 	f, p, ev := setup(t)
 	gen := p.Load(stream, 0, false)
@@ -610,13 +609,15 @@ func TestFailedSeekKeepsTheHeardPosition(t *testing.T) {
 	}
 }
 
-// TestPendingSeekFailureIsReported: the seek that applies a load's offset to
-// a stream fails; the failure is reported and the offset kept.
+// A seek requested during opening fails. Its target is kept.
 func TestPendingSeekFailureIsReported(t *testing.T) {
 	f, p, ev := setup(t)
+	gate := make(chan struct{})
+	f.SetGate(gate)
 	f.SeekErr = errors.New("yt-dlp seek: urlopen error timed out")
-	p.Load(stream, 0, false)
-	p.SeekTo(p.Gen(), 50*time.Second)
+	gen := p.Load(stream, 0, false)
+	p.SeekTo(gen, 50*time.Second)
+	close(gate)
 	for {
 		e := next(t, ev)
 		if e.Kind == Failed {
@@ -667,16 +668,17 @@ func TestNewerSeekIsNotCancelledLate(t *testing.T) {
 	next(t, ev)
 	seekGate, cancelGate := make(chan struct{}), make(chan struct{})
 	f.SetSeekGate(seekGate)
-	p.SeekTo(p.Gen(), 10*time.Second) // A: waits at the seek gate
-	time.Sleep(20 * time.Millisecond)
 	f.SetCancelGate(cancelGate)
-	go p.SeekTo(p.Gen(), 20*time.Second) // B: its cancellation of A waits at the cancel gate
-	time.Sleep(20 * time.Millisecond)
-	seekGate <- struct{}{} // A finishes; the runner may begin B
-	time.Sleep(20 * time.Millisecond)
-	close(cancelGate) // the cancellation lands
-	time.Sleep(20 * time.Millisecond)
-	f.SetSeekGate(nil)
+	p.SeekTo(p.Gen(), 10*time.Second)
+	waitFor(t, func() bool { _, s := f.Contexts(); return len(s) == 1 })
+	f.SetCancelGate(nil)              // only A sees cancellation late
+	p.SeekTo(p.Gen(), 20*time.Second) // ending A's context releases its seek gate
+	waitFor(t, func() bool { _, s := f.Contexts(); return len(s) == 2 })
+	close(cancelGate)
+	_, seeks, _ := f.State()
+	if len(seeks) != 1 || seeks[0] != 10*time.Second {
+		t.Fatalf("seeks %v, want A applied with B still waiting", seeks)
+	}
 	close(seekGate)
 	waitFor(t, func() bool { pos, _ := f.PositionAndDuration(); return pos == 20*time.Second && !f.Muted() })
 }
@@ -686,23 +688,20 @@ func TestNewerSeekIsNotCancelledLate(t *testing.T) {
 // seek.
 func TestOpeningSeekDoesNotOverrideANewerOne(t *testing.T) {
 	f := &Fake{}
-	ev := make(chan Event) // unbuffered: Started is held until taken
-	p := New(realTimers{f}, func(e Event) { ev <- e })
-	t.Cleanup(func() {
-		go func() {
-			for range ev {
-			}
-		}()
-		p.Close()
+	ev := make(chan Event, 1)
+	release := make(chan struct{})
+	p := New(realTimers{f}, func(e Event) {
+		ev <- e
+		select {
+		case <-release:
+		case <-t.Context().Done():
+		}
 	})
+	t.Cleanup(p.Close)
 	p.Load(stream, 30*time.Second, false)
-	waitFor(t, func() bool { loc, _, _ := f.State(); return loc != "" }) // opened; Started is being sent
-	time.Sleep(20 * time.Millisecond)
+	started(t, ev) // the callback is still held
 	p.SeekTo(p.Gen(), 70*time.Second)
-	if e := <-ev; e.Kind != Started {
-		t.Fatalf("event %+v", e)
-	}
-	time.Sleep(50 * time.Millisecond)
+	close(release)
 	waitFor(t, func() bool { pos, _ := f.PositionAndDuration(); return pos == 70*time.Second })
 	time.Sleep(50 * time.Millisecond)
 	if pos, _ := f.PositionAndDuration(); pos != 70*time.Second || p.Position().Pos != 70*time.Second {
@@ -966,18 +965,29 @@ func TestLateSettleDoesNotUndoASeek(t *testing.T) {
 // Close still returns promptly after a stop that waits.
 func TestNoTailWaitForALoadOrClose(t *testing.T) {
 	f, p, ev := setup(t)
-	for _, loc := range []string{"/a.mp3", "/a.mp3"} { // repeat one: the same track again
-		p.Load(Source{Location: loc, Duration: time.Minute}, 0, false)
+	for _, how := range []string{"manual", "next", "repeat one"} {
+		p.Load(Source{Location: "/a.mp3", Duration: time.Minute}, 0, false)
 		started(t, ev)
 		f.Finish()
 		if e := next(t, ev); e.Kind != Ended {
 			t.Fatalf("got %+v, want Ended", e)
 		}
+		src := Source{Location: "/b.mp3", Duration: time.Minute}
+		if how == "repeat one" {
+			src.Location = "/a.mp3"
+		}
 		start := time.Now()
-		p.Load(Source{Location: "/b.mp3", Duration: time.Minute}, 0, false)
+		if how == "manual" {
+			p.Load(src, 0, false)
+		} else {
+			p.LoadAfterEnd(src, false)
+		}
 		started(t, ev)
 		if d := time.Since(start); d >= speakerBuffer/2 {
-			t.Fatalf("the next load took %v after an end", d)
+			t.Fatalf("%s took %v after an end", how, d)
+		}
+		if loc, _, _ := f.State(); loc != src.Location {
+			t.Fatalf("%s opened %q, want %q", how, loc, src.Location)
 		}
 	}
 	f.Finish()
@@ -989,4 +999,46 @@ func TestNoTailWaitForALoadOrClose(t *testing.T) {
 	if f.IsPlaying() {
 		t.Fatal("still playing after Close")
 	}
+}
+
+// How long nothing more of a song comes is known: also while whoever reads the
+// place is held up, and never of a song that is paused or only began again.
+func TestStillIsTold(t *testing.T) {
+	f, p, ev := setup(t)
+	still := func(when string, want bool) {
+		t.Helper()
+		over := patient.For(30 * time.Millisecond) // it is looked at every 5
+		time.Sleep(30 * time.Millisecond)
+		r := p.Heard()
+		for ; r.Still >= 3*time.Second != want && !over(); r = p.Heard() {
+			time.Sleep(time.Millisecond)
+		}
+		if r.Still >= 3*time.Second != want {
+			t.Errorf("%s: still for %v at %v", when, r.Still, r.Pos)
+		}
+	}
+	p.Load(stream, 0, false)
+	next(t, ev)
+	for range 5 {
+		f.Wait(time.Second)
+		f.Advance(time.Second)
+		still("it plays", false)
+	}
+	f.Wait(4 * time.Second)
+	still("nothing comes", true)
+	f.Advance(time.Second)
+	still("it comes again", false)
+	f.Wait(4 * time.Second)
+	p.SetPaused(true)
+	still("paused", false)
+	f.Wait(time.Hour)
+	p.SetPaused(false)
+	still("it goes on", false)
+	f.Advance(time.Second)
+	still("and plays", false)
+	hold := f.HoldRead()
+	<-hold
+	f.Wait(4 * time.Second)
+	still("the reader is held up", true)
+	hold <- struct{}{}
 }

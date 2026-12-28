@@ -72,3 +72,25 @@ func TestWriterCanBeWaitedFor(t *testing.T) {
 		t.Error("no error")
 	}
 }
+
+// It says when writing begins to fail and when it works again, once each.
+func TestWriterTellsWhenItFails(t *testing.T) {
+	w := NewWriter(slog.New(slog.DiscardHandler))
+	defer w.Close()
+	told := make(chan bool, 9)
+	w.Changed = func() { told <- w.Err() != nil }
+	dir := filepath.Join(t.TempDir(), "in")
+	os.WriteFile(dir, nil, 0o600) // a file where a folder should be
+	for range 3 {
+		w.Save(filepath.Join(dir, "a"), []byte("x"))
+		w.Wait()
+	}
+	os.Remove(dir)
+	for range 3 {
+		w.Save(filepath.Join(dir, "a"), []byte("x"))
+		w.Wait()
+	}
+	if len(told) != 2 || !<-told || <-told {
+		t.Errorf("told %d more times, or in another order", len(told))
+	}
+}

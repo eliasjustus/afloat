@@ -38,6 +38,17 @@ struct Stage {
         QThread::msleep(2);
         QCoreApplication::processEvents();
     }
+    // Of a round no more than 20 ms count: where a busy computer stands still for the whole time, nothing was waited for.
+    void wait(int ms, const std::function<bool()> &over = {})
+    {
+        QElapsedTimer t;
+        for (int waited = 0; waited < ms && !(over && over());) {
+            t.start();
+            run(.1), QThread::msleep(5);
+            waited += int(std::min<qint64>(t.elapsed(), 20));
+        }
+        run(.7);
+    }
     void settle() // covers are read beside it, in their own time
     {
         for (int i = 0; i < 40; ++i) {
@@ -55,15 +66,7 @@ struct Stage {
     }
     void press(Scene::Act act, int n = -1)
     {
-        const Scene::Spot *s = spot(act, n);
-        if (!s)
-            return check(false, "there is nothing to press: " + std::to_string(int(act)) + " " + std::to_string(n));
-        scene.point(s->box.x + s->box.w / 2, s->box.y + s->box.h / 2);
-        run(.1);
-        scene.press();
-        scene.release();
-        scene.leave();
-        run(.1);
+        press(spot(act, n), std::to_string(int(act)) + " " + std::to_string(n));
     }
     const Scene::Spot *row(const QString &name) const // that begins so
     {
@@ -113,6 +116,26 @@ struct Stage {
                 return s.name;
         return {};
     }
+    QString speech() const
+    {
+        QString all;
+        for (const Scene::Spot &q : scene.spots())
+            if (q.act == Scene::Act::None && q.id != typedId) // that the listener said
+                all += q.name + ' ';
+        return all;
+    }
+    int offers(const std::string &where) const
+    {
+        std::vector<Scene::Spot> all;
+        for (const Scene::Spot &q : scene.spots())
+            if (q.id >= whoId && q.id < whoId + 8) {
+                all.push_back(q);
+                check(q.box.x >= 0 && q.box.y >= 0 && q.box.x + q.box.w <= float(w) + 1 && q.box.y + q.box.h <= float(h), q.name.toStdString() + " lies outside" + where);
+            }
+        for (size_t i = 1; i < all.size(); ++i)
+            check(all[i].box.y >= all[i - 1].box.y + .6f * all[i - 1].box.h || all[i].box.x >= all[i - 1].box.x + all[i - 1].box.w - 1, "two offers lie on each other" + where);
+        return int(all.size());
+    }
     QStringList asked(const QString &what)
     {
         run(.1);
@@ -128,6 +151,62 @@ struct Stage {
         return !v.isEmpty() && v.last().contains(part);
     }
 };
+
+// The song the hand rests on is made ready, by the pointer or the keys, and none it only passes over.
+void ready()
+{
+    Stage s;
+    const auto told = [&] { return s.asked("point").size(); };
+    const auto over = [&](const Scene::Spot *q) {
+        if (!q)
+            return check(false, "nothing lies there");
+        s.scene.point(q->box.x + q->box.w / 2, q->box.y + q->box.h / 2);
+    };
+    s.run(1);
+    check(!told(), "something is made ready though nothing is pointed at");
+    over(s.spot(Scene::Act::Forth));
+    s.run(.5);
+    check(told() == 1 && s.last("point", s.player.queue()[size_t(s.player.at() + 1)].key), "the next song isn't, at its button");
+    s.scene.leave();
+    s.scene.act({0, Scene::Act::Go, int(Place::Likes)});
+    s.run(1);
+    s.key(Qt::Key_Down);
+    s.run(.1);
+    s.key(Qt::Key_Down);
+    s.run(.6);
+    const auto before = told();
+    const QString hand = s.scene.inHand() ? s.player.likes()[size_t(s.scene.inHand()->n)] : QString();
+    check(!hand.isEmpty() && s.last("point", "[\"" + hand + '"'), "the row in hand isn't");
+    std::vector<int> rows;
+    for (const Scene::Spot &q : s.scene.spots())
+        if (q.act == Scene::Act::Row && !q.name.isEmpty() && q.id / 8 != s.scene.inHand()->id / 8)
+            rows.push_back(q.n);
+    check(rows.size() > 2, "too few rows");
+    for (int n : rows) {
+        over(s.spot(Scene::Act::Row, n));
+        s.run(.1);
+    }
+    s.scene.leave();
+    s.run(.1);
+    check(told() == before, "one that was passed over is");
+    over(s.spot(Scene::Act::Row, rows[0]));
+    s.run(2);
+    const QString there = s.player.likes()[size_t(rows[0])];
+    check(told() == before + 1 && s.last("point", "[\"" + there + '"'), "the row under the pointer isn't, once");
+    s.scene.press();
+    s.scene.release();
+    s.run(.2);
+    check(s.player.playing() == there, "another one is played than was made ready");
+    // Elsewhere rows are no songs.
+    const auto all = told();
+    for (const Place p : {Place::Mine, Place::Settings, Place::Words, Place::Keys}) {
+        s.scene.act({0, Scene::Act::Go, int(p)});
+        s.scene.leave();
+        s.key(Qt::Key_Down);
+        s.run(1);
+    }
+    check(told() == all, "something that is no song is");
+}
 
 // What the keys' own list says is what they do, wherever one is.
 void shortcuts()
@@ -292,17 +371,23 @@ void stands()
     check(s.scene.pictures(60) == 0, "it never rests");
 }
 
-// A list stays as it is till somebody does something with it: the cover of the song in hand lies large in the water below
-// it, and the further a song is from there, the deeper it lies: hardly for half the way, and then steeply.
-void stays()
+void fourCovers(const QTemporaryDir &dir)
 {
-    QTemporaryDir dir;
     for (int i = 0; i < 4; ++i) {
         QImage p(300, 300, QImage::Format_RGB32);
         p.fill(QColor::fromHsv(90 * i, 200, 200));
         p.save(dir.filePath(QString::number(i) + ".png"));
     }
-    const auto clear = [](const Thing &t) { return t.V * (1 - .97f * world::ramp(.06f, 1, t.D)); };
+}
+
+float clear(const Thing &t) { return t.V * (1 - .97f * world::ramp(.06f, 1, t.D)); }
+
+// A list stays as it is till somebody does something with it: the cover of the song in hand lies large in the water below
+// it, and the further a song is from there, the deeper it lies: hardly for half the way, and then steeply.
+void stays()
+{
+    QTemporaryDir dir;
+    fourCovers(dir);
     for (const auto [w, h] : {std::pair{1902, 1062}, {1366, 768}, {480, 900}, {2560, 1440}, {960, 420}})
         for (const Place p : {Place::Mine, Place::Likes, Place::Inside, Place::Next, Place::Search}) {
             Stage s(260, w, h, dir.path());
@@ -341,7 +426,7 @@ void stays()
                 return much;
             };
             for (const auto &[id, t] : s.scene.things())
-                if (((isRow(id) && id % 8 != Heart && id % 8 != More) || isBelow(id) || id == aboutId || id == aboutId + 5) && t.wanted) {
+                if (((isRow(id) && id % 8 != Heart && id % 8 != More && id % 8 != Gives) || isBelow(id) || id == aboutId || id == aboutId + 5) && t.wanted) {
                     before.emplace(id, t);
                     if (id == s.scene.inHand()->id / 8 * 8 + Name)
                         hand = t.D;
@@ -355,11 +440,17 @@ void stays()
             for (const auto &[id, t] : before)
                 if (isRow(id) && id % 8 == Name && t.Y > middle && t.Y < middle + .5f * (float(h) - middle))
                     check(clear(t) > .85f, "one halfway to the edge is only " + std::to_string(clear(t)) + " clear in " + at);
-            if (p != Place::Inside && p != Place::Next && h > 500) // there are enough of them
+            if (p != Place::Inside && p != Place::Next && p != Place::Mine && h > 500) // there are enough of them
                 check(deep > .8f, "the furthest one lies only " + std::to_string(deep) + " deep in " + at);
-            check(lies() > .8f, "no cover lies below while it moves in " + at);
+            if (p == Place::Mine)
+                check(lies() == 0 && s.scene.inHand()->box.w > .9f * w, "the playlists aren't currents in " + at);
+            else
+                check(lies() > .8f, "no cover lies below while it moves in " + at);
             s.run(35);
-            check(lies() > .8f, "the cover below went away in " + at);
+            if (p == Place::Mine)
+                check(lies() == 0 && s.scene.inHand()->box.w > .9f * w, "the currents went away in " + at);
+            else
+                check(lies() > .8f, "the cover below went away in " + at);
             check(s.scene.place() == p, "it went away from " + at);
             size_t same = 0;
             std::string other;
@@ -388,6 +479,224 @@ void stays()
     for (const auto &[id, q] : calm.scene.things())
         lie += isBelow(id) && q.wanted && q.V > .8f;
     check(calm.scene.place() == Place::Likes && lie == 1 && t < 45, "without movement " + std::to_string(lie) + " covers lie below, at rest after " + std::to_string(t));
+}
+
+// A finger presses when it goes, not when it comes: whoever pushes a list along starts no song.
+void fingers()
+{
+    using Act = Scene::Act;
+    using Finger = Scene::Finger;
+    double at = 0;
+    const auto swipe = [&](Stage &s, float x, float y, float dx, float dy, double seconds, double waits = 0) {
+        const int n = std::max(1, int(std::lround(seconds * 60)));
+        s.scene.finger(Finger::Comes, x, y, at);
+        for (int i = 1; i <= n; ++i) {
+            s.run(1 / 60.);
+            at += 1 / 60.;
+            s.scene.finger(Finger::Moves, x + dx * float(i) / float(n), y + dy * float(i) / float(n), at);
+        }
+        s.run(waits);
+        at += waits + .001;
+        s.scene.finger(Finger::Goes, x + dx, y + dy, at);
+    };
+    const auto plays = [](Stage &s) { return s.asked("play").size() + s.asked("jump").size(); };
+    for (const Place p : {Place::Likes, Place::Next, Place::Mine})
+        for (const bool small : {false, true})
+            for (const bool bends : {false, true}) {
+                Stage s(260, small ? 480 : 1280, small ? 900 : 760);
+                s.scene.bends = bends;
+                const std::string where = " in " + std::to_string(int(p)) + (small ? ", small" : "") + (bends ? ", on the bend" : "");
+                s.scene.act({0, Act::Go, int(p)});
+                s.run(1.5);
+                const auto in = [&] { return s.scene.inHand() ? s.scene.inHand()->n : -9; };
+                const auto row = [&](int further) -> const Scene::Spot * {
+                    const Scene::Spot *hand = s.scene.inHand(), *best = nullptr;
+                    for (const Scene::Spot &q : s.scene.spots())
+                        if (hand && q.act == Act::Row && !q.name.isEmpty() && q.n == hand->n + further)
+                            best = &q;
+                    return best;
+                };
+                const Scene::Spot *one = row(2);
+                check(one, "there is no row to touch" + where);
+                if (!one)
+                    continue;
+                const float x = one->box.x + std::min(one->box.w, 200.f) / 2, y = one->box.y + one->box.h / 2;
+                const auto before = plays(s);
+                const int from = in();
+                const Place place = s.scene.place();
+                swipe(s, x, y, 4, -200, .4, .3); // slowly, and it rests before it goes
+                s.run(1.5);
+                const int slow = in() - from;
+                check(plays(s) == before && s.scene.place() == place, "a finger that pushes the list along presses a row" + where);
+                check(slow >= 1 && slow <= 8, "200 pixels lead " + std::to_string(slow) + " rows on" + where);
+                swipe(s, x, y, 4, -200, .1); // with a swing
+                s.run(2);
+                if (p != Place::Mine) // which has few
+                    check(in() - from - slow > slow, "a swing leads " + std::to_string(in() - from - slow) + " rows on, without one " + std::to_string(slow) + where);
+                swipe(s, x, y, 0, 600, .1);
+                swipe(s, x, y, 0, 600, .1);
+                swipe(s, x, y, 0, 600, .1);
+                s.run(2);
+                check(in() <= from, "it doesn't come back up" + where + ": " + std::to_string(in()));
+                check(plays(s) == before && s.scene.place() == place, "a swing presses a row" + where);
+                // One that comes while the list still rolls holds it, and means no row.
+                swipe(s, x, y, 0, -300, .06);
+                s.run(.03);
+                swipe(s, x, y, 0, 0, .05);
+                s.run(1);
+                check(plays(s) == before && s.scene.place() == place, "a finger that holds a rolling list presses a row" + where);
+                one = row(1);
+                check(one, "there is no row to touch at the end" + where);
+                if (!one)
+                    continue;
+                swipe(s, one->box.x + std::min(one->box.w, 200.f) / 2, one->box.y + one->box.h / 2, 3, 2, .1);
+                s.run(.5);
+                check(p == Place::Mine ? s.scene.place() != place : plays(s) == before + 1, "a tap presses no row" + where);
+            }
+
+    Stage s;
+    s.run(1);
+    s.scene.act({0, Act::Go, int(Place::Words)});
+    for (int k = 0; k < 100 && s.player.words().lines.size() < 12; ++k)
+        s.run(.1);
+    const auto at_ = [&] { return s.scene.inHand() ? s.scene.inHand()->n : -9; };
+    check(s.player.words().lines.size() >= 12 && at_() >= 0, "there are no words to push along");
+    const int sung = at_();
+    swipe(s, float(s.w) * .75f, float(s.h) * .7f, 0, sung > 6 ? 200 : -200, .4, .3);
+    s.run(1);
+    check(std::abs(at_() - sung) >= 1 && std::abs(at_() - sung) <= 7 && s.scene.place() == Place::Words, "200 pixels lead from line " + std::to_string(sung) + " to " + std::to_string(at_()));
+    s.scene.act({0, Act::Go, int(Place::Home)});
+    s.run(1.5);
+    { // the list goes while a finger moves it
+        Stage gone(40);
+        gone.scene.act({0, Act::Go, int(Place::Next)});
+        gone.run(1.5);
+        gone.scene.finger(Finger::Comes, 900, 500, at);
+        gone.scene.finger(Finger::Moves, 900, 440, at += .02);
+        gone.silent();
+        gone.scene.finger(Finger::Moves, 900, 380, at += .02);
+        gone.run(.1);
+        gone.scene.finger(Finger::Goes, 900, 380, at += .02);
+        gone.run(1);
+        check(!gone.scene.inHand() || gone.scene.inHand()->n >= 0, "a list that went leaves something in hand");
+    }
+    const world::Box bar = layoutOf(float(s.w), float(s.h), true).line;
+    const float line = bar.y + bar.h / 2;
+    const auto seeks = s.asked("seek").size();
+    swipe(s, bar.x + 60, line, 200, 0, .3);
+    check(s.asked("seek").size() == seeks + 1, "a finger along the line says " + std::to_string(s.asked("seek").size() - seeks) + " places");
+    s.scene.finger(Finger::Comes, bar.x + 60, line, at);
+    s.run(.1);
+    s.scene.finger(Finger::Moves, bar.x + 260, line, at += .1);
+    s.run(.1);
+    s.scene.finger(Finger::Lost, 0, 0, at);
+    s.run(.5);
+    check(s.asked("seek").size() == seeks + 1, "a finger that the desktop took leaves the song elsewhere");
+    const Scene::Spot *v = s.spot(Act::Volume);
+    check(v, "there is no volume");
+    if (v) {
+        const int was = s.player.now().volume;
+        swipe(s, v->box.x + v->box.w * .5f, v->box.y + v->box.h / 2, v->box.w * .4f, 0, .2);
+        s.run(.2);
+        check(s.player.now().volume > was, "the volume doesn't go along with a finger");
+    }
+    const Scene::Spot *next = s.spot(Act::Forth);
+    check(next, "there is no next");
+    if (next) {
+        const float x = next->box.x + next->box.w / 2, y = next->box.y + next->box.h / 2;
+        s.scene.finger(Finger::Comes, x, y, at);
+        s.run(.1);
+        check(s.asked("next").isEmpty(), "it presses before it goes");
+        s.scene.finger(Finger::Goes, x, y, at += .1);
+        s.run(.2);
+        check(s.asked("next").size() == 1, "a tap on next asks for " + std::to_string(s.asked("next").size()));
+        swipe(s, x, y, 0, -150, .2);
+        s.run(.2);
+        check(s.asked("next").size() == 1, "a finger that went away from it presses it");
+    }
+    // Under a finger that rests a page comes to ask something else.
+    bool tried = false;
+    for (int much = 1; much < 60 && !tried; ++much) { // what it asks stands above, and moves the answers down
+        Stage s(30);
+        s.run(.5);
+        s.scene.act({0, Act::Go, int(Place::Folder)});
+        s.run(1);
+        const Scene::Spot *one = s.spot(Act::Folder);
+        check(one, "there is no folder to choose");
+        if (!one)
+            break;
+        const int64_t id = one->id;
+        const float x = one->box.x + 40, y = one->box.y + one->box.h / 2;
+        s.scene.finger(Finger::Comes, x, y, at);
+        s.run(.1);
+        s.invented.offers = QString("Some words. ").repeated(much);
+        s.player.openLists({"/a.csv"});
+        s.run(1);
+        const Scene::Spot *yes = s.spot(Act::Yes);
+        if (!yes || yes->id != id || !holds(yes->box, x, y))
+            continue;
+        tried = true;
+        s.scene.finger(Finger::Goes, x, y, at += 1);
+        s.run(.1);
+        check(s.asked("take").isEmpty(), "a finger that came to choose a folder adds playlists");
+        s.scene.finger(Finger::Comes, x, y, at += 1);
+        s.run(.1);
+        s.scene.finger(Finger::Goes, x, y, at += .1);
+        s.run(.1);
+        check(s.asked("take").size() == 1, "nor does one that came after it was asked");
+    }
+    check(tried, "no page changes what it offers at one place");
+    // The same with whatever else the player may say meanwhile.
+    const std::tuple<const char *, Place, std::function<void(Stage &)>, std::function<void(Stage &)>> all[] = {
+        {"a folder is chosen", Place::Folder, [](Stage &) {}, [](Stage &t) { t.invented.tellSources("file", {{"folder", "/x"}, {"chosen", true}}); }},
+        {"the likes come", Place::Who, [](Stage &t) { for (auto &song : t.invented.songs) song.liked = false; t.invented.signedIn("Ana Fairwater"); t.invented.tellLikes(); }, [](Stage &t) { for (auto &song : t.invented.songs) song.liked = true; t.invented.tellLikes(); }},
+        {"the sign-in ends", Place::Who, [](Stage &t) { for (auto &song : t.invented.songs) song.liked = true; t.invented.signedIn("Ana Fairwater"); t.invented.tellLikes(); }, [](Stage &t) { t.invented.tellAccount({{"name", "Ana Fairwater"}, {"ended", true}}); }},
+    };
+    for (const auto &[what, page, first, meanwhile] : all) {
+        int others = 0, same = 0;
+        const auto offerAt = [](Stage &t, float x, float y) {
+            const Scene::Spot *best = nullptr;
+            for (const Scene::Spot &q : t.scene.spots())
+                if (q.id >= whoId && q.id < whoId + 8 && holds(q.box, x, y) && (!best || q.box.w * q.box.h < best->box.w * best->box.h))
+                    best = &q;
+            return best ? best->name : QString();
+        };
+        for (int k = 0; k < 40; ++k) { // here and there on what is offered at first
+            Stage t(30);
+            t.run(.5);
+            first(t);
+            t.scene.act({0, Act::Go, int(page)});
+            t.run(1.2);
+            std::vector<world::Box> boxes;
+            for (const Scene::Spot &q : t.scene.spots())
+                if (q.id >= whoId && q.id < whoId + 8)
+                    boxes.push_back(q.box);
+            if (boxes.empty())
+                break;
+            const world::Box b = boxes[size_t(k) % boxes.size()];
+            const float x = b.x + b.w * (float(k / int(boxes.size())) + .5f) / 14, y = b.y + b.h / 2;
+            const QString came = offerAt(t, x, y);
+            if (came.isEmpty() || x > b.x + b.w)
+                continue;
+            t.scene.finger(Finger::Comes, x, y, at);
+            t.run(.1);
+            meanwhile(t);
+            t.run(1);
+            const QString now = offerAt(t, x, y);
+            const auto asked = t.invented.asked.size();
+            const Place place = t.scene.place();
+            t.scene.finger(Finger::Goes, x, y, at += 1);
+            t.run(.1);
+            const bool did = t.invented.asked.size() != asked || t.scene.place() != place;
+            if (now.isEmpty() || now == came) {
+                same += now == came;
+                continue;
+            }
+            ++others;
+            check(!did, std::string("while ") + what + " a finger that came on \"" + came.toStdString() + "\" presses \"" + now.toStdString() + "\"");
+        }
+        check(others, std::string("nothing comes under a finger while ") + what + ", " + std::to_string(same) + " stay");
+    }
 }
 
 // Wherever a wheel or two fingers leave a list, it comes to stand at one song, which is the only large one.
@@ -427,9 +736,10 @@ void steps()
             const auto stands = [&](const std::string &when) {
                 float first = 0, second = 0; // how high the largest covers are, or names: a long one is smaller on its two lines
                 for (const auto &[id, t] : s.scene.things())
-                    if (isRow(id) && id % 8 == (p == Place::Settings ? Name : Picture_) && t.wanted) {
-                        second = std::max(second, std::min(first, t.S));
-                        first = std::max(first, t.S);
+                    if (isRow(id) && id % 8 == (p == Place::Settings || p == Place::Mine ? Name : Picture_) && t.wanted) {
+                        const float height = p == Place::Mine ? t.letters : t.S;
+                        second = std::max(second, std::min(first, height));
+                        first = std::max(first, height);
                     }
                 check(first > 1.08f * second, "two are equally large " + when + " in " + at + ": " + std::to_string(first) + " and " + std::to_string(second));
             };
@@ -497,11 +807,7 @@ void steps()
 void below()
 {
     QTemporaryDir dir;
-    for (int i = 0; i < 4; ++i) {
-        QImage p(300, 300, QImage::Format_RGB32);
-        p.fill(QColor::fromHsv(90 * i, 200, 200));
-        p.save(dir.filePath(QString::number(i) + ".png"));
-    }
+    fourCovers(dir);
     Stage s(260, 1366, 768, dir.path());
     std::map<int64_t, QString> paths;
     const auto runs = [&](double seconds, const std::string &when) { // how many there were at once
@@ -586,7 +892,6 @@ void below()
 // song that somebody looks at.
 void keeps()
 {
-    const auto clear = [](const Thing &t) { return t.V * (1 - .97f * world::ramp(.06f, 1, t.D)); };
     for (const auto [w, h] : {std::pair{1902, 1062}, {1366, 768}, {2560, 1440}, {900, 380}, {900, 400}, {1366, 410}, {1366, 440}, {600, 660}, {480, 610}, {480, 300}, {480, 900}})
         for (const Place p : {Place::Mine, Place::Likes, Place::Next, Place::Search}) {
             Stage s(260, w, h);
@@ -776,18 +1081,15 @@ void layouts()
 void hears()
 {
     Ear ear;
-    int beats = 0, drops = 0;
-    double before = 1;
+    int drops = 0;
     for (int i = 0; i < 30 * 60; ++i) { // a minute; quiet from 26 to 30 seconds and then the beat comes back
         const double t = i / 30., b = std::fmod(t, .5), loud = std::fmod(t, 30) > 26 ? .1 : 1;
         ear.hear((.2 + .6 * std::exp(-b * 9)) * loud, .3 * loud, .2 * loud);
         const world::Music m = ear.take();
-        beats += m.beat > .5 && before <= .5;
-        before = m.beat;
         drops += m.drop;
-        check(m.lively >= 0 && m.lively <= 1 && m.beat >= 0 && m.beat <= 1, "it hears more than there is");
+        check(m.lively >= 0 && m.lively <= 1, "it hears more than there is");
     }
-    check(beats > 90 && beats < 120 && drops == 1, "it hears " + std::to_string(beats) + " beats and " + std::to_string(drops) + " drops");
+    check(drops == 1, "it hears " + std::to_string(drops) + " drops");
 }
 
 void keys()
@@ -957,18 +1259,11 @@ void looks()
 void arrives()
 {
     using Act = Scene::Act;
-    const auto wait = [](Stage &s, int ms = 300) { // for what the player answers in its own time
-        QElapsedTimer t;
-        for (t.start(); t.elapsed() < ms;)
-            s.run(.1), QThread::msleep(5);
-        s.run(.7);
-    };
-    const auto told = [](Stage &s) {
-        QString all;
-        for (const Scene::Spot &q : s.scene.spots())
-            if (q.act == Act::None)
-                all += q.name + ' ';
-        return all;
+    const auto wait = [](Stage &s, int ms = 300) { s.wait(ms); }; // for what the player answers in its own time
+    const auto askBoth = [](Stage &s) {
+        s.scene.write("nothing is called so");
+        s.wait(5000, [&] { return s.spot(Act::AddAll); });
+        check(s.spot(Act::AddAll), "the question about both sources never appeared");
     };
     const auto named = [](Stage &s, const QString &name) -> const Scene::Spot * { // one of the names, wherever they lie
         for (const Scene::Spot &q : s.scene.spots())
@@ -985,11 +1280,11 @@ void arrives()
     const auto lies = [](Stage &s, const std::string &where) { // whole, and on nothing else
         const auto &all = s.scene.spots();
         for (const Scene::Spot &q : all) {
-            if (q.name.isEmpty() || (q.act == Act::Row && s.scene.place() != Place::Home) || q.act == Act::LikeRow || q.act == Act::MoreRow || q.act == Act::PlayAll)
+            if (q.name.isEmpty() || (q.act == Act::Row && s.scene.place() != Place::Home) || q.act == Act::LikeRow || q.act == Act::MoreRow || (q.act == Act::Give && isRow(q.id)) || q.act == Act::PlayAll)
                 continue;
             check(q.box.x >= -1 && q.box.y >= -1 && q.box.x + q.box.w <= float(s.w) + 31 && q.box.y + q.box.h <= float(s.h) + 4, q.name.toStdString() + " lies outside" + where);
             for (const Scene::Spot &o : all)
-                if (o.id != q.id && !o.name.isEmpty() && o.act != Act::LikeRow && o.act != Act::MoreRow && o.act != Act::PlayAll)
+                if (o.id != q.id && !o.name.isEmpty() && o.act != Act::LikeRow && o.act != Act::MoreRow && !(o.act == Act::Give && isRow(o.id)) && o.act != Act::PlayAll)
                     check(o.box.y + o.box.h < q.box.y + 5 || o.box.y > q.box.y + q.box.h - 5 || o.box.x > q.box.x + q.box.w - 2 || q.box.x > o.box.x + o.box.w - 2, o.name.toStdString() + " lies on " + q.name.toStdString() + where);
         }
         for (const auto &[id, x] : s.scene.things())
@@ -1112,11 +1407,11 @@ void arrives()
         check(s.scene.place() == Place::Search && s.asked("people").isEmpty() && s.last("search", "slow") && s.scene.inHand(), "a song is taken for somebody" + where);
         s.key(Qt::Key_Escape);
         s.run(.5);
-        check(s.scene.place() == Place::Who && told(s).contains("without an account"), "it doesn't lead back to the page" + where);
+        check(s.scene.place() == Place::Who && s.speech().contains("without an account"), "it doesn't lead back to the page" + where);
         const auto had = s.asked("find").size();
         s.press(Act::Profile);
         s.run(.5);
-        check(told(s).startsWith("Type your name on SoundCloud") && !s.spot(Act::SignIn), "it isn't said what to write" + where);
+        check(s.speech().startsWith("Type your name on SoundCloud") && !s.spot(Act::SignIn), "it isn't said what to write" + where);
         s.scene.write("ana");
         wait(s, 500);
         check(s.scene.place() == Place::Who && s.last("people", "ana") && s.asked("find").size() == had && s.row("Ana Fairwater"), "nobody is looked for" + where);
@@ -1137,13 +1432,12 @@ void arrives()
     for (const auto [w, h] : {std::pair{480, 300}, {480, 700}, {700, 1200}, {900, 380}, {1024, 640}, {1366, 768}, {2560, 1440}}) {
         const std::string where = " at " + std::to_string(w) + "x" + std::to_string(h);
         Stage s(60, w, h);
-        s.invented.adding = .1;
+        s.invented.adding = 60; // they come when the test says so
         s.invented.bare();
         s.silent();
         check(s.goesTo() == "What you search for stays on this computer." && !coloured(s) && s.asked("addsource").isEmpty(), "it asks before anything is looked for" + where);
-        s.scene.write("nothing is called so");
-        wait(s, 500);
-        const QString text = told(s);
+        askBoth(s);
+        const QString text = s.speech();
         check(text.contains("Look for “nothing is called so” on SoundCloud and YouTube?") && text.contains("fetches a small program for each from example.org") && text.contains("What you search for then goes to SoundCloud and YouTube."), "it isn't said what a yes means: " + text.toStdString() + where);
         check(s.spot(Act::AddAll) && s.spot(Act::AddAll)->name == "Yes, both" && (s.spot(Act::AddOne) || h < 400) && s.spot(Act::NotNow), "there is no answer to give" + where);
         lies(s, " with the question" + where);
@@ -1166,10 +1460,12 @@ void arrives()
         s.key(Qt::Key_Up);
         const auto asked = s.asked("search").size();
         s.press(Act::AddAll);
-        check(s.asked("addsource").size() == 2 && told(s).contains("Adding SoundCloud and YouTube…") && !s.spot(Act::AddAll), "they aren't added" + where);
+        check(s.asked("addsource").size() == 2 && s.speech().contains("Adding SoundCloud and YouTube…") && !s.spot(Act::AddAll), "they aren't added" + where);
+        s.invented.came("soundcloud");
+        s.invented.came("youtube");
         wait(s);
         wait(s);
-        check(s.asked("search").size() > asked && s.last("search", "nothing is called so") && !s.spot(Act::AddAll) && !told(s).contains("Look for"), "it isn't looked for there by itself" + where);
+        check(s.asked("search").size() > asked && s.last("search", "nothing is called so") && !s.spot(Act::AddAll) && !s.speech().contains("Look for"), "it isn't looked for there by itself" + where);
         s.key(Qt::Key_Escape);
         s.run(1);
         check(s.goesTo() == "What you search for goes to SoundCloud and YouTube.", "it isn't said that a search goes there now" + where);
@@ -1180,11 +1476,11 @@ void arrives()
     hand.invented.adding = .1;
     hand.invented.bare();
     hand.silent();
-    hand.scene.write("nothing is called so");
-    wait(hand, 500);
+    askBoth(hand);
     hand.key(Qt::Key_Return);
     hand.run(1);
     check(hand.asked("addsource").isEmpty(), "one enter is a yes");
+    check(hand.scene.inHand() && hand.scene.inHand()->name == "Yes, both", "the first enter didn't select both sources");
     hand.key(Qt::Key_Return);
     check(hand.asked("addsource").size() == 2, "the keys can't say yes");
 
@@ -1194,14 +1490,13 @@ void arrives()
         s.invented.adding = .1;
         s.invented.bare();
         s.silent();
-        s.scene.write("nothing is called so");
-        wait(s, 500);
+        askBoth(s);
         one ? s.press(s.spot(Act::AddOne), "only one") : s.press(Act::NotNow);
         wait(s);
         wait(s);
         check(s.asked("addsource") == (one ? QStringList{R"({"do":"addsource","text":"soundcloud"})"} : QStringList()), "the wrong one is added");
         for (int i = 0; i < 2; ++i) {
-            check(!s.spot(Act::AddAll) && s.spot(Act::Ask) && told(s).contains(one ? "YouTube isn't searched" : "SoundCloud and YouTube aren't searched"), "it is asked again, or not said what isn't searched: " + told(s).toStdString());
+            check(!s.spot(Act::AddAll) && s.spot(Act::Ask) && s.speech().contains(one ? "YouTube isn't searched" : "SoundCloud and YouTube aren't searched"), "it is asked again, or not said what isn't searched: " + s.speech().toStdString());
             s.scene.write(" either");
             wait(s, 500);
         }
@@ -1220,7 +1515,7 @@ void arrives()
     check(own.scene.inHand() && own.scene.inHand()->name.contains("Slow") && !own.spot(Act::AddAll) && own.row("Look on SoundCloud and YouTube, too"), "what is here isn't shown, or nothing leads further");
     own.press(own.row("Look on"), "further");
     own.run(1);
-    check(own.asked("addsource").isEmpty() && told(own).startsWith("Look for “slow”") && !told(own).contains("Nothing by that name"), "it isn't asked: " + told(own).toStdString());
+    check(own.asked("addsource").isEmpty() && own.speech().startsWith("Look for “slow”") && !own.speech().contains("Nothing by that name"), "it isn't asked: " + own.speech().toStdString());
     own.key(Qt::Key_Escape);
     own.run(.5);
     check(own.scene.place() == Place::Search && own.row("Look on"), "escape doesn't lead back to what was found");
@@ -1255,22 +1550,21 @@ void arrives()
     vain.invented.bare();
     vain.invented.refuses = "It isn't added: nothing usable came from there.";
     vain.silent();
-    vain.scene.write("nothing is called so");
-    wait(vain, 500);
+    askBoth(vain);
     vain.press(Act::AddAll);
     wait(vain);
     wait(vain);
-    check(told(vain).contains(vain.invented.refuses) && vain.spot(Act::AddAll) && vain.spot(Act::AddAll)->name == "Try again", "it isn't said why, or there is no other try: " + told(vain).toStdString());
+    check(vain.speech().contains(vain.invented.refuses) && vain.spot(Act::AddAll) && vain.spot(Act::AddAll)->name == "Try again", "it isn't said why, or there is no other try: " + vain.speech().toStdString());
     vain.press(Act::NotNow);
     vain.run(.5);
     for (int i = 0; i < 2; ++i) {
-        check(!vain.spot(Act::AddAll) && vain.spot(Act::Ask) && told(vain).contains("aren't searched") && !told(vain).contains(vain.invented.refuses), "not now doesn't hold where it was in vain: " + told(vain).toStdString());
+        check(!vain.spot(Act::AddAll) && vain.spot(Act::Ask) && vain.speech().contains("aren't searched") && !vain.speech().contains(vain.invented.refuses), "not now doesn't hold where it was in vain: " + vain.speech().toStdString());
         vain.scene.write(" at all");
         wait(vain, 500);
     }
     vain.press(Act::Ask);
     vain.run(.5);
-    check(told(vain).contains(vain.invented.refuses) && vain.spot(Act::AddAll), "there is no way back to another try: " + told(vain).toStdString());
+    check(vain.speech().contains(vain.invented.refuses) && vain.spot(Act::AddAll), "there is no way back to another try: " + vain.speech().toStdString());
     vain.invented.refuses.clear();
     vain.press(Act::AddAll);
     wait(vain);
@@ -1280,7 +1574,7 @@ void arrives()
         vain.invented.tellSources(id, {{"on", false}});
     vain.scene.write(" either");
     wait(vain, 500);
-    check(!vain.spot(Act::AddAll) && !vain.spot(Act::Ask) && !told(vain).contains("Look for"), "whoever turned them off is asked");
+    check(!vain.spot(Act::AddAll) && !vain.spot(Act::Ask) && !vain.speech().contains("Look for"), "whoever turned them off is asked");
 }
 
 void many() // names, more than there is room for
@@ -1586,8 +1880,9 @@ void brought()
                         check(q.box.y >= o.box.y + o.box.h, "a cover lies on " + o.name.toStdString() + where);
             const auto cover = std::find_if(s.scene.spots().begin(), s.scene.spots().end(), [](const Scene::Spot &q) { return q.act == Act::Liked && q.id == afloatId + 2; });
             if (cover != s.scene.spots().end()) {
+                const auto picked = *cover;
                 const auto had = s.asked("play").size();
-                s.scene.act(Scene::Spot(*cover));
+                s.scene.act(picked);
                 s.run(1);
                 check(s.asked("play").size() == had + 1 && s.player.now().playing && s.player.playing() == s.player.likes()[2], "a cover doesn't play its song" + where);
             }
@@ -1703,7 +1998,6 @@ void signsIn()
     check(s.spot(Scene::Act::Yes) && s.spot(Scene::Act::Yes)->name == "Go on as Ben" && s.spot(Scene::Act::CallOff), "one isn't asked");
     s.key(Qt::Key_Return);
     check(s.asked("signinyes").isEmpty(), "enter alone goes on as somebody else");
-    s.invented.reads = false;
     s.press(Scene::Act::Yes);
     s.run(.6);
     check(s.asked("signinyes").size() == 1 && s.scene.place() == Place::Who && !s.spot(Scene::Act::Yes), "it doesn't go on");
@@ -1718,7 +2012,7 @@ void signsIn()
     s.key(Qt::Key_Escape);
     s.invented.tellAccount({{"name", "Ben"}, {"ended", true}});
     s.run(.3);
-    check(s.scene.name().contains("sign-in") || !s.asked("signin").isEmpty(), "nothing is said of the end");
+    check(s.speech().contains("Your sign-in at SoundCloud has ended"), "nothing is said of the end");
     s.scene.act({0, Scene::Act::Connect});
     s.run(1);
     check(s.spot(Scene::Act::SignIn) && s.spot(Scene::Act::SignOut), "it can't be renewed");
@@ -1799,27 +2093,32 @@ void signsIn()
         }
 }
 
-// A hand stirs the water while its button is held, and only then.
+// A hand stirs the water while its button is held, and only then. A finger does as long as it is there.
 void stirs()
 {
-    double moved[5];
-    for (int way : {0, 1, 2, 3, 4}) { // it is away, only there, holds, held and let go where nobody saw it, or clicked and moves no more
+    using Finger = Scene::Finger;
+    double moved[6];
+    for (int way : {0, 1, 2, 3, 4, 5}) { // it is away, only there, holds, held and let go where nobody saw it, or clicked and moves no more; or a finger is there
         Stage s;
         s.key(Qt::Key_Space, " ");
-        s.run(4);
+        s.run(10); // till the song's colours have come by
         s.settle();
         const world::Box a = layoutOf(s.w, s.h, true).art;
         const float x = a.x + a.w + 260 * layoutOf(s.w, s.h, true).s, y = 60;
-        if (way)
+        if (way && way < 5)
             s.scene.point(x, y);
         s.run(.2);
         const auto view = [&] { return picture(s.w, s.h, [&] { s.scene.paint(); }); };
         const auto before = view();
-        if (way >= 2)
+        if (way == 5)
+            s.scene.finger(Finger::Comes, x, y, 0);
+        else if (way >= 2)
             s.scene.press();
-        for (int i = 0; i < 40; ++i) { // the same steps for all three, or the water itself differs
+        for (int i = 0; i < 40; ++i) { // the same steps for all, or the water itself differs
             if (way == 4)
                 s.scene.release();
+            else if (way == 5)
+                s.scene.finger(Finger::Moves, x + 150 * std::sin(i * .3f), y + 40 * std::cos(i * .3f), i / 60.);
             else if (way) {
                 s.scene.button(way == 2);
                 s.scene.point(x + 150 * std::sin(i * .3f), y + 40 * std::cos(i * .3f));
@@ -1834,10 +2133,45 @@ void stirs()
                 sum += std::abs(after.at(xx, yy, 1) - before.at(xx, yy, 1));
         moved[way] = sum / n;
         s.scene.release();
+        s.scene.finger(Finger::Goes, x, y, 1);
+        check(!s.scene.stirring(), "it goes on after the hand or the finger went");
     }
     check(moved[1] < moved[0] * 1.15 + .15, "the water answers a hand that only passes: " + std::to_string(moved[0]) + " " + std::to_string(moved[1]));
     check(moved[3] < moved[4] * 1.15 + .15, "it goes on after the button was let go elsewhere: " + std::to_string(moved[4]) + " " + std::to_string(moved[3]));
     check(moved[2] > moved[1] * 1.5 + .5, "the water doesn't answer a hand that holds: " + std::to_string(moved[1]) + " " + std::to_string(moved[2]));
+    check(moved[5] > moved[1] * 1.5 + .5 && moved[5] > moved[2] * .7, "the water doesn't answer a finger as it does a hand that holds: " + std::to_string(moved[2]) + " " + std::to_string(moved[5]));
+
+    // On a list, too, across it; along it, it moves the list. And one that came on something that can be pressed.
+    for (const bool list : {true, false}) {
+        Stage s(60);
+        s.run(1);
+        if (list)
+            s.scene.act({0, Scene::Act::Go, int(Place::Likes)});
+        s.run(1.5);
+        const auto spot = std::find_if(s.scene.spots().begin(), s.scene.spots().end(), [&](const auto &q) { return list ? q.act == Scene::Act::Row && !q.name.isEmpty() : q.act == Scene::Act::Forth; });
+        check(spot != s.scene.spots().end(), "there is nothing to touch");
+        if (spot == s.scene.spots().end())
+            continue;
+        const float x = spot->box.x + spot->box.w / 2, y = spot->box.y + spot->box.h / 2;
+        const auto asked = s.asked("play").size() + s.asked("jump").size() + s.asked("next").size();
+        const Place place = s.scene.place();
+        s.scene.finger(Finger::Comes, x, y, 0);
+        s.run(.1);
+        check(!s.scene.stirring(), "a finger that may still press stirs already");
+        s.scene.finger(Finger::Moves, x - 60, y, .1);
+        s.run(.1);
+        check(s.scene.stirring(), list ? "a finger across a list doesn't stir the water" : "a finger that left a button doesn't stir the water");
+        s.scene.finger(Finger::Goes, x - 60, y, .2);
+        s.run(.1);
+        check(!s.scene.stirring() && s.scene.place() == place && s.asked("play").size() + s.asked("jump").size() + s.asked("next").size() == asked, "a finger that stirred leaves something behind");
+        if (!list)
+            continue;
+        s.scene.finger(Finger::Comes, x, y, 1);
+        s.scene.finger(Finger::Moves, x, y - 60, 1.1);
+        s.run(.1);
+        check(!s.scene.stirring(), "a finger that moves the list stirs the water");
+        s.scene.finger(Finger::Lost, 0, 0, 1.2);
+    }
 }
 
 void hand()
@@ -1900,6 +2234,450 @@ void hand()
     check(s.scene.inHand() && s.scene.inHand()->n > s.invented.at + 2 && s.player.now().volume == here, "the wheel doesn't move the list");
 }
 
+// Feed a known clock through the player's line. At each frame the strongest
+// text must be the one for that time, in full and clear of every other line.
+void drifting()
+{
+    const QString longOne = QString("Only the wind could tell where the little boats went ").repeated(9);
+    const QStringList lyrics{"From the left", "and again", "and again", "햇살이 부서지는 강", "明かりが水に映る", "في النهر ضوء", "הנהר ממשיך לזרום", "🌊 over the hill 🌅",
+                             longOne.left(90), longOne.left(200), longOne.left(400), QString(400, 'W'), "Two voices", "together", "", "Over the water"};
+    const double times[] = {0, 3.8, 4, 4.12, 4.28, 4.62, 5, 5.38, 6, 6.6, 7.2, 7.8, 8.4, 8.4, 9.2, 10};
+    QJsonArray rows;
+    for (int i = 0; i < lyrics.size(); ++i)
+        rows << QJsonObject{{"at", times[i]}, {"text", lyrics[i]}};
+    for (const auto [w, h] : {std::pair{480, 300}, {800, 600}, {1366, 768}, {1920, 1080}, {420, 900}, {1900, 420}, {1024, 720}}) {
+        Stage s(20, w, h);
+        s.scene.scale = w == 1024 ? 1.5f : 1;
+        s.scene.resize(w, h);
+        s.scene.act({0, Act::Go, int(Place::Words)});
+        s.run(.5);
+        const auto send = [&](const QJsonArray &v) {
+            s.invented.say({{"words", QJsonObject{{"key", s.player.words().key}, {"lines", v}}}});
+        };
+        send(rows);
+        std::minstd_rand seed(7919 + w);
+        int seen = 0, stillFrames = 0;
+        std::map<int, float> previous;
+        int previousCue = -1;
+        float previousX = 0;
+        for (int frame = 0; frame < 504; ++frame) {
+            const double at = frame / 24. + (seed() % 15) * .001;
+            s.invented.say({{"now", QJsonObject{{"position", at}, {"playing", false}, {"waiting", true}, {"length", 90}}}}); // the clock stands, see quick()
+            for (int k = 0; k < 4; ++k)
+                QCoreApplication::processEvents();
+            const double now = s.player.position();
+            s.scene.advance(1. / 24);
+            const std::string where = " at " + std::to_string(w) + "x" + std::to_string(h) + ", frame " + std::to_string(frame);
+            const int i = int(std::upper_bound(std::begin(times), std::end(times), now) - std::begin(times)) - 1;
+            const auto *art = s.spot(Act::Up);
+            if (!art || art->box.y < h / 2) {
+                check(h == 300 || i == 10 || i == 11, "no song in a strip" + where);
+                previous.clear();
+                previousCue = -1;
+                continue; // the list is calmer when even a whole window won't hold the text
+            }
+            const auto *d = s.scene.drift();
+            if (!d)
+                return check(false, "no drifting words" + where);
+            const auto &all = d->visible();
+            if (i != 14) {
+                const auto *hand = s.scene.inHand();
+                if (all.empty() || !hand || i < 0)
+                    return check(false, "nothing is sung" + where);
+                const QString text = i == 13 ? "Two voices   together" : lyrics[i];
+                check(hand->name == text && all.front().text == text && all.front().strength == 1, "wrong or faint line" + where);
+                const Box b = hand->box;
+                check(b.x >= 0 && b.x + b.w <= w && b.w > 1, "cut at a bank" + where);
+                if (i >= 8 && i <= 11)
+                    check(all.front().rows > 1, "a long line is squeezed onto one row" + where);
+                const float x = b.x + b.w / 2;
+                stillFrames = previousCue == i && x == previousX ? stillFrames + 1 : 0;
+                check(stillFrames != 3, "the current leaves the words standing still" + where);
+                previousX = x;
+                previousCue = i;
+                ++seen;
+            }
+            // Count a disappearing or newly visible line as crossing zero.
+            std::map<int, float> strengths;
+            for (const auto &a : all) {
+                strengths[a.index] = a.strength;
+                if (!previous.empty())
+                    check(std::abs(a.strength - previous[a.index]) < .24f, "a line flashes" + where);
+                check(a.box.y >= 44 && a.box.y + a.box.h <= art->box.y, "over the search or song" + where);
+                if (&a != &all.front() || i == 14)
+                    check(a.strength < 1.f && (a.strength < .8f || std::abs(times[a.index] - now) < .20 ||
+                          (a.index + 1 < lyrics.size() && std::abs(times[a.index == 12 ? 14 : a.index + 1] - now) < .20)),
+                          "a second voice is as strong" + where);
+                for (const auto &b : all)
+                    if (&a != &b)
+                        check(a.box.x + a.box.w <= b.box.x + .01f || b.box.x + b.box.w <= a.box.x + .01f ||
+                              a.box.y + a.box.h <= b.box.y + .01f || b.box.y + b.box.h <= a.box.y + .01f, "lines overlap" + where);
+            }
+            for (const auto &[id, strength] : previous)
+                if (!strengths.contains(id))
+                    check(strength < .24f, "a line vanishes" + where);
+            previous = std::move(strengths);
+        }
+        check(h == 300 ? !s.scene.drift() : seen > 440, "not enough of the song in view at " + std::to_string(w));
+        send({QJsonObject{{"at", -1}, {"text", "never timed"}}});
+        s.run(.5);
+        check(!s.scene.drift() && s.row("never timed"), "untimed words drift");
+    }
+    // Where a line is too long to drift, the list costs no more than one of untimed words.
+    Stage s;
+    s.scene.act({0, Act::Go, int(Place::Words)});
+    s.run(.5);
+    const auto each = [&](double at) {
+        const QString words = QString("wide water ").repeated(9000);
+        s.invented.say({{"words", QJsonObject{{"key", s.player.words().key}, {"lines", QJsonArray{QJsonObject{{"at", at}, {"text", words}}}}}},
+                        {"now", QJsonObject{{"position", 10}, {"playing", true}, {"length", 90}}}});
+        s.run(1);
+        check(!s.scene.drift() && s.player.words().lines.size() == 1, "the long line isn't in a list");
+        double least = 1e9;
+        for (int i = 0; i < 5; ++i) { // whatever else the computer does meanwhile
+            QElapsedTimer t;
+            t.start();
+            for (int k = 0; k < 6; ++k)
+                s.scene.advance(1 / 60.);
+            least = std::min(least, double(t.nsecsElapsed()) / 6e6);
+        }
+        return least;
+    };
+    const double untimed = each(-1), timed = each(0);
+    std::printf("a very long line in the list: %.2f ms, untimed %.2f ms\n", timed, untimed);
+    check(timed < 3 * untimed + 1, "a line too long to drift is shaped for each picture");
+}
+
+// Look at successive pictures, including the time when the rows have already
+// taken over the controls but the letters are still going under.
+void carried()
+{
+    for (const auto [w, h] : {std::pair{480, 300}, {800, 600}, {1280, 720}, {1366, 768}, {1920, 1080}, {420, 900}, {1900, 420}, {1024, 720}}) {
+        Stage s(40, w, h);
+        s.scene.scale = w == 1024 ? 1.5f : 1;
+        s.scene.resize(w, h);
+        s.scene.act({0, Act::Go, int(Place::Words)});
+        s.run(.3);
+        QJsonArray rows;
+        const auto verse = s.invented.verse(0);
+        for (int i = 0; i < 50; ++i)
+            rows << QJsonObject{{"at", i * 3.6 + (i % 3) * .4}, {"text", verse[i % verse.size()]}};
+        s.invented.say({{"words", QJsonObject{{"key", s.player.words().key}, {"lines", rows}}}});
+        double at = 0;
+        bool playing = true, waiting = false;
+        const auto tick = [&] {
+            s.invented.say({{"now", QJsonObject{{"playing", playing}, {"waiting", waiting}, {"position", at}, {"length", 200}}}});
+            for (int k = 0; k < 4; ++k)
+                QCoreApplication::processEvents();
+            s.scene.advance(1. / 60);
+            if (playing)
+                at += 1. / 60;
+        };
+        tick();
+        const std::string where = " at " + std::to_string(w) + "x" + std::to_string(h);
+        if (h == 300) {
+            for (int k = 0; k < 60; ++k)
+                tick();
+            check(!s.scene.drift() && s.scene.inHand(), "no small reading list" + where);
+            continue;
+        }
+        bool jumped = false, pushed = false;
+        double water = 0, words = 0;
+        const auto motion = [&](int frames) {
+            for (int f = 0; f < frames; ++f) {
+                if (!s.scene.drift())
+                    return check(false, "lost the drift" + where);
+                const auto before = s.scene.drift()->visible();
+                const auto &r = s.scene.water();
+                std::map<int, std::pair<float, float>> flow;
+                for (const auto &a : before) {
+                    const int x = std::clamp(int((a.box.x + a.box.w / 2) / r.cell), 0, r.columns - 1);
+                    const int y = std::clamp(int(middle(a.box) / r.cell), 0, r.rows - 1);
+                    const size_t k = size_t(y * r.columns + x);
+                    flow[a.index] = {r.vx[k] * r.cover() / 60, r.vy[k] * r.cover() / 60};
+                }
+                tick();
+                if (!s.scene.drift())
+                    return check(false, "lost the drift" + where);
+                for (const auto &b : s.scene.drift()->visible())
+                    for (const auto &a : before) {
+                        if (a.index != b.index)
+                            continue;
+                        const auto [vx, vy] = flow.at(a.index);
+                        const float dx = b.box.x + b.box.w / 2 - a.box.x - a.box.w / 2;
+                        const float dy = middle(b.box) - middle(a.box);
+                        water += std::hypot(vx, vy);
+                        words += std::hypot(dx, dy);
+                        // Near a bank a line can travel more slowly than the water.
+                        const float excess = std::max(std::abs(dx) - std::abs(vx), std::abs(dy) - std::abs(vy));
+                        if (!pushed && excess > 3.1f) {
+                            pushed = true;
+                            check(false, "a neighbour jumps" + where + " at " + std::to_string(at));
+                        }
+                        if (!jumped && a.strength == 1 && b.strength == 1 &&
+                            (std::abs(dy - vy) > 1.3f + std::abs(vy) || excess > 1.6f)) {
+                            jumped = true;
+                            check(false, "the sung line jumps" + where + " at " + std::to_string(at));
+                        }
+                    }
+            }
+        };
+        motion(60 * 34);
+        check(water < 2.5 * words && words < 1.5 * water, "the river and the words in it don't go equally fast" + where + ": " + std::to_string(water / words));
+        const auto here = [&]() {
+            const auto *d = s.scene.drift();
+            return d && !d->visible().empty() ? d->visible().front().box : Box{};
+        };
+        const auto distance = [](Box a, Box b) { return std::hypot(a.x + a.w / 2 - b.x - b.w / 2, middle(a) - middle(b)); };
+        // In the tall view keep resizing as a line comes to the surface.
+        for (int k = 0; k < (w == 420 ? 160 : 2); ++k) {
+            if (!s.scene.drift())
+                return check(false, "no drifting words before resize" + where);
+            const auto old = s.scene.drift()->visible();
+            s.scene.resize(w + (k % 2 ? 0 : 2), h);
+            if (!s.scene.drift())
+                return check(false, "no drifting words after resize" + where);
+            for (const auto &a : old) {
+                const auto &all = s.scene.drift()->visible();
+                const auto b = std::find_if(all.begin(), all.end(), [&](const auto &v) { return v.index == a.index; });
+                check(b != all.end() && distance(a.box, b->box) < 3, "a tiny resize throws the words elsewhere" + where);
+            }
+            motion(1);
+        }
+        playing = false;
+        waiting = true;
+        const auto start = here();
+        motion(90);
+        check(distance(start, here()) > .5f, "the words stop while waiting for sound" + where);
+        waiting = false;
+        const auto pause = here();
+        motion(50);
+        check(distance(pause, here()) > .1f, "the words stop before the water" + where);
+        motion(670);
+        const auto rested = here();
+        motion(30);
+        check(distance(rested, here()) < .1f, "the words move after the water rests" + where);
+        const auto fade = [&] {
+            float last = 1;
+            const auto from = here();
+            for (int k = 0; k < 22; ++k) {
+                tick();
+                const auto *d = s.scene.drift();
+                const float level = d ? d->opacity() : 0;
+                check(level <= last && last - level < .13f, "the words vanish in a step" + where);
+                if (level > 0)
+                    check(distance(from, here()) < 2, "a fading line jumps" + where);
+                last = level;
+            }
+            check(last == 0, "the words don't leave" + where);
+        };
+        s.scene.wheel(1);
+        fade();
+        float level = 0;
+        for (int i = 0; i < 270; ++i) {
+            tick();
+            const auto *d = s.scene.drift();
+            const float up = d ? d->opacity() : 0;
+            check(up >= level && up - level < .13f, "the words reappear in a step" + where);
+            level = up;
+        }
+        check(s.scene.drift() && s.scene.drift()->opacity() == 1, "the drift doesn't return" + where);
+        s.scene.act({0, Act::Go, int(Place::Home)});
+        fade();
+        s.scene.act({0, Act::Go, int(Place::Words)});
+        for (int i = 0; i < 24; ++i)
+            tick();
+        s.scene.still = true;
+        fade();
+        s.scene.still = false;
+        for (int i = 0; i < 24; ++i)
+            tick();
+        s.scene.wheel(-1);
+        tick();
+        s.scene.act({0, Act::Go, int(Place::Home)});
+        tick();
+        check(s.scene.place() == Place::Home && s.scene.drift() && s.scene.drift()->opacity() > .8f,
+              "going Home interrupts the fade" + where);
+        at += 40;
+        tick();
+        check(!s.scene.drift(), "a seek leaves old words on the way out" + where);
+    }
+    Stage s;
+    s.scene.act({0, Act::Go, int(Place::Words)});
+    s.run(.4);
+    s.invented.say({{"words", QJsonObject{{"key", s.player.words().key}, {"lines", QJsonArray{QJsonObject{{"at", 0}, {"text", "Sil\aver\twater"}}}}}}});
+    s.run(.5);
+    check(s.row("Silver water"), "control marks in the water");
+    s.scene.still = true;
+    s.run(.6);
+    check(s.row("Silver water"), "control marks in the list");
+}
+
+// Lines sung within fractions of a second, looked at in many shifted moments: each has its strength and its size when its
+// time comes, though the ones before it still leave.
+void quick()
+{
+    const QStringList lyrics{"From the left", "and again", "and again", "あかりが水に", "水に映る明かり", "And on", "it goes on again", "over the hill", QString("Only the wind could tell where the little boats went ").repeated(2).trimmed()};
+    const double times[] = {0, 3.8, 4, 4.12, 4.28, 4.62, 5, 5.38, 6};
+    QJsonArray rows;
+    for (int i = 0; i < lyrics.size(); ++i)
+        rows << QJsonObject{{"at", times[i]}, {"text", lyrics[i]}};
+    int sung = 0, small = 0;
+    for (const auto [w, h] : {std::pair{800, 600}, {1024, 720}, {1902, 1062}, {1920, 1080}})
+        for (int seed = 0; seed < 6; ++seed) {
+            Stage s(20, w, h);
+            s.scene.scale = w == 1024 ? 1.5f : 1;
+            s.scene.resize(w, h);
+            s.scene.act({0, Act::Go, int(Place::Words)});
+            s.run(.5);
+            s.invented.say({{"words", QJsonObject{{"key", s.player.words().key}, {"lines", rows}}}});
+            std::minstd_rand draw(seed * 31 + 5);
+            const int rate = seed % 3 == 0 ? 24 : seed % 3 == 1 ? 30 : 60;
+            const double shift = (draw() % 40) * .001;
+            for (int f = rate * 3 / 2; f < rate * 63 / 10; ++f) { // waiting: the clock stands, whatever else the computer does
+                s.invented.say({{"now", QJsonObject{{"position", f / double(rate) + shift + (draw() % 25) * .001}, {"playing", false}, {"waiting", true}, {"length", 90}}}});
+                for (int k = 0; k < 4; ++k)
+                    QCoreApplication::processEvents();
+                const double now = s.player.position();
+                s.scene.advance(1. / rate);
+                const auto *d = s.scene.drift();
+                if (!d || d->visible().empty())
+                    return check(false, "no drifting words at " + std::to_string(w));
+                const auto &one = d->visible().front();
+                if (now < times[one.index] || (one.index + 1 < lyrics.size() && now >= times[one.index + 1]))
+                    continue;
+                ++sung;
+                small += d->growth(one.index) < .95f;
+                check(one.strength == 1, "a quick line is faint at " + std::to_string(w) + ", " + std::to_string(now));
+            }
+        }
+    std::printf("  %d of %d looks at a quick line find it small\n", small, sung);
+    check(sung > 3000 && small < 25, "quick lines are sung while they are small");
+}
+
+// Look through handovers as well as the quieter middle of each line.
+// Compare with the shaped text, since a two-row line can have a tall box
+// even when the letters in it have shrunk to almost nothing.
+void fullSize()
+{
+    for (const auto [w, h] : {std::pair{800, 600}, {420, 900}, {480, 640}, {640, 480}, {1280, 720}, {1024, 720}, {1902, 1062}})
+        for (const unsigned seed : {71u, 991u}) {
+            QTemporaryDir dir;
+            std::minstd_rand draw(seed);
+            QImage cover(160, 160, QImage::Format_RGB32);
+            for (int y = 0; y < cover.height(); ++y)
+                for (int x = 0; x < cover.width(); ++x)
+                    cover.setPixel(x, y, qRgb((x + seed) % 256, (y + x) % 256, (x * y / seed) % 256));
+            check(cover.save(dir.filePath("one.png")), "no test cover");
+            Stage s(40, w, h, dir.path());
+            s.scene.scale = w == 1024 ? 1.5f : 1;
+            s.scene.resize(w, h);
+            s.scene.act({0, Act::Go, int(Place::Words)});
+            s.run(.4);
+            QStringList verse = s.invented.verse(0);
+            verse.removeAll("");
+            QJsonArray rows;
+            std::vector<double> times;
+            double at = 0;
+            for (int i = 0; i < 28; ++i) {
+                QString words = verse[draw() % verse.size()];
+                if (draw() % 3 == 0)
+                    words += " " + verse[draw() % verse.size()];
+                times.push_back(at);
+                rows << QJsonObject{{"at", at}, {"text", words}};
+                at += 1.8 + (draw() % 260) * .01;
+            }
+            s.invented.say({{"words", QJsonObject{{"key", s.player.words().key}, {"lines", rows}}}});
+            const auto view = playlists(w, h, s.scene.scale);
+            std::map<int, Drift::Visible> last;
+            float least = 1, most = 0;
+            const std::string where = " at " + std::to_string(w) + "x" + std::to_string(h) + ", seed " + std::to_string(seed);
+            for (int frame = 0; frame < 60 * 40; ++frame) {
+                s.invented.say({{"now", QJsonObject{{"position", frame / 60.}, {"playing", true}, {"length", 100}}}});
+                for (int k = 0; k < 4; ++k)
+                    QCoreApplication::processEvents();
+                const auto &r = s.scene.water();
+                s.scene.advance(1. / 60);
+                const auto *d = s.scene.drift();
+                if (!d || d->visible().empty())
+                    return check(false, "lost the words" + where);
+                const auto &sung = d->visible().front();
+                const int i = sung.index;
+                check(sung.strength == 1 && sung.box.x >= 0 && sung.box.x + sung.box.w <= w, "sung line cut or faint" + where);
+                least = std::min(least, d->growth(i)); // from its first moment on
+                std::map<int, Drift::Visible> seen;
+                for (const auto &a : d->visible()) {
+                    const Box b = a.box;
+                    check(b.y >= view.rows.y && b.y + b.h <= view.rows.y + view.rows.h, "over a bank" + where);
+                    for (const auto &[id, other] : seen) {
+                        const Box q = other.box;
+                        check(b.y + b.h <= q.y + .01f || q.y + q.h <= b.y + .01f, "lines overlap" + where);
+                    }
+                    const auto old = last.find(a.index);
+                    const float prior = old == last.end() ? 0 : old->second.strength;
+                    if (frame > 2)
+                        check(std::abs(a.strength - prior) < .15f, "a line appears or fades in a step" + where);
+                    if (old != last.end()) {
+                        const Box q = old->second.box;
+                        const float x = q.x + q.w / 2, y = middle(q);
+                        const int col = std::clamp(int(x / r.cell), 0, r.columns - 1);
+                        const int row = std::clamp(int(y / r.cell), 0, r.rows - 1);
+                        const size_t k = size_t(row * r.columns + col);
+                        const float dx = std::abs(b.x + b.w / 2 - x) - std::abs(r.vx[k]) * r.cover() / 60;
+                        const float dy = std::abs(middle(b) - y) - std::abs(r.vy[k]) * r.cover() / 60;
+                        most = std::max(most, std::max(dx, dy));
+                        if (prior == 1 && a.strength == 1)
+                            check(std::max(dx, dy) < 1.6f, "the singer jumps" + where);
+                    }
+                    seen.emplace(a.index, a);
+                }
+                for (const auto &[id, a] : last)
+                    if (!seen.contains(id))
+                        check(a.strength < .15f, "a line vanishes" + where);
+                last = std::move(seen);
+            }
+            check(most < 3.1f, "a neighbour jumps" + where);
+            check(least >= .90f, "letters shrink to " + std::to_string(least) + " of their size" + where);
+        }
+}
+
+void reading()
+{
+    Stage s;
+    s.invented.playing = false;
+    s.invented.position = 17.6;
+    s.invented.tellNow();
+    s.scene.act({0, Act::Go, int(Place::Words)});
+    s.run(1);
+    const auto *line = s.scene.inHand();
+    if (!line || line->n != 5 || !s.spot(Act::Up) || s.spot(Act::Up)->box.y < s.h / 2)
+        return check(false, "the current line isn't above the strip on entry");
+    const auto b = line->box;
+    s.run(2);
+    line = s.scene.inHand();
+    check(line && std::abs(line->box.x - b.x) + std::abs(line->box.y - b.y) < .1, "paused words move");
+    s.scene.finger(Scene::Finger::Comes, b.x + b.w / 2, middle(b), 1);
+    s.scene.finger(Scene::Finger::Goes, b.x + b.w / 2, middle(b), 1.1);
+    s.run(.2);
+    check(std::abs(s.player.position() - 17) < .1, "touch doesn't sing a drifting line");
+    s.scene.wheel(1);
+    s.run(1);
+    check(s.scene.inHand() && s.scene.inHand()->n == 6 && s.scene.things().contains(s.scene.inHand()->id), "wheel doesn't open the reading list");
+    s.scene.bends = true;
+    s.key(Qt::Key_Up);
+    s.run(3.5);
+    check(s.scene.inHand() && s.scene.things().contains(s.scene.inHand()->id), "the list leaves early");
+    s.run(1);
+    check(s.spot(Act::Up) && s.spot(Act::Up)->box.y > s.h / 2, "the strip doesn't come back");
+    s.invented.position = 44.6;
+    s.invented.tellNow();
+    s.run(.1);
+    check(s.scene.inHand() && s.scene.inHand()->n == 13, "after a seek the previous words remain");
+    s.scene.still = true;
+    s.run(.5);
+    check(s.scene.inHand() && s.scene.things().contains(s.scene.inHand()->id), "the words still drift without motion");
+}
+
 void sings()
 {
     Stage s;
@@ -1923,6 +2701,10 @@ void sings()
             t.key(Qt::Key_Tab);
         t.invented.position = 3.5;
         t.invented.tellNow();
+        t.run(1.5);
+        check(t.scene.drift() && !t.scene.drift()->visible().empty() && t.scene.drift()->visible().front().rows >= 2, "the long line doesn't wrap in the water");
+        t.key(Qt::Key_Down);
+        t.key(Qt::Key_Up);
         t.run(1.5);
         std::vector<Thing> parts;
         for (const auto &[id, q] : t.scene.things())
@@ -1986,7 +2768,7 @@ void sings()
         }
     }
     // Whose words they are is said where they are read, whole and clear of them; not of the listener's own.
-    for (const auto [w, h] : {std::pair{480, 300}, {480, 700}, {900, 400}, {1100, 700}, {1366, 768}, {1902, 1062}, {2560, 1440}})
+    for (const auto [w, h] : {std::pair{480, 300}, {480, 700}, {900, 400}, {1100, 700}, {1366, 768}, {1902, 1062}, {2560, 1440}, {3440, 1440}, {3840, 2160}})
         for (const bool bends : {false, true}) {
             Stage t(20, w, h);
             const std::string at = " at " + std::to_string(w) + "x" + std::to_string(h) + (bends ? " on the bend" : "");
@@ -2005,6 +2787,7 @@ void sings()
                     check(false, "nobody says whose words they are" + at);
                     break;
                 }
+                check(f->w / (f->h / Inks::height) + 1 >= wide("from " + t.invented.wordsFrom, plain(f->letters / 1.4f / (f->h / Inks::height))), "whose words they are is cut" + at);
                 check(f->x >= 0 && f->x + f->w <= float(w) && f->y >= 0 && f->Y + f->letters * .4f < float(h) && f->letters / 1.4f > 9, "whose words they are can't be read" + at + ": " + std::to_string(f->letters));
                 for (const auto &[id, q] : t.scene.things())
                     if (isRow(id) && q.wanted && q.V * (1 - q.D) > .06f)
@@ -2032,6 +2815,10 @@ void sentencesOf()
     check(of({{1, "one"}, {199.9, "too late"}}).size() == 1, "a line comes up at the very end");
     for (const Sentence &s : of({{3, "same"}, {3, "same"}, {2, "back"}, {0, "again"}}))
         check(s.letGo > s.from, "a line goes before it comes");
+    a = of(std::vector<Player::Line>(5000, {0, "all of it at once "}));
+    check(a.size() == 1 && a[0].words.size() == 90, "a whole song at one time is one endless line");
+    a = of({{0, QString(1 << 20, 'a')}});
+    check(a.size() == 1 && a[0].words[0].text.size() <= 200, "a word without an end");
 }
 
 // The line that is sung stands under the signs, word by word, and goes with the current.
@@ -2070,6 +2857,18 @@ void sung()
         to(3.4 * 2 + 1.5); // in the middle of a line
         on(.3);
         check(words(true).size() == 4, "what was sung isn't there" + at);
+        const auto replace = [&](const QJsonArray &lines) {
+            s.invented.say({{"words", QJsonObject{{"key", s.player.playing()}, {"lines", lines}}}});
+            s.run(.3);
+        };
+        replace({QJsonObject{{"at", 8}, {"text", "Changed"}}});
+        check(words(true).size() == 1, "the old words stay after a replacement" + at);
+        replace({});
+        check(words(true).empty(), "the old words stay after an empty replacement" + at);
+        s.player.askForWords();
+        to(3.4 * 2 + 1.5);
+        on(.3);
+        check(words(true).size() == 4, "the old words cannot come back" + at);
         to(3.4 * 4 + .5); // nothing is sung
         check(words(true).empty(), "words where nothing is sung" + at);
         to(3.4 * 2 + 1.5);
@@ -2082,7 +2881,7 @@ void sung()
         check(words(true).empty(), "the line can't be left out" + at);
         s.key(Qt::Key_Right);
         s.run(2.5);
-        check(s.asked("words").size() == 1, "words are asked for though nobody wants them" + at);
+        check(s.asked("words").size() == 2, "words are asked for though nobody wants them" + at);
     }
     Stage low(260, 480, 300); // no room
     low.run(2);
@@ -2105,7 +2904,7 @@ void equaliser()
                 return q;
         return Scene::Spot{};
     };
-    check(row("Equaliser").name == "Equaliser, Flat" && row("Live lyrics").name.contains("lrclib.net"), "the settings don't say it");
+    check(row("Equaliser").name == "Equaliser, Flat" && row("Find lyrics on lrclib.net").name.contains("lrclib.net"), "the settings don't say it");
     s.scene.act(row("Equaliser"));
     s.run(.5);
     check(s.scene.place() == Place::Sound && s.scene.inHand() && s.scene.inHand()->name == "Flat, chosen", "the sounds aren't there");
@@ -2118,7 +2917,7 @@ void equaliser()
     s.key(Qt::Key_Escape);
     check(s.scene.place() == Place::Settings, "there is no way back");
     s.run(.3);
-    s.scene.act(row("Live lyrics"));
+    s.scene.act(row("Find lyrics on lrclib.net"));
     check(s.last("sung", "false"), "the sung line can't be left out");
 }
 
@@ -2186,13 +2985,13 @@ void itself()
         s.invented.self["goes"] = true;
         s.invented.tellSelf();
         s.key(Qt::Key_Home);
-        for (int i = 0; i < 5; ++i, s.key(Qt::Key_Down))
+        for (int i = 0; i < 6; ++i, s.key(Qt::Key_Down))
             whole();
         s.invented.self["also"] = "sources.example"; // those of added sources, too
         s.invented.tellAddOn("youtube", {{"here", true}});
         s.invented.tellSelf();
         s.key(Qt::Key_Home);
-        for (int i = 0; i < 6; ++i, s.key(Qt::Key_Down))
+        for (int i = 0; i < 7; ++i, s.key(Qt::Key_Down))
             whole();
         check(s.row("Remove Afloat, nothing else goes"), "it isn't said that sources stay" + where);
         s.key(Qt::Key_Home);
@@ -2289,7 +3088,7 @@ void itself()
 // outside, and the keys reach it all.
 void settings()
 {
-    static const QHash<QString, QString> here{{"Live lyrics", "Live lyrics, from lrclib.net"}, {"Equaliser", "Equaliser: Flat"}, {"Every song equally loud", "All equally loud"}, {"Similar songs after the last one", "Then similar songs"}, {"Afloat", "Afloat 1.0"}};
+    static const QHash<QString, QString> here{{"Equaliser", "Equaliser: Flat"}, {"Afloat", "Afloat 1.0"}};
     using Act = Scene::Act;
     const auto rows = [](const Stage &s) {
         QStringList v;
@@ -2322,7 +3121,7 @@ void settings()
             check(in.box.x >= -20 && in.box.y >= 0 && in.box.x + in.box.w <= w + 20 && in.box.y + in.box.h <= h, in.name.toStdString() + " lies outside" + where);
             const auto t = s.scene.things().find(in.id / 8 * 8 + Name);
             const QString name = in.name.section(", ", 0, 0);
-            if (round && t != s.scene.things().end() && name != "How the river runs" && name != "When you drag the river") {
+            if (round && t != s.scene.things().end() && name != "The river is" && name != "Drag it and it") {
                 const float scale = t->second.h / Inks::height, size = t->second.letters / 1.4f / scale;
                 check(t->second.w / scale >= wide(here.value(name, name), {Face::Serif, size, 500, false, .015f}), "cut: " + name.toStdString() + where);
                 check(size * scale >= 14, "small: " + name.toStdString() + where + ", " + std::to_string(size * scale));
@@ -2332,6 +3131,8 @@ void settings()
             s.run(.4);
         }
         check(seen.filter("lrclib.net").size() == 1, "where the lyrics come from isn't said" + where);
+        for (const char *name : {"Lists along a curve", "Clean up song titles", "Find lyrics on lrclib.net", "Bright river for bright covers", "Equal loudness", "Keep playing similar songs"})
+            check(seen.filter(QString(name) + ", ").size() == 1, std::string("missing ") + name + where);
         check(seen.size() == 13, std::to_string(seen.size()) + " settings are reached by the keys" + where);
 
         // Those that lie further from the one in hand, too, closer to each other: each where it is seen.
@@ -2429,7 +3230,7 @@ void settings()
             for (size_t i = 0; i < all.size(); ++i) {
                 if (all[i].act != Act::Row && all[i].act != Act::Way)
                     continue;
-                if (const QString name = all[i].name.section(", ", 0, 0); name == "Tidy titles" || name == "Live lyrics") {
+                if (const QString name = all[i].name.section(", ", 0, 0); name == "Clean up song titles" || name == "Find lyrics on lrclib.net") {
                     const Thing &t = s.scene.things().at(all[i].id);
                     const float scale = t.h / Inks::height;
                     check(t.w / scale >= wide(here.value(name, name), {Face::Serif, t.letters / 1.4f / scale, 500, false, .015f}), "cut beside a long title: " + name.toStdString() + where);
@@ -2453,7 +3254,7 @@ void settings()
         s.run(1);
         s.scene.shortcut(Qt::Key_Comma, Qt::ControlModifier);
         s.run(1);
-        check(rows(s).filter("Live lyrics, off").filter("lrclib.net").size() == 1, "lrclib.net isn't said while they are off at " + std::to_string(w));
+        check(rows(s).filter("Find lyrics on lrclib.net, off").size() == 1, "lrclib.net isn't said while they are off at " + std::to_string(w));
     }
 
     // Each way of what has more than two; and the lowest of the river's is that nothing moves, and it stays so.
@@ -2475,21 +3276,21 @@ void settings()
             }
         check(false, "no way " + name.toStdString());
     };
-    way("How the river runs: slow");
+    way("The river is: slow");
     check(s.scene.calm == 1 && !s.scene.still && told == 1, "it doesn't run slowly");
-    way("How the river runs: lively");
+    way("The river is: lively");
     check(s.scene.calm == 0 && !s.scene.still && told == 2, "it isn't lively");
-    way("How the river runs: nothing moves");
+    way("The river is: still");
     check(s.scene.still && told == 3 && s.scene.place() == Place::Settings, "something moves");
-    way("How the river runs: nothing moves");
+    way("The river is: still");
     check(s.scene.still && told == 3 && s.scene.place() == Place::Settings, "what is chosen isn't left alone");
-    way("How the river runs: usual");
+    way("The river is: usual");
     check(!s.scene.still && s.scene.calm == .5f && told == 4, "it doesn't move again");
-    way("When you drag the river: lights up");
+    way("Drag it and it: lights up");
     check(s.scene.hand == Scene::Light && told == 5, "the hand doesn't light");
-    way("When you drag the river: stirs");
+    way("Drag it and it: stirs");
     check(s.scene.hand == Scene::Wake && told == 6, "the hand doesn't stir");
-    way("When you drag the river: comes along");
+    way("Drag it and it: comes along");
     check(s.scene.hand == Scene::Along && told == 7, "it doesn't come along");
     Stage kept(30, 1366, 768); // as the window opens it after an evening without movement
     kept.scene.still = true;
@@ -2497,7 +3298,7 @@ void settings()
     kept.run(1);
     kept.scene.shortcut(Qt::Key_Comma, Qt::ControlModifier);
     kept.run(1);
-    check(kept.scene.still && rows(kept).contains("How the river runs, nothing moves"), "it moves though it was off");
+    check(kept.scene.still && rows(kept).contains("The river is, still"), "it moves though it was off");
 }
 
 // Threads are seen in the settings and nowhere else; the ways in and out of there.
@@ -2695,7 +3496,7 @@ void server()
         s.run(1.2);
         check(s.asked("find").isEmpty() && s.asked("search").isEmpty() && s.asked("people").isEmpty() && s.asked("folder").isEmpty(), "what is for a server is searched for " + when);
         for (const Scene::Spot &q : s.scene.spots())
-            check(!q.name.contains("hunter"), "the password can be read " + when);
+            check(!q.name.contains("hunter") || (q.id == typedId && !s.scene.hides()), "the password can be read " + when); // but the next address, by whoever hears it as by whoever sees it
     };
     const auto values = [](Stage &s) {
         s.run(.1);
@@ -2729,15 +3530,7 @@ void server()
             if (state == 8)
                 s.invented.tellServer({{"note", trust}, {"plain", true}});
             s.run(.8);
-            int offers = 0;
-            std::vector<Scene::Spot> all;
-            for (const Scene::Spot &q : s.scene.spots())
-                if (q.id >= whoId && q.id < whoId + 8 && ++offers) {
-                    all.push_back(q);
-                    check(q.box.x >= 0 && q.box.y >= 0 && q.box.x + q.box.w <= float(w) + 1 && q.box.y + q.box.h <= float(h), q.name.toStdString() + " lies outside" + where);
-                }
-            for (size_t i = 1; i < all.size(); ++i)
-                check(all[i].box.y >= all[i - 1].box.y + .6f * all[i - 1].box.h || all[i].box.x >= all[i - 1].box.x + all[i - 1].box.w - 1, "two offers lie on each other" + where);
+            const int offers = s.offers(where);
             const int many[] = {0, 2, 2, 2, 2, 2, 3, 1, 2}; // where it is low there is no room for one of three
             check(offers == many[state] || (state == 6 && h <= 640 && offers == 2 && s.spot(Act::Again) && s.spot(Act::Leave)), std::to_string(offers) + " offers" + where);
             check(!s.goesTo().isEmpty() && s.scene.threads() == 0, "nothing is said" + where);
@@ -2933,7 +3726,6 @@ void server()
     check(s.row("Sources, 3 of 3 on"), "the settings count one that nobody has");
 }
 
-// The program that YouTube needs: which one runs, who keeps it up to date, and one press that changes that.
 // Playlists of a file: what they bring and what then leaves the computer is asked first, wherever one is.
 void imports()
 {
@@ -2961,7 +3753,8 @@ void imports()
                     check(t.X + t.S * t.aspect <= float(w) + 6, "the text runs out of the window" + where);
                 }
             check(under > 0, "nothing is to be read" + where);
-            for (const auto *q : {yes, no})
+            check(s.spot(Act::Yes) && s.spot(Act::CallOff), "the answers disappeared" + where);
+            for (const auto *q : {s.spot(Act::Yes), s.spot(Act::CallOff)})
                 if (q)
                     check(q->box.x >= 0 && q->box.x + q->box.w <= float(w) + 1 && q->box.y + q->box.h <= float(h) && q->box.y + q->box.h / 2 > under, q->name.toStdString() + " lies outside or on the text" + where);
         }
@@ -3027,6 +3820,7 @@ void imports()
     check(s.asked("wrong").size() == 1 && !s.spot(Act::Wrong), "it isn't said that it is another song");
 }
 
+// The program that YouTube needs: which one runs, who keeps it up to date, and one press that changes that.
 void upkeep()
 {
     using Act = Scene::Act;
@@ -3050,15 +3844,7 @@ void upkeep()
             Stage s(30, w, h);
             s.invented.tellSources("youtube", {{"on", state != 4}, {"trouble", state == 3 ? "yt-dlp couldn't be fetched: github.com can't be reached." : ""}, {"tool", QJsonObject{{"name", "yt-dlp"}, {"version", state == 1 ? "" : "2027.01.05"}, {"ours", state != 5}, {"kept", state != 2}}}});
             open(s);
-            std::vector<Scene::Spot> all;
-            for (const Scene::Spot &q : s.scene.spots())
-                if (q.id >= whoId && q.id < whoId + 8) {
-                    all.push_back(q);
-                    check(q.box.x >= 0 && q.box.y >= 0 && q.box.x + q.box.w <= float(w) + 1 && q.box.y + q.box.h <= float(h), q.name.toStdString() + " lies outside" + where);
-                }
-            for (size_t i = 1; i < all.size(); ++i)
-                check(all[i].box.y >= all[i - 1].box.y + .6f * all[i - 1].box.h || all[i].box.x >= all[i - 1].box.x + all[i - 1].box.w - 1, "two offers lie on each other" + where);
-            check(all.size() == (state == 4 ? 1 : 2) && !s.spot(state == 2 ? Act::Leaves : Act::Keeps) && !s.spot(Act::Leaves) == (state == 2 || state == 4), "it offers the wrong things" + where);
+            check(s.offers(where) == (state == 4 ? 1 : 2) && !s.spot(state == 2 ? Act::Leaves : Act::Keeps) && !s.spot(Act::Leaves) == (state == 2 || state == 4), "it offers the wrong things" + where);
             const QString says = s.goesTo();
             const bool right = state == 0 ? says.endsWith("which Afloat fetches from github.com and keeps up to date. Now version 2027.01.05 runs.") : state == 1 ? says.endsWith("keeps up to date.") : state == 2 ? says.endsWith("which you keep up to date yourself. Now version 2027.01.05 runs.") : state == 3 ? says.startsWith("yt-dlp couldn't be fetched") : state == 5 ? says.endsWith("Now your own runs, version 2027.01.05.") : !says.contains("yt-dlp");
             check(right, "it says " + says.toStdString() + where);
@@ -3086,7 +3872,11 @@ void upkeep()
         }
         check(s.asked("source").isEmpty(), "YouTube was turned off with it");
     }
-    // What a song waits for is said as long as it does.
+}
+
+// What a song waits for is said as long as it does.
+void waiting()
+{
     Stage s(30, 1366, 768);
     s.run(1);
     const auto now = [&](bool waiting, const char *note) { s.invented.say({{"now", QJsonObject{{"playing", true}, {"waiting", waiting}, {"position", 0}, {"length", 100}, {"note", note}}}}); };
@@ -3101,6 +3891,13 @@ void upkeep()
     check(stands(), "it isn't said what the song waits for");
     s.run(20);
     check(stands(), "after a while it isn't said any more");
+    s.scene.act({0, Scene::Act::Go, int(Place::Likes)});
+    s.run(1);
+    s.key(Qt::Key_Down);
+    s.run(1);
+    const auto &things = s.scene.things();
+    check(s.speech().contains("Fetching yt-dlp") && things.contains(waitsId) && things.contains(aboutId + 5)
+          && waitsId != aboutId + 5, "waiting hides the position in the list");
     now(false, "");
     s.run(2);
     check(!stands(), "it is still said while the song plays");
@@ -3110,19 +3907,7 @@ void upkeep()
 void adds()
 {
     using Act = Scene::Act;
-    const auto wait = [](Stage &s) {
-        QElapsedTimer t;
-        for (t.start(); t.elapsed() < 400;)
-            s.run(.1), QThread::msleep(5);
-        s.run(.7);
-    };
-    const auto told = [](Stage &s) { // everything that is said there
-        QString all;
-        for (const Scene::Spot &q : s.scene.spots())
-            if (q.act == Act::None)
-                all += q.name + ' ';
-        return all;
-    };
+    const auto wait = [](Stage &s) { s.wait(400); };
     const auto lies = [](Stage &s, const std::string &where) { // inside, and on nothing else
         const auto &all = s.scene.spots();
         for (const Scene::Spot &q : all) {
@@ -3163,11 +3948,11 @@ void adds()
             check(seen.mid(1) == QStringList{"SoundCloud, add", "YouTube, add", "Home server, not connected", "Another source, from an address or a file"} && s.goesTo().startsWith("What you search for stays on this computer."), "it isn't said how they are" + where);
             const bool one = s.scene.threads() > 0;
             if (one)
-                check(told(s).contains("Add SoundCloud and YouTube") && told(s).contains(means), "it isn't said what a press does" + where);
+                check(s.speech().contains("Add SoundCloud and YouTube") && s.speech().contains(means), "it isn't said what a press does" + where);
             s.press(s.row("SoundCloud"), "SoundCloud" + where);
             s.run(.3);
             if (!one) { // no room for that: it has a page
-                check(s.scene.place() == Place::Source && s.asked("addsource").isEmpty() && told(s).contains(means), "it is added unsaid" + where);
+                check(s.scene.place() == Place::Source && s.asked("addsource").isEmpty() && s.speech().contains(means), "it is added unsaid" + where);
                 lies(s, where);
                 s.press(Act::Add);
             }
@@ -3182,7 +3967,7 @@ void adds()
                 check(s.scene.place() == was, "its page doesn't lead back" + where);
             }
             check(s.row("SoundCloud, on, sign in for your likes") && s.goesTo().startsWith("What you search for goes to SoundCloud."), "it isn't there" + where);
-            check(!told(s).contains("Add SoundCloud"), "it is still to be added" + where);
+            check(!s.speech().contains("Add SoundCloud"), "it is still to be added" + where);
 
             // And off again, once that is meant.
             s.press(s.row("SoundCloud"), "SoundCloud" + where);
@@ -3191,7 +3976,7 @@ void adds()
             lies(s, where);
             s.press(Act::Unadd);
             s.run(1);
-            check(s.asked("removesource").isEmpty() && told(s).contains("Remove SoundCloud from Afloat?") && s.spot(Act::CallOff), "it isn't asked back" + where);
+            check(s.asked("removesource").isEmpty() && s.speech().contains("Remove SoundCloud from Afloat?") && s.spot(Act::CallOff), "it isn't asked back" + where);
             lies(s, where);
             s.press(Act::CallOff);
             s.run(1);
@@ -3202,6 +3987,17 @@ void adds()
             wait(s);
             check(s.asked("removesource").size() == 1 && s.scene.place() == was && s.row("SoundCloud, add"), "it doesn't go" + where);
         }
+
+    // From the start its own page opens first, and says that nobody needs an account there.
+    for (const char *name : {"SoundCloud", "YouTube"}) {
+        Stage t(0, 1366, 768);
+        t.invented.bare();
+        t.invented.tellNow();
+        t.run(1);
+        t.press(t.row(name), name);
+        t.run(1);
+        check(t.scene.place() == Place::Source && t.asked("addsource").isEmpty() && t.speech().contains(means + " You don't need an account."), std::string("whether it needs an account isn't said: ") + name + ": " + t.speech().toStdString());
+    }
 
     // By the keys alone, and why it was in vain.
     Stage s(0, 1366, 768);
@@ -3217,7 +4013,7 @@ void adds()
     s.run(.05);
     s.key(Qt::Key_Return); // under way
     wait(s);
-    check(s.asked("addsource").size() == 1 && s.row("SoundCloud, not added, try again") && told(s).contains(s.invented.refuses) && told(s).contains("Add YouTube for songs from there. It is " + means), "it isn't said why, or what the other one means: " + told(s).toStdString());
+    check(s.asked("addsource").size() == 1 && s.row("SoundCloud, not added, try again") && s.speech().contains(s.invented.refuses) && s.speech().contains("Add YouTube for songs from there. It is " + means), "it isn't said why, or what the other one means: " + s.speech().toStdString());
     s.invented.refuses.clear();
     s.key(Qt::Key_Return);
     wait(s);
@@ -3234,13 +4030,13 @@ void adds()
     s.run(.2);
     s.key(Qt::Key_Return);
     wait(s);
-    check(s.scene.place() == Place::Who && told(s).contains(s.invented.refuses) && s.spot(Act::Unadd), "it isn't said why it stays: " + told(s).toStdString());
+    check(s.scene.place() == Place::Who && s.speech().contains(s.invented.refuses) && s.spot(Act::Unadd), "it isn't said why it stays: " + s.speech().toStdString());
     // To write on, or to leave, is a no.
     s.press(Act::Unadd);
     s.run(1);
     s.scene.write("an");
     s.run(.3);
-    check(!told(s).contains("Remove SoundCloud"), "it still asks");
+    check(!s.speech().contains("Remove SoundCloud"), "it still asks");
     s.key(Qt::Key_Escape);
     s.key(Qt::Key_Escape);
     s.run(.7);
@@ -3267,12 +4063,12 @@ void adds()
     // Somebody else's.
     s.press(s.row("Another source"), "another one");
     s.run(1);
-    check(s.scene.place() == Place::Another && told(s).contains("can do on this computer whatever you can") && s.spot(Act::Pick), "it isn't said what that is");
+    check(s.scene.place() == Place::Another && s.speech().contains("can do on this computer whatever you can") && s.spot(Act::Pick), "it isn't said what that is");
     s.scene.write("https://example.org/radio.afloat");
     s.run(.3);
     s.key(Qt::Key_Return);
     wait(s);
-    check(s.last("another", "https://example.org/radio.afloat") && told(s).startsWith("This source isn't from Afloat's makers. It is a program") && told(s).trimmed().endsWith("It calls itself: Ana's radio") && s.spot(Act::Yes) && s.spot(Act::Yes)->name == "Add it", "it isn't asked back: " + told(s).toStdString());
+    check(s.last("another", "https://example.org/radio.afloat") && s.speech().startsWith("This source isn't from Afloat's makers. It is a program") && s.speech().trimmed().endsWith("It calls itself: Ana's radio") && s.spot(Act::Yes) && s.spot(Act::Yes)->name == "Add it", "it isn't asked back: " + s.speech().toStdString());
     s.scene.write("x"); // nothing is to be written now
     s.key(Qt::Key_Return);
     check(s.asked("anotheryes").isEmpty() && s.scene.inHand() && s.scene.inHand()->name == "Cancel", "enter alone adds it");
@@ -3318,13 +4114,13 @@ void adds()
         const QString one = QString::fromUtf8(name);
         right.invented.tellMore({{"asks", one}});
         right.run(.5);
-        check(told(right).startsWith("This source isn't from Afloat's makers.") && told(right).trimmed().endsWith("It calls itself: " + (QChar(0x2068) + one + QChar(0x2069))), "a name turns the sentence: " + told(right).toStdString());
+        check(right.speech().startsWith("This source isn't from Afloat's makers.") && right.speech().trimmed().endsWith("It calls itself: " + (QChar(0x2068) + one + QChar(0x2069))), "a name turns the sentence: " + right.speech().toStdString());
     }
 
     // A long one isn't cut within a letter.
     right.invented.tellMore({{"asks", QString(29, 'a') + QString::fromUtf8("😀😀😀😀😀")}});
     right.run(.5);
-    check(told(right).contains("It calls itself: " + QString(29, 'a') + "…"), "a name is cut within a letter: " + told(right).toStdString());
+    check(right.speech().contains("It calls itself: " + QString(29, 'a') + "…"), "a name is cut within a letter: " + right.speech().toStdString());
 
     // All of the question is to be read, in a narrow window too: its end is what the program calls itself.
     for (const auto [w, h] : {std::pair{320, 640}, {320, 760}, {360, 640}, {360, 760}, {400, 760}, {480, 760}, {1280, 760}}) {
@@ -3362,13 +4158,13 @@ void adds()
         lost.invented.tellAddOn(id, {{"from", ""}});
     lost.run(1);
     lost.all();
-    check(lost.row("SoundCloud, not added") && told(lost).contains("doesn't know where SoundCloud and YouTube can be fetched") && !told(lost).contains("Add "), "it invites to what it can't: " + told(lost).toStdString());
+    check(lost.row("SoundCloud, not added") && lost.speech().contains("doesn't know where SoundCloud and YouTube can be fetched") && !lost.speech().contains("Add "), "it invites to what it can't: " + lost.speech().toStdString());
 
     // An Afloat that brings them along shows none of this.
     Stage usual(0, 1366, 768);
     usual.run(1);
     usual.all();
-    check(!usual.row("Another source") && !told(usual).contains("Add ") && usual.row("SoundCloud, on"), "a source can be added where none can");
+    check(!usual.row("Another source") && !usual.speech().contains("Add ") && usual.row("SoundCloud, on"), "a source can be added where none can");
     usual.press(usual.row("SoundCloud"), "SoundCloud");
     usual.run(1);
     check(!usual.spot(Act::Unadd), "it can be removed where it can't");
@@ -3678,13 +4474,13 @@ void sources()
                         s.scene.wheel(1);
                         s.run(1);
                     }
+                    const auto count = [&] { return s.asked("signout").size() + s.asked("signin").size() + s.asked("source").size() + s.asked("profile").size() + s.asked("folder").size() + s.asked("usualfolder").size(); };
+                    const auto had = count();
                     const Scene::Spot *row = s.row(source);
                     if (!row) {
                         check(false, "there is no " + std::string(source));
                         continue;
                     }
-                    const auto count = [&] { return s.asked("signout").size() + s.asked("signin").size() + s.asked("source").size() + s.asked("profile").size() + s.asked("folder").size() + s.asked("usualfolder").size(); };
-                    const auto had = count();
                     s.scene.point(row->box.x + 40, row->box.y + row->box.h * down);
                     s.run(.1);
                     for (int i = 0; i < 3; ++i) {
@@ -3795,6 +4591,89 @@ void nothing()
     s.run(1);
 }
 
+// The player says what there is before the window has a size. The start is laid out for the size it gets then.
+void early()
+{
+    Invented invented(0, {}, false);
+    Player player;
+    Scene scene{player};
+    player.open(invented.socket());
+    for (int i = 0; i < 200 && player.sources().empty(); ++i) {
+        QThread::msleep(2);
+        QCoreApplication::processEvents();
+    }
+    const auto names = [&] {
+        QStringList v;
+        for (const Scene::Spot &s : scene.spots())
+            if (s.act == Act::Row)
+                v << s.name;
+        return v;
+    };
+    const auto runs = [&] {
+        for (int i = 0; i < 60; ++i)
+            scene.advance(1 / 60.); // the player says nothing more
+    };
+    check(!player.sources().empty() && scene.spots().empty(), "the player hasn't said what there is, or something is laid out already");
+    const std::string wrong = scene.open(1280, 760);
+    check(wrong.empty(), wrong);
+    runs();
+    const QStringList now = names();
+    for (const char *id : {"soundcloud", "youtube"}) { // each leads to its own page
+        const auto &all = scene.spots();
+        const auto i = std::find_if(all.begin(), all.end(), [&](const Scene::Spot &q) { return q.act == Act::Row && q.name.toLower() == id; });
+        check(i != all.end(), std::string("the start doesn't name ") + id);
+        if (i == all.end())
+            continue;
+        scene.act(Scene::Spot(*i));
+        check(scene.place() != Place::Home && scene.place() != Place::Sources, std::string("pressing ") + id + " doesn't lead there");
+        scene.key(Qt::Key_Escape, {});
+        runs();
+    }
+    scene.resize(1280, 760); // which lays it out anew
+    runs();
+    check(now.size() > 1 && now == names(), "the start says “" + now.join("”, “").toStdString() + "” and, laid out anew, “" + names().join("”, “").toStdString() + "”");
+    scene.close();
+}
+
+// The same cover, still pressable. Loading and the next song don't inherit a pause.
+void submerged()
+{
+    Stage s;
+    const auto art = [&]() -> const Thing & {
+        for (const auto &[id, t] : s.scene.things())
+            if (id >= coverId && id < heartId && t.wanted)
+                return t;
+        throw std::runtime_error("no cover");
+    };
+    s.run(2);
+    const float top = art().Y;
+    s.key(Qt::Key_Space, " ");
+    s.run(.16);
+    check(art().D > .02f && art().D < .2f, "pause doesn't ease down");
+    const float under = art().D;
+    s.key(Qt::Key_Space, " ");
+    s.run(.05);
+    check(art().D < under && art().D > .01f, "a quick play jumps");
+    s.invented.to(2);
+    s.invented.playing = false;
+    s.invented.tellNow();
+    s.run(2);
+    check(art().D > .22f && art().D < .28f && art().Y > top, "the next paused song isn't just under");
+    s.press(Scene::Act::Go, int(Place::Next));
+    s.scene.resize(480, 300);
+    s.run(2);
+    check(s.scene.place() == Place::Next && art().D > .22f, "the small cover or its press is lost");
+    s.scene.still = true;
+    s.key(Qt::Key_Escape);
+    s.run(.1);
+    const float y = art().Y;
+    s.run(1);
+    check(art().Y == y && art().D > .22f, "a still cover sways or comes up");
+    s.invented.say({{"now", QJsonObject{{"playing", false}, {"waiting", true}}}});
+    s.run(.1);
+    check(art().D == 0, "a song that is loading is under");
+}
+
 // A pool nobody looks at costs nothing, and wakes.
 void rests()
 {
@@ -3888,6 +4767,158 @@ void reads()
     }
 }
 
+// The song still plays across the foot of the playlists. The whole current,
+// including its far end, opens the list and changes nothing in the queue.
+void currents()
+{
+    Stage s;
+    s.key(Qt::Key_Tab);
+    s.run(2);
+    for (const auto [w, h] : {std::pair{480, 300}, {480, 1100}, {800, 600}, {1366, 768}, {1920, 1080}}) {
+        s.scene.resize(w, h);
+        s.run(1);
+        const auto where = " at " + std::to_string(w) + "x" + std::to_string(h);
+        for (Act act : {Act::Up, Act::Go, Act::Artist, Act::Like, Act::Back, Act::Toggle, Act::Forth, Act::Shuffle, Act::Repeat, Act::Volume, Act::Mute}) {
+            const auto *q = s.spot(act);
+            if (!q)
+                return check(false, "missing song control " + std::to_string(int(act)) + where);
+            const auto b = q->box;
+            check(b.y >= h * .54f && b.y + b.h <= h && b.x >= 0 && b.x + b.w <= w, q->name.toStdString() + " outside the strip" + where);
+        }
+        const auto *q = s.scene.inHand();
+        if (!q || q->box.w < w * .9f)
+            return check(false, "the current doesn't cross the window" + where);
+        const auto queue = s.invented.queue;
+        s.scene.point(w * .92f, middle(q->box));
+        s.run(.1);
+        s.scene.press();
+        s.scene.release();
+        s.scene.leave();
+        s.run(.8);
+        check(s.scene.place() == Place::Likes && queue == s.invented.queue && s.asked("play").isEmpty(), "its far end doesn't open the likes quietly" + where);
+        s.key(Qt::Key_Escape);
+        s.run(1);
+        s.press(Act::Toggle);
+        check(!s.invented.playing, "the strip doesn't pause" + where);
+        s.press(Act::Toggle);
+        check(s.invented.playing, "the strip doesn't play" + where);
+        s.press(Act::Volume);
+        check(std::abs(s.invented.volume - 50) < 8, "volume in the strip" + where);
+        const auto heart = s.spot(Act::Like)->box, shuffle = s.spot(Act::Shuffle)->box;
+        const auto next = s.spot(Act::Forth)->box;
+        const float x = w < 850 ? (heart.x + heart.w + w) / 2 : (next.x + next.w + shuffle.x) / 2;
+        const auto seeks = s.asked("seek").size();
+        s.scene.point(x, w < 850 ? middle(heart) - 6 : middle(next) - 4);
+        s.scene.press();
+        s.scene.release();
+        s.scene.leave();
+        s.run(.2);
+        check(s.asked("seek").size() == seeks + 1, "the song can't be sought in the strip" + where);
+    }
+    s.press(Act::Shuffle);
+    s.press(Act::Repeat);
+    s.press(Act::Like);
+    check(s.invented.shuffle && s.invented.repeat == "all" && !s.invented.songs[0].liked, "shuffle, repeat or like in the strip");
+    s.press(Act::Forth);
+    check(s.invented.at == 1, "next in the strip");
+    s.run(1);
+    s.press(Act::Back);
+    check(s.invented.at == 0, "previous in the strip");
+    s.run(1);
+    s.press(Act::Artist);
+    check(s.scene.place() == Place::Inside, "the strip doesn't lead to the artist");
+    s.key(Qt::Key_Escape);
+    s.run(1);
+    s.press(Act::Go, int(Place::Words));
+    check(s.scene.place() == Place::Words, "the strip doesn't lead to the words");
+    s.key(Qt::Key_Escape);
+    s.run(1);
+    s.key(Qt::Key_Tab);
+    s.run(1);
+    s.press(Act::Up);
+    s.run(2);
+    check(s.scene.place() == Place::Home && s.spot(Act::Go, int(Place::Next))->box.w > 300, "the cover doesn't return from the strip");
+    s.key(Qt::Key_Tab);
+    s.run(.5);
+    s.scene.still = true;
+    s.scene.scale = 1.5f;
+    s.scene.resize(800, 600);
+    for (auto &song : s.invented.songs)
+        song.liked = false;
+    s.invented.tellLikes();
+    s.invented.lists.clear();
+    s.invented.say({{"played", QJsonArray{}}});
+    s.invented.tellLists();
+    s.run(.5);
+    check(!s.scene.inHand(), "a current remains without a list");
+    for (int n : {1, 2, 300}) {
+        for (int i = int(s.invented.lists.size()); i < n; ++i)
+            s.invented.lists << Invented::List{QString("노래الموسيقى").repeated(40) + QString::number(i), i ? QList<int>{1} : QList<int>{}};
+        s.invented.tellLists();
+        s.run(.5);
+        s.key(Qt::Key_Home);
+        s.run(.2);
+        check(s.scene.inHand() && s.scene.inHand()->name.contains("0, 0 songs"), "the empty list is lost");
+        int seen = 0;
+        for (const auto &q : s.scene.spots())
+            seen += q.act == Act::Row;
+        check(seen < 20, "lists outside the window are drawn");
+        if (n > 1) {
+            s.key(Qt::Key_Down);
+            s.run(.5);
+            check(s.scene.inHand() && s.scene.inHand()->name.contains("1, 1 song"), "the names' different ends are lost");
+        }
+    }
+    s.key(Qt::Key_Return);
+    s.run(.5);
+    check(s.scene.place() == Place::Inside && s.asked("play").isEmpty(), "a one-song list starts by itself");
+}
+
+void destinations()
+{
+    Stage s;
+    s.scene.point(20, 20);
+    s.run(1);
+    const auto link = [&](const QString &name) -> const Scene::Spot * {
+        for (const auto &q : s.scene.spots())
+            if (q.act == Act::Go && q.name == name && q.box.y < 60 && q.box.h < 50)
+                return &q;
+        return nullptr;
+    };
+    float right = 0;
+    for (const char *name : {"Your music", "Playlists", "Up next", "Lyrics", "Message in a bottle", "Settings"}) {
+        const auto *q = QString(name) == "Message in a bottle" ? s.spot(Act::Bottle) : link(name);
+        if (!q)
+            return check(false, std::string("missing ") + name);
+        check(q->box.x >= right, std::string("overlap at ") + name);
+        right = q->box.x + q->box.w;
+    }
+    const auto b = link("Lyrics")->box;
+    s.scene.finger(Scene::Finger::Comes, b.x + 10, middle(b), 1);
+    s.scene.finger(Scene::Finger::Goes, b.x + 10, middle(b), 1.1);
+    check(s.scene.place() == Place::Words, "a finger doesn't reach Lyrics");
+    s.key(Qt::Key_Escape);
+    s.run(1);
+    s.press(link("Playlists"), "Playlists");
+    check(s.scene.place() == Place::Mine, "Playlists isn't a way in");
+    s.key(Qt::Key_Escape);
+    s.run(1);
+    s.key(Qt::Key_Return);
+    s.key(Qt::Key_Tab);
+    s.run(.1);
+    check(s.scene.inHand() && s.scene.inHand()->name == "Up next", "no keyboard focus on Up next");
+    s.key(Qt::Key_Return);
+    check(s.scene.place() == Place::Next, "Enter doesn't reach Up next");
+    s.key(Qt::Key_Escape);
+    s.scene.write("harbour");
+    s.run(.5);
+    check(!link("Playlists") && !link("Lyrics"), "still beside the search while typing");
+    s.key(Qt::Key_Escape);
+    s.scene.resize(480, 300);
+    s.run(1);
+    check(!link("Playlists") && !link("Lyrics"), "still beside a search without room");
+}
+
 // The next songs' covers look out from behind the one that plays while a hand is there, and can be played there.
 void peeks()
 {
@@ -3898,8 +4929,11 @@ void peeks()
             s.key(Qt::Key_Tab);
         s.scene.leave();
         s.run(3);
-        check(out() == 0, "they look out though nobody is there");
-        const auto art = [&] { return layoutOf(float(s.w), float(s.h), home).art; };
+        check(out() == 0, "the edges can be pressed by accident");
+        check(std::count_if(s.scene.things().begin(), s.scene.things().end(), [](const auto &item) {
+            return item.first >= peekId && item.first < peekNameId && item.second.wanted && item.second.V > .8f;
+        }) == 3, "the next covers are hidden at rest");
+        const auto art = [&] { return home ? layoutOf(float(s.w), float(s.h), true).art : s.spot(Act::Up)->box; };
         const auto near = [&] { s.scene.point(art().x + art().w / 2, art().y + art().h / 2); };
         near();
         s.run(.1);
@@ -3942,10 +4976,12 @@ void peeks()
             if ((s.scene.place() == Place::Home) != home)
                 s.key(home ? Qt::Key_Escape : Qt::Key_Tab);
             const Layout l = layoutOf(float(w), float(h), home);
-            s.scene.point(l.art.x + 20, l.art.y + 20);
+            s.run(2);
+            const auto art = home ? l.art : s.spot(Act::Up)->box;
+            s.scene.point(art.x + 20, art.y + 20);
             s.run(2);
             for (const Scene::Spot &q : s.scene.spots())
-                check(q.act != Scene::Act::Peek || q.box.x + q.box.w <= (home ? l.beside ? l.title.x : float(w) : l.folded ? l.title.x : l.rows.x), "a cover lies over the names at " + std::to_string(w) + "x" + std::to_string(h));
+                check(q.act != Scene::Act::Peek || q.box.x + q.box.w <= (home ? l.beside ? l.title.x : float(w) : s.spot(Act::Go, int(Place::Words))->box.x), "a cover lies over the names at " + std::to_string(w) + "x" + std::to_string(h));
         }
 }
 
@@ -4088,6 +5124,7 @@ void lit()
     s.scene.press();
     s.scene.point(b.x + b.w * .75f, b.y + b.h / 2);
     s.run(.5);
+    s.run(3); // the wave it raised lights up what lies before it
     const double to = light(.55f, .70f), on = light(.80f, .95f);
     check(std::abs(time() - .75f) < .01f && to > 1.15 * waits && to > 1.25 * on, "the line doesn't follow the hand: " + std::to_string(time()) + " " + std::to_string(to) + " " + std::to_string(on) + " " + std::to_string(waits));
     check(s.asked("seek").isEmpty(), "it seeks before the hand lets go");
@@ -4120,7 +5157,7 @@ void wave()
 {
     constexpr float cover = 400, long_ = 760, step = 1 / 60.f;
     world::River river;
-    river.resize(1280, 760, 1);
+    river.resize(1280, 760);
     river.source({80, 180, cover, cover});
     const auto at = [](const Tide &t, int i, int what) { return t.wave() ? t.wave()->v[size_t(i) * 4 + size_t(what)] : 0; };
     constexpr int hand = 80, off = 45; // where on it, and more than half a cover away
@@ -4190,7 +5227,7 @@ void pulls()
         s.invented.position = 20;
         s.invented.tellNow();
         s.scene.still = way == 2;
-        s.run(4);
+        s.run(10); // till the song's colours have come
         s.settle();
         const Layout l = layoutOf(float(s.w), float(s.h), true);
         const auto view = [&] { return picture(s.w, s.h, [&] { s.scene.paint(); }); };
@@ -4380,9 +5417,11 @@ void sinks()
                 const Scene::Spot *q = s.scene.inHand();
                 if (!q)
                     return check(false, "nothing in hand in " + at);
-                const Thing &t = s.scene.things().at(q->id / 8 * 8);
+                const Thing &t = s.scene.things().at(q->id / 8 * 8 + (p == Place::Mine ? Name : Picture_));
                 check(t.V > .9f && t.Y + t.S * .4f < float(h), "the row in hand isn't seen in " + at);
-                if (down && l.rows.h > 600)
+                if (p == Place::Mine)
+                    check(t.Y > l.search.h && t.Y + .5f * t.letters < s.spot(Act::Up)->box.y, "the current isn't between the search and song in " + at);
+                else if (down && l.rows.h > 600)
                     check(t.Y > l.rows.y + l.rows.h * .4f && t.Y < l.rows.y + l.rows.h * .52f, "the row in hand isn't in the middle in " + at + ": " + std::to_string(t.Y));
                 float most = 0;
                 for (const auto &[id, o] : s.scene.things())
@@ -4390,6 +5429,132 @@ void sinks()
                         most = std::max(most, o.V * (1 - .97f * world::ramp(.06f, 1, o.D)));
                 check(most < .04f, "something is left at the lower edge in " + at + ": " + std::to_string(most));
             }
+    }
+}
+
+// On the pages of settings the heading stands over its rows, and the one in hand is clear, also in a small window.
+void headed()
+{
+    for (const auto &[w, h] : {std::pair{1902, 1062}, {1366, 768}, {900, 620}, {854, 480}, {760, 480}}) {
+        Stage t(60, w, h);
+        for (const Place p : {Place::Sound, Place::Keys, Place::Self}) {
+            t.scene.act({0, Scene::Act::Go, int(p)});
+            t.run(2.5);
+            const std::string where = " on page " + std::to_string(int(p)) + " at " + std::to_string(w) + "x" + std::to_string(h);
+            const Scene::Spot *const first = t.scene.inHand();
+            const auto head = t.scene.things().find(headId), it = first ? t.scene.things().find(first->id / 8 * 8 + Name) : t.scene.things().end();
+            if (head == t.scene.things().end() || it == t.scene.things().end()) {
+                check(false, "no heading or no row" + where);
+                continue;
+            }
+            check(std::abs(head->second.x - it->second.x) < 4, "the heading stands beside its rows" + where + ": " + std::to_string(head->second.x) + ", " + std::to_string(it->second.x));
+            check(it->second.show > .98f, "the row in hand is dim" + where + ": " + std::to_string(it->second.show));
+        }
+    }
+}
+
+// The keys stand evenly in letters of one size, all at once where there is room; elsewhere they pass by, and each can be reached.
+void evenly()
+{
+    using Finger = Scene::Finger;
+    struct Line { float y, high, show; };
+    const auto clear = [](const Thing &t) { return t.V * (1 - .97f * world::ramp(.06f, 1, t.D)); };
+    const auto id = [](int64_t i) { return rowId + int64_t(qHashMulti(0, int(Place::Keys), quint64(i)) & ((size_t(1) << 40) - 1)) * 8; }; // as the scene's own
+    const auto lines = [&](const Stage &s) {
+        std::vector<Line> all;
+        for (int64_t i = 0;; ++i) {
+            const auto &things = s.scene.things();
+            const auto what = things.find(id(i) + Name), key = things.find(id(i) + Below);
+            const bool here = what != things.end() && key != things.end() && what->second.wanted && key->second.wanted;
+            if (i >= 24)
+                return all;
+            if (here)
+                check(std::abs(what->second.y - key->second.y) < 1, "a key stands beside another line");
+            all.push_back(here ? Line{what->second.y, what->second.letters / 1.4f, std::min(clear(what->second), clear(key->second))} : Line{0, 0, 0});
+        }
+    };
+    for (const auto &[w, h, scale, fits] : {std::tuple{1280, 720, 1.f, true}, {1366, 768, 1.f, true}, {1920, 1080, 1.f, true}, {2560, 1440, 1.f, true}, {800, 1200, 1.f, true}, {1264, 1040, 1.f, true}, {1280, 1000, 1.f, true}, {720, 1400, 1.f, true}, {560, 905, 1.f, false}, {560, 945, 1.f, true}, {1280, 720, 1.5f, false}, {900, 620, 1.f, false}, {854, 480, 1.f, false}, {640, 400, 1.f, false}, {480, 700, 1.f, false}, {480, 300, 1.f, false}, {1900, 420, 1.f, false}}) {
+        Stage s(60, w, h);
+        s.scene.scale = scale;
+        s.scene.resize(w, h);
+        s.scene.act({0, Scene::Act::Go, int(Place::Keys)});
+        s.run(2.5);
+        const std::string where = " at " + std::to_string(w) + "x" + std::to_string(h) + (scale > 1 ? ", large" : "");
+        const auto even = [&](const char *when) {
+            const std::vector<Line> all = lines(s);
+            float apart = 0, high = 0;
+            for (size_t i = 0; i < all.size(); ++i) {
+                if (all[i].show < .05f)
+                    continue;
+                check(high == 0 || std::abs(all[i].high - high) < .3f, "letters of two sizes" + where + when);
+                check(all[i].high >= 14 * scale - .02f, "letters of " + std::to_string(all[i].high) + where + when);
+                high = all[i].high;
+                if (i && all[i - 1].show >= .05f) {
+                    const float d = all[i].y - all[i - 1].y;
+                    check(apart == 0 || std::abs(d - apart) < (fits ? .1f : 1.1f), "uneven" + where + when + ": " + std::to_string(d) + ", " + std::to_string(apart));
+                    check(d > 1.4f * high, "lines too close" + where + when);
+                    apart = d;
+                }
+            }
+            return all;
+        };
+        const auto clearly = [](const std::vector<Line> &all) { return std::count_if(all.begin(), all.end(), [](const Line &l) { return l.show > .95f; }); };
+        std::vector<Line> all = even(" at first");
+        check((clearly(all) == 24) == fits, std::to_string(clearly(all)) + " of 24 are clear" + where);
+        for (const char *place : {"Playlists, /", "Up next, Alt ↓", "Lyrics, Alt L"}) // as the first screen calls them
+            check(!fits || std::any_of(s.scene.spots().begin(), s.scene.spots().end(), [&](const Scene::Spot &q) { return q.name == QString::fromUtf8(place); }), std::string("nothing is called ") + place + where);
+        const float first = all[0].y;
+        std::set<int> read;
+        for (int i = 0; i < 24; ++i) { // each by keys
+            all = even(" by keys");
+            check(all[size_t(i)].show > .95f, "line " + std::to_string(i) + " in hand is dim" + where);
+            check(all[size_t(i)].y < float(h) - all[size_t(i)].high * .7f, "line " + std::to_string(i) + " lies at the edge" + where);
+            s.key(Qt::Key_Down);
+            s.run(.5);
+        }
+        if (fits) {
+            check(std::abs(all[0].y - first) < 1, "what fits moves" + where);
+            s.key(Qt::Key_Home);
+            const Layout l = layoutOf(float(w), float(h), false);
+            s.scene.point(l.rows.x + l.rows.w / 2, l.rows.y + l.rows.h / 2);
+            for (int i = 0; i < 9; ++i)
+                s.scene.wheel(1);
+            s.scene.resize(900, 520);
+            s.run(1);
+            check(lines(s)[0].show > .95f, "a wheel that moved nothing is seen in a smaller window" + where);
+            continue;
+        }
+        s.key(Qt::Key_Home);
+        s.run(1);
+        const world::Box rows = layoutOf(float(w), float(h), false, scale).rows;
+        s.scene.point(rows.x + rows.w / 2, rows.y + rows.h / 2);
+        const float apart = lines(s)[1].y - lines(s)[0].y;
+        for (int i = 0; i < 24; ++i) { // and by the wheel: a click is a line
+            all = lines(s);
+            for (int k = 0; k < 24; ++k)
+                if (all[size_t(k)].show > .95f)
+                    read.insert(k);
+            s.scene.wheel(1);
+            s.run(.6);
+            if (i == 0)
+                check(std::abs(lines(s)[1].y - all[1].y + apart) < .6f * apart, "a click moves them by " + std::to_string(all[1].y - lines(s)[1].y) + where);
+        }
+        check(read.size() == 24, std::to_string(read.size()) + " can be read by the wheel" + where);
+        s.key(Qt::Key_Home);
+        s.run(1);
+        const size_t seen = 1;
+        const float was = lines(s)[seen].y, x = rows.x + rows.w / 2, y = rows.y + rows.h * .6f, far = std::min(60.f, rows.h * .3f);
+        double at = 0;
+        s.scene.finger(Finger::Comes, x, y, at);
+        for (int i = 1; i <= 30; ++i) {
+            s.run(1 / 60.);
+            s.scene.finger(Finger::Moves, x, y - far * float(i) / 30, at += 1 / 60.);
+        }
+        s.run(.5);
+        const auto t = s.scene.things().find(id(seen) + Name);
+        if (t != s.scene.things().end())
+            check(std::abs(was - t->second.y - far) < 12 * scale + 2, "a finger's " + std::to_string(far) + " moves them by " + std::to_string(was - t->second.y) + where);
+        s.scene.finger(Finger::Goes, x, y - far, at += 1);
     }
 }
 
@@ -4405,11 +5570,28 @@ void versions()
     for (int i = 0; i < 2; ++i)
         s.key(Qt::Key_Down);
     s.run(1);
-    check(s.scene.inHand()->name == "Tidy titles, on", "it isn't in the settings: " + s.scene.inHand()->name.toStdString());
+    check(s.scene.inHand()->name == "Clean up song titles, on", "it isn't in the settings: " + s.scene.inHand()->name.toStdString());
     s.key(Qt::Key_Return);
     check(s.last("titles", "false"), "it can't be turned off");
     s.run(.3);
-    check(s.scene.inHand()->name == "Tidy titles, off", "the settings don't say so");
+    check(s.scene.inHand()->name == "Clean up song titles, off", "the settings don't say so");
+    // It is whole where there is room for it, however large its letters are.
+    for (int h = 600; h < 1500; h += 37) {
+        Stage t(60, h * 16 / 9, h);
+        t.scene.act({0, Scene::Act::Go, int(Place::Next)});
+        t.run(2);
+        const Scene::Spot *const of = t.row(t.invented.songs[4].title);
+        const auto it = of ? t.scene.things().find(of->id / 8 * 8 + Below) : t.scene.things().end();
+        if (it == t.scene.things().end()) {
+            check(false, "no such row at " + std::to_string(h));
+            continue;
+        }
+        const Player::Song song = t.player.song(Invented::key(4));
+        const float size = it->second.letters / 1.4f;
+        const float drawn = std::round(17 * layoutOf(float(h * 16 / 9), float(h), false).s), larger = size / drawn; // in whole pixels, and shown so much larger
+        const qreal needs = larger * (10 + wide(song.artist, plain(drawn)) + drawn * .75 + wide(song.version, plain(std::round(drawn * .87f))));
+        check(!song.version.isEmpty() && std::abs(it->second.w - needs) < 1, "“" + song.version.toStdString() + "” is cut or out of shape at " + std::to_string(h) + ": " + std::to_string(it->second.w) + " of " + std::to_string(needs));
+    }
 }
 
 // Lists are found among songs, opened, kept and let go; the way back leads to what was found.
@@ -4445,12 +5627,14 @@ void finds()
             check(s.scene.inHand() && s.scene.inHand()->name.contains(s.invented.songs[3].artist), how + "its songs aren't there");
             s.press(Scene::Act::Keep);
             s.run(.3);
+            const bool sentTrue = s.last("keep", "\"on\":true");
             keep = s.spot(Scene::Act::Keep);
-            check(s.last("keep", "\"on\":true") && keep && keep->name == "No longer keep Midnight trains", how + "it isn't kept");
+            check(sentTrue && keep && keep->name == "No longer keep Midnight trains", how + "it isn't kept");
             s.press(Scene::Act::Keep);
             s.run(.3);
+            const bool sentFalse = s.last("keep", "\"on\":false");
             keep = s.spot(Scene::Act::Keep);
-            check(s.last("keep", "\"on\":false") && keep && keep->name == "Keep Midnight trains" && s.scene.place() == Place::Inside, how + "it can't be let go, or is gone from the view");
+            check(sentFalse && keep && keep->name == "Keep Midnight trains" && s.scene.place() == Place::Inside, how + "it can't be let go, or is gone from the view");
             s.key(Qt::Key_Down);
             s.key(Qt::Key_Return);
             check(s.last("play", "\"n\":1") && s.last("play", "\"text\":\"Midnight trains\"") && s.last("play", "[\"invented:3\",\"invented:5\",\"invented:8\",\"invented:1\"]"), how + "it doesn't play");
@@ -4596,7 +5780,6 @@ void whys()
         check(Scene::withoutBrackets(title) == said, std::string("not said: ") + said);
 }
 
-// Songs with covers, skipped quickly; and the window in other sizes. Something is seen, and it is the last one's.
 // The setting for light water: dark letters where the cover is light, and only there.
 void light()
 {
@@ -4629,7 +5812,7 @@ void light()
         for (int k = 0; k < 6; ++k)
             s.key(Qt::Key_Down);
         s.run(.5);
-        check(s.scene.inHand() && s.scene.inHand()->name.startsWith("Light river"), "where is the setting?");
+        check(s.scene.inHand() && s.scene.inHand()->name.startsWith("Bright river for bright covers"), "where is the setting?");
         s.key(Qt::Key_Return);
         s.key(Qt::Key_Escape);
         const double now = look();
@@ -4640,8 +5823,39 @@ void light()
     s.key(Qt::Key_Right);
     look();
     check(title() > .9f, "dark letters on the water of a dark cover");
+
+    // Something to press keeps its dark letters under the hand: a cover's colour is hard to read on a light one.
+    QTemporaryDir red;
+    QImage p(400, 400, QImage::Format_RGB32);
+    p.fill(QColor(235, 205, 195));
+    for (int y = 0; y < 120; ++y)
+        for (int x = 0; x < 400; ++x)
+            p.setPixelColor(x, y, QColor(225, 40, 50));
+    p.save(red.filePath("0.png"));
+    Stage r(8, 1280, 760, red.path());
+    r.scene.light = true;
+    r.scene.act({0, Scene::Act::Connect});
+    for (int i = 0; i < 110; ++i) {
+        r.run(1 / 30.);
+        picture(r.w, r.h, [&] { r.scene.paint(); });
+    }
+    int links = 0;
+    for (int n = 0; n < 8; ++n) {
+        const auto was = r.scene.things().find(pressId + n);
+        const auto p = std::find_if(r.scene.spots().begin(), r.scene.spots().end(), [&](const auto &q) { return q.id == whoId + n; });
+        if (was == r.scene.things().end() || p == r.scene.spots().end() || was->second.over > 1)
+            continue; // not there, or a button
+        const std::array rest{was->second.r, was->second.g, was->second.b};
+        r.scene.point(p->box.x + p->box.w / 2, p->box.y + p->box.h / 2);
+        r.run(1);
+        const auto &now = r.scene.things().at(pressId + n);
+        check(rest[0] < .3f && std::abs(now.r - rest[0]) + std::abs(now.g - rest[1]) + std::abs(now.b - rest[2]) < .05f, "the letters of a link turn pale under the hand");
+        ++links;
+    }
+    check(links > 0, "no link is there to be tried");
 }
 
+// Songs with covers, skipped quickly; and the window in other sizes. Something is seen, and it is the last one's.
 void covers()
 {
     QTemporaryDir dir;
@@ -4657,7 +5871,7 @@ void covers()
             s.run(1 / 30.);
             picture(s.w, s.h, [&] { s.scene.paint(); });
         }
-        const world::Box a = layoutOf(float(s.w), float(s.h), s.scene.place() == Place::Home).art;
+        const world::Box a = s.scene.place() == Place::Mine ? playlists(float(s.w), float(s.h), 1).art : layoutOf(float(s.w), float(s.h), true).art;
         const Picture p = picture(s.w, s.h, [&] { s.scene.paint(); });
         const int x = int(a.x + a.w / 2), y = int(a.y + a.h / 2);
         return std::array{p.at(x, y, 0), p.at(x, y, 1), p.at(x, y, 2)};
@@ -4764,23 +5978,114 @@ struct Paper : Stage {
     void other(const QString &text)
     {
         scene.written();
+        another.news(); // this window has seen what it is about to edit
         another.keep(text);
         another.written();
         QThread::msleep(2); // what comes after it is newer
     }
 };
 
+void openPaper(Paper &s)
+{
+    s.scene.point(5, 5); // the sign is there while a hand is
+    s.run(.3);
+    s.press(Scene::Act::Bottle, 0);
+    for (int i = 0; i < 40 && s.scene.afloat().phase != Afloat::Writes; ++i)
+        s.run(.25);
+    check(s.scene.afloat().phase == Afloat::Writes, "the paper doesn't open");
+}
+
+void drafts()
+{
+    { // the input method's letters are seen but aren't part of the draft yet
+        Paper s;
+        openPaper(s);
+        const auto &paper = s.scene.afloat();
+        s.scene.input({}, "ab");
+        s.key(Qt::Key_End);
+        check(paper.caret == 0 && paper.composing == "ab" && s.kept().isEmpty(), "End moved into unsettled letters");
+        s.scene.input("a\n😀x", "🌊");
+        s.key(Qt::Key_Up);
+        check(paper.caret == 1, "Up missed the first line while composing");
+        s.run(.1); // lay out the line with the extra character before going back down
+        s.key(Qt::Key_Down);
+        check(paper.caret == 2, "Down split a character while composing");
+        s.key(Qt::Key_End);
+        check(paper.caret == 5 && paper.composing == "🌊" && s.kept() == "a\n😀x", "End included an unsettled character");
+        s.key(Qt::Key_Home);
+        s.scene.input("🌊", {});
+        check(paper.text == "a\n🌊😀x" && paper.composing.isEmpty() && s.kept() == paper.text, "settled on the wrong line");
+    }
+    { // changing just the letters, even within the same clock tick
+        Paper s("old");
+        const QString file = s.own.filePath("draft.txt");
+        const QDateTime when = QFileInfo(file).lastModified();
+        s.other("new");
+        QFile f(file);
+        check(f.open(QIODevice::ReadWrite) && f.setFileTime(when, QFileDevice::FileModificationTime), "cannot set the draft's clock");
+        f.close();
+        s.run(1);
+        check(s.scene.afloat().text == "new", "a change of the same size and time is missed");
+    }
+    { // both windows began with the same paper
+        QTemporaryDir dir;
+        const QString file = dir.filePath("draft.txt");
+        Draft first, second;
+        first.keepIn(file);
+        second.keepIn(file);
+        first.news();
+        second.news();
+        first.keep("one");
+        second.keep("two");
+        first.written();
+        second.written();
+        QFile f(file);
+        const QByteArray kept = f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+        check(kept == "one\n\ntwo" || kept == "two\n\none", "two writers lost a draft");
+    }
+    {
+        Paper s("😀x\na");
+        openPaper(s);
+        s.key(Qt::Key_Up);
+        s.key(Qt::Key_Delete);
+        check(s.scene.afloat().text == "x\na" && s.kept() == s.scene.afloat().text, "moving up split a character");
+    }
+    {
+        Paper s("a\n😀x");
+        openPaper(s);
+        s.key(Qt::Key_Up);
+        s.key(Qt::Key_Down);
+        s.key(Qt::Key_Right);
+        s.key(Qt::Key_Backspace);
+        check(s.scene.afloat().text == "a\nx" && s.kept() == s.scene.afloat().text, "moving down split a character");
+    }
+    {
+        Paper s("own");
+        openPaper(s);
+        s.invented.answers = -1;
+        s.scene.input({}, "!");
+        s.other("elsewhere");
+        s.scene.shortcut(Qt::Key_Return, Qt::ControlModifier);
+        s.run(.2);
+        check(s.last("send", "\"text\":\"own!\"") && s.kept().contains("elsewhere"), "what another window wrote went along unseen");
+    }
+    {
+        Paper s("old");
+        openPaper(s);
+        s.invented.answers = -1;
+        s.scene.shortcut(Qt::Key_Return, Qt::ControlModifier);
+        s.run(.2);
+        s.other("new");
+        s.invented.arrives("old");
+        s.run(1);
+        check(s.kept() == "new" && s.scene.afloat().text == "new", "a late answer cleared newer words");
+    }
+}
+
 // What is written is sent when that is wanted, called sent when it is, and never lost.
 void notes()
 {
-    const auto opens = [](Paper &s) {
-        s.scene.point(5, 5); // the sign is there while a hand is
-        s.run(.3);
-        s.press(Scene::Act::Bottle, 0);
-        for (int i = 0; i < 40 && s.scene.afloat().phase != Afloat::Writes; ++i)
-            s.run(.25);
-        check(s.scene.afloat().phase == Afloat::Writes, "the paper doesn't open");
-    };
+    const auto opens = openPaper;
     const auto types = [](Paper &s, const QString &text) { for (const QChar c : text) s.key(0, QString(c)); };
     const auto &of = [](Paper &s) -> const Afloat & { return s.scene.afloat(); };
     const auto waits = [](Paper &s, double seconds) { QThread::msleep(unsigned(seconds * 1000)); s.run(.1); };
@@ -5547,7 +6852,6 @@ void artists()
         s.run(1);
         check(s.spot(Act::Artist) && s.spot(Act::Artist)->name == "Songs by " + who, how + "the artist can't be pressed");
         const auto opens = [&](const std::string &from) {
-            const Place was = s.scene.place();
             s.press(Act::Artist);
             s.run(.1);
             check(s.scene.place() == Place::Inside && s.last("open", page), how + "nothing opens from " + from);
@@ -5556,7 +6860,6 @@ void artists()
             check(s.scene.inHand() && s.scene.inHand()->name.contains(who), how + "their songs aren't there from " + from);
             const Scene::Spot *all = s.spot(Act::PlayAll);
             check(all && all->name == "Play " + who, how + "it isn't called by their name from " + from);
-            return was;
         };
         opens("the song");
         s.press(Act::Artist); // one is there already
@@ -5771,13 +7074,13 @@ void artists()
         for (int i = 0; i < 3; ++i)
             s.key(Qt::Key_Down);
         s.run(1);
-        check(s.scene.inHand() && s.scene.inHand()->name == "Nine Lamps, Artist", "the artist isn't among what was found: " + (s.scene.inHand() ? s.scene.inHand()->name.toStdString() : "nothing"));
+        check(s.scene.inHand() && s.scene.inHand()->name == "Nine Lamps, Artist  ·  SoundCloud", "the artist isn't among what was found: " + (s.scene.inHand() ? s.scene.inHand()->name.toStdString() : "nothing"));
         s.key(Qt::Key_Return);
         s.run(1);
         check(s.last("open", "soundcloud:@nine-lamps") && s.spot(Act::PlayAll) && s.spot(Act::PlayAll)->name == "Play Nine Lamps", "it doesn't open from there");
         s.key(Qt::Key_Escape);
         s.run(1);
-        check(s.scene.place() == Place::Search && s.scene.inHand() && s.scene.inHand()->name == "Nine Lamps, Artist", "the way back doesn't lead to what was found");
+        check(s.scene.place() == Place::Search && s.scene.inHand() && s.scene.inHand()->name == "Nine Lamps, Artist  ·  SoundCloud", "the way back doesn't lead to what was found");
     }
     for (const auto [w, h] : {std::pair{1280, 760}, {480, 900}, {960, 420}, {1366, 768}, {1920, 1080}, {2560, 1440}}) { // why there is nothing stands below the name
         Stage s(260, w, h);
@@ -5814,10 +7117,13 @@ void titles()
     const QString all[] = {"Marble Orchard (feat. Hanna Sommerfeld)", "Rainfall (feat. Elisabeth Fenner)", "GENTLE FOX 41 KLM - Slower (NN.sofa Redo)", "Midnight trains over the northern harbour lights", "Unanswered Telegram (2012 Mix/Master) (feat. Klara Nilsen)", QString::fromUtf8("Überlandleitungsträumereien im Spätsommer"), "Slow Harbour",
                            "Nocturne No. 2 in E-flat major, Op. 9 No. 2", QString(30, 'W'), QString::fromUtf8("春の海 — 夕暮れの港にて(二〇一二年六月三日 録音)"), QString::fromUtf8("🌊🌙 late swim 🌙🌊 (one more time before the summer is over) 🏖️")};
     for (const QString &title : all)
-        for (const bool home : {true, false}) {
+        for (const Place place : {Place::Home, Place::Mine, Place::Next}) {
             Stage s(20);
             s.invented.rename(s.invented.queue[s.invented.at], title);
+            const bool home = place == Place::Home;
             if (!home)
+                s.key(Qt::Key_Tab);
+            if (place == Place::Next)
                 s.key(Qt::Key_Tab);
             for (const auto [w, h] : {std::pair{480, 300}, {480, 700}, {610, 760}, {700, 1000}, {740, 760}, {900, 380}, {960, 540}, {1024, 640}, {1180, 760}, {1280, 720}, {1280, 760}, {1366, 768}, {1500, 900}, {1650, 540}, {1650, 1062}, {1700, 1000}, {1902, 1062}, {1920, 1080}, {2560, 1440}}) {
                 s.scene.resize(w, h);
@@ -5828,12 +7134,12 @@ void titles()
                         lines[id % 4 / 2] = &t;
                     else if (t.wanted && (id == verseId || id == verseId + aside))
                         sign = &t;
-                const std::string where = title.toStdString() + " at " + std::to_string(w) + "x" + std::to_string(h) + (home ? "" : ", beside a list");
+                const std::string where = title.toStdString() + " at " + std::to_string(w) + "x" + std::to_string(h) + (home ? "" : place == Place::Mine ? ", in the strip" : ", beside a list");
                 if (!lines[0] || !sign) {
                     check(false, "no title: " + where);
                     continue;
                 }
-                const Layout l = layoutOf(float(w), float(h), home);
+                const Layout l = place == Place::Mine ? playlists(float(w), float(h), 1) : layoutOf(float(w), float(h), home);
                 const float size = lines[0]->letters / 1.4f;
                 // Whether a line shows all of this text: measured as it is drawn, so that one that just doesn't fit counts as cut.
                 const auto shows = [&](const Thing *line, const QString &text) {
@@ -5878,6 +7184,63 @@ void fromAll(Stage &s, bool only = false)
     s.run(1);
 }
 
+// The count stands beside every list's name and before the covers, and a longer name can be read whole.
+void beside()
+{
+    Stage s;
+    s.scene.still = true;
+    s.invented.lists = {{"Rain on the window", QList<int>(1200, 1)}, {"Everything for the long way", {4, 5}}, {"Sea", {6}}};
+    s.invented.tellLists();
+    s.key(Qt::Key_Tab);
+    s.run(1);
+    for (const auto [w, h] : {std::pair{1000, 700}, {1280, 720}, {1366, 768}, {1920, 1080}}) {
+        s.scene.resize(w, h);
+        s.run(1);
+        int seen = 0;
+        float rain = 0, cut = 0; // how long they are for their height
+        for (const auto &q : s.scene.spots()) {
+            if (q.act != Act::Row)
+                continue;
+            const auto name = s.scene.things().find(q.id), count = s.scene.things().find(q.id - Name + Below);
+            if (name == s.scene.things().end() || count == s.scene.things().end())
+                continue;
+            const std::string which = q.name.toStdString() + " at " + std::to_string(w);
+            const bool longer = q.name.startsWith("Everything");
+            (longer ? cut : rain) = q.name.startsWith("Sea") ? rain : name->second.w / name->second.h;
+            check(count->second.x >= name->second.x + name->second.w * .9f && count->second.x + count->second.w < w * .39f, "the count isn't beside " + which);
+            ++seen;
+        }
+        check(cut > 1.3f * rain, "a longer name is cut at " + std::to_string(w) + ": " + std::to_string(cut / rain));
+        check(seen >= 3, "only " + std::to_string(seen) + " names at " + std::to_string(w));
+    }
+    // Where lists are from is said as well: beside the name, or below it in fewer words, and the name is always there.
+    fromAll(s, false);
+    for (const auto [w, h] : {std::pair{480, 300}, {420, 900}, {800, 600}, {1000, 700}, {1366, 768}}) {
+        s.scene.resize(w, h);
+        s.key(Qt::Key_Home);
+        s.run(1);
+        for (int down = 0; down < 3; ++down, s.key(Qt::Key_Down), s.run(1)) {
+            const float first = std::max(.39f * float(w), std::min(.58f * float(w), 310.f)); // where the covers begin
+            int seen = 0;
+            for (const auto &q : s.scene.spots()) {
+                if (q.act != Act::Row)
+                    continue;
+                const auto name = s.scene.things().find(q.id), count = s.scene.things().find(q.id - Name + Below);
+                if (name == s.scene.things().end() || count == s.scene.things().end())
+                    continue;
+                const std::string which = q.name.toStdString() + " at " + std::to_string(w) + "x" + std::to_string(h);
+                const Thing &n = name->second, &c = count->second;
+                const float letters = n.w / n.h;
+                check(letters > (q.name.startsWith("Likes") ? .6f : .3f), "no name: " + which + ", " + std::to_string(letters));
+                check(c.x + c.w < first && n.x + n.w < first, "over the covers: " + which + ", to " + std::to_string(c.x + c.w) + " of " + std::to_string(first));
+                check(c.x >= n.x + n.w * .9f || c.y > n.y + 8, "the count lies on " + which);
+                ++seen;
+            }
+            check(seen > 1, "no lists");
+        }
+    }
+}
+
 // Every list says where it is from, and the likes from where they are.
 void whence()
 {
@@ -5915,6 +7278,805 @@ void whence()
     s.scene.act({0, Scene::Act::Go, int(Place::Mine)});
     s.run(1);
     check(s.scene.inHand() && s.scene.inHand()->name == "Likes, 60 songs  ·  SoundCloud", "likes of one source: " + (s.scene.inHand() ? s.scene.inHand()->name.toStdString() : "nothing"));
+
+    // What was found says it too, in fewer words where there is less room.
+    for (const auto [w, h, bends] : {std::tuple{1902, 1062, false}, {480, 900, false}, {300, 780, false}, {1902, 1062, true}, {390, 780, true}}) {
+        const std::string at = " at " + std::to_string(w) + "x" + std::to_string(h) + (bends ? ", on the bend" : "");
+        Stage f(60, w, h);
+        f.scene.bends = bends;
+        f.scene.write("harbour");
+        f.run(1);
+        QThread::msleep(320);
+        f.run(1);
+        const auto list = [](const char *id, const char *title, const char *by, int n) { return QJsonObject{{"key", QString("list:") + id}, {"id", id}, {"title", title}, {"by", by}, {"count", n}, {"artist", !*by}}; };
+        f.invented.say({{"found", QJsonObject{{"for", "harbour"}, {"keys", QJsonArray{"list:youtube:PL7", "list:soundcloud:70", "list:soundcloud:oda"}}, {"done", true},
+            {"lists", QJsonArray{list("youtube:PL7", "Harbour evenings", "Oda Vester and all who sang with her that summer", 24), list("soundcloud:70", "Harbour", "Ana", 1), list("soundcloud:oda", "Harbour Lights", "", 0)}}}}});
+        f.run(1);
+        f.key(Qt::Key_Home);
+        for (const char *said : {"Harbour evenings, Playlist by Oda Vester and all who sang with her that summer  ·  24 songs  ·  YouTube", "Harbour, Playlist by Ana  ·  1 song  ·  SoundCloud", "Harbour Lights, Artist  ·  SoundCloud"}) {
+            const QString name = said;
+            f.run(.8);
+            if (w >= 390 && name.contains("Oda Vester") && f.scene.inHand()) { // at least the beginning of a long name, where a word more fits at all
+                const auto its = f.scene.things().find(f.scene.inHand()->id / 8 * 8 + Below);
+                check(its != f.scene.things().end() && its->second.w > wide("Playlist by Oda Vester  ·  YouTube", plain(its->second.letters / 1.4f)), "it isn't said whose it is" + at);
+            }
+            const auto hand = f.scene.inHand();
+            check(hand && hand->name == name, "not " + name.toStdString() + ", but " + (hand ? hand->name.toStdString() : "nothing") + at);
+            if (!hand)
+                continue;
+            const auto its = f.scene.things().find(hand->id / 8 * 8 + Below);
+            check(its != f.scene.things().end() && its->second.x + its->second.w < float(w), "where it is from goes over the edge: " + name.toStdString() + at);
+            f.key(Qt::Key_Down);
+        }
+    }
+}
+
+std::pair<float, float> within(const world::Box &b) { return {b.x + b.w * .4f, b.y + b.h / 2}; }
+
+// A finger comes down where nothing was before: no picture lies between its coming and its press.
+void taps()
+{
+    Stage s;
+    s.scene.act({0, Act::Go, int(Place::Likes)});
+    s.run(1.5);
+    const auto tap = [&](const world::Box &b) {
+        const auto [x, y] = within(b);
+        s.scene.point(x, y);
+        s.scene.press();
+        s.scene.release();
+    };
+    const Scene::Spot a = *s.spot(Act::Row, 1), b = *s.spot(Act::Row, 3);
+    tap(a.box);
+    s.run(1);
+    check(s.last("play", "\"n\":1"), "the first tap plays nothing");
+    tap(b.box);
+    s.run(.3);
+    check(s.last("play", "\"n\":3"), "a tap on row 3 plays row " + std::to_string(s.invented.at));
+    const auto had = s.asked("toggle").size();
+    tap(s.spot(Act::Toggle)->box);
+    s.run(.3);
+    check(s.asked("toggle").size() == had + 1, "a tap on Pause doesn't pause");
+}
+
+// The line is held while its song ends: the next one isn't moved.
+void ends()
+{
+    Stage s;
+    s.run(1);
+    const world::Box l = layoutOf(1280, 760, true).line;
+    s.scene.point(l.x + l.w * .9f, l.y + l.h / 2);
+    s.run(.1);
+    s.scene.press();
+    s.run(.2);
+    s.invented.to(s.invented.at + 1);
+    s.run(.6);
+    s.scene.release();
+    s.run(.2);
+    check(s.asked("seek").isEmpty(), "the next song is sent to " + std::to_string(s.invented.position));
+}
+
+// One goes down among one's own songs, and the sources answer: the song in hand stays that one, wherever it lies now.
+void answers()
+{
+    Stage s;
+    s.invented.deaf = true;
+    s.scene.write("so");
+    s.run(.1);
+    const auto found = [&](const QList<int> &all, bool done) {
+        QJsonArray k;
+        for (int i : all)
+            k << Invented::key(i);
+        s.invented.say({{"found", QJsonObject{{"for", "so"}, {"keys", k}, {"lists", QJsonArray{}}, {"done", done}, {"whole", false}, {"note", ""}, {"profile", ""}}}});
+    };
+    QList<int> own;
+    for (int i = 0; i < 40; ++i)
+        own << i;
+    QList<int> then = own.first(12);
+    for (int i = 0; i < 30; ++i)
+        then << 100 + i;
+    then += own.mid(12);
+    found(own, false);
+    s.run(.3);
+    for (int i = 0; i < 20; ++i)
+        s.key(Qt::Key_Down);
+    s.run(.5);
+    found(then, true);
+    s.run(.5);
+    s.key(Qt::Key_Return);
+    s.run(.2);
+    check(s.last("playnow", "\"invented:20\""), "song 20 was in hand, Enter plays " + s.asked("playnow").value(0).toStdString());
+}
+
+// The words are those of the song that plays, and none till they are there.
+void turns()
+{
+    {
+        Stage s;
+        s.scene.act({0, Act::Go, int(Place::Words)});
+        s.run(1);
+        s.invented.late = 60;
+        s.key(Qt::Key_Right);
+        s.run(2);
+        check(!s.spot(Act::Row, 0) && !s.spot(Act::Row, 1) && !s.spot(Act::Row, 2), "another song plays, and the words of the last one stand there");
+        s.key(Qt::Key_Down);
+        s.key(Qt::Key_Return);
+        check(s.asked("seek").isEmpty(), "a line of the last song moves this one");
+    }
+    Stage s; // without times they begin at the top, wherever one was in the last ones
+    s.invented.deaf = true;
+    const auto words = [&](int song) {
+        QJsonArray l;
+        for (int i = 0; i < 40; ++i)
+            l << QJsonObject{{"at", -1}, {"text", QString("song %1 line %2").arg(song).arg(i)}};
+        s.invented.say({{"words", QJsonObject{{"key", Invented::key(s.invented.queue[s.invented.at])}, {"lines", l}, {"note", ""}, {"from", ""}}}});
+    };
+    s.scene.act({0, Act::Go, int(Place::Words)});
+    s.run(.2);
+    words(1);
+    s.run(1);
+    for (int i = 0; i < 30; ++i)
+        s.key(Qt::Key_Down);
+    s.run(.5);
+    s.invented.to(s.invented.at + 1);
+    s.run(.5);
+    words(2);
+    s.run(6);
+    check(s.scene.inHand() && s.scene.inHand()->n == 0, "the next song's words begin at line " + std::to_string(s.scene.inHand() ? s.scene.inHand()->n : -1));
+}
+
+// The player goes while something is looked for, and is back: it is asked again.
+void returns()
+{
+    const auto back = [](Stage &s) {
+        s.player.open(s.invented.socket());
+        for (int i = 0; i < 6; ++i)
+            s.run(1), QThread::msleep(50);
+    };
+    for (const bool before : {true, false}) {
+        Stage s;
+        if (before) {
+            s.scene.write("sun");
+            s.run(.7);
+            check(s.asked("search").size() == 1, "nothing was looked for");
+        }
+        s.invented.leave();
+        s.run(.2);
+        if (!before) {
+            s.scene.write("sun");
+            s.run(.7);
+        }
+        QThread::msleep(400);
+        s.run(.1);
+        const auto had = s.asked("search").size();
+        back(s);
+        check(s.asked("search").size() == had + 1 && s.player.found().done, std::string(before ? "asked before the player went" : "written while it was gone") + ": asked again " + std::to_string(s.asked("search").size() - had) + " times");
+    }
+    Stage s;
+    s.invented.slow = 60;
+    s.run(1);
+    s.press(Act::Artist);
+    s.run(.5);
+    check(s.asked("open").size() == 1 && !s.player.openedList().done, "the artist's page is there at once");
+    s.invented.leave();
+    s.run(.2);
+    s.invented.slow = 0;
+    back(s);
+    check(s.asked("open").size() == 2 && s.player.openedList().done, "the artist's page looks for ever");
+}
+
+// The second press of a double click on a list takes no song of what the first one opened.
+void twice()
+{
+    for (const auto &[w, h] : {std::pair{1280, 760}, {1902, 1062}, {480, 700}})
+        for (const double gap : {.2, .45}) {
+            Stage s(260, w, h);
+            s.scene.act({0, Act::Go, int(Place::Mine)});
+            s.run(1.5);
+            const auto [x, y] = within(s.spot(Act::Row, 4)->box);
+            s.scene.point(x, y);
+            s.run(.3);
+            for (const double wait : {gap - .06, .3}) {
+                s.scene.press();
+                s.run(.06);
+                s.scene.release();
+                s.run(wait);
+            }
+            check(s.scene.place() == Place::Inside && s.asked("play").isEmpty(), "a double click on a list plays song " + std::to_string(s.invented.at) + " of it, " + std::to_string(gap) + " s, " + std::to_string(w) + "x" + std::to_string(h));
+        }
+}
+
+// Whoever hears the window is told what others read there.
+void spoken()
+{
+    Stage s;
+    const auto told = [&](const QString &what) {
+        const auto &all = s.scene.spots();
+        check(std::any_of(all.begin(), all.end(), [&](const Scene::Spot &q) { return q.name.contains(what) && q.box.w > 1 && q.box.h > 1; }), "nobody hears: " + what.toStdString());
+        std::set<int64_t> ids;
+        for (const Scene::Spot &q : all)
+            if (!q.name.isEmpty())
+                check(ids.insert(q.id).second, "two are number " + std::to_string(q.id) + ": " + q.name.toStdString());
+    };
+    s.scene.write("qqqqzz");
+    s.run(1);
+    told("Looking");
+    told("qqqqzz");
+    QThread::msleep(400);
+    s.run(1);
+    told("Nothing by that name");
+    s.key(Qt::Key_Escape);
+    s.run(1);
+    s.invented.tellNow("This song can't be played: SoundCloud can't be reached.");
+    s.run(.5);
+    told("can't be reached");
+    s.run(8);
+    s.invented.leave();
+    s.run(.5);
+    told("has gone");
+}
+
+// Words that are only to be read are water to the hand: they stay as they are under it, and a press goes through them.
+void words()
+{
+    for (const auto &[w, h] : {std::pair{1366, 768}, {1920, 1080}, {480, 900}, {900, 400}, {480, 300}}) {
+        const std::string at = " at " + std::to_string(w) + "x" + std::to_string(h);
+        Stage s(260, w, h);
+        const auto under = [&](const char *what) { // the hand, for a while; how much larger that gets
+            const auto &all = s.scene.spots();
+            const auto q = std::find_if(all.begin(), all.end(), [](const Scene::Spot &o) { return o.act == Act::None && !o.name.isEmpty(); });
+            const auto it = q == all.end() ? s.scene.things().end() : s.scene.things().find(q->id);
+            if (it == s.scene.things().end())
+                return check(false, std::string("nothing to read: ") + what + at);
+            const int64_t id = q->id;
+            const float was = it->second.S;
+            s.scene.point(q->box.x + 20, q->box.y + q->box.h / 2);
+            s.run(.6);
+            const auto now = s.scene.things().find(id);
+            check(now != s.scene.things().end() && std::abs(now->second.S - was) < was * .01f && now->second.L < .05f, std::string("it changes under the hand: ") + what + at);
+            s.scene.leave();
+        };
+        s.scene.write("harbour lights");
+        s.run(1);
+        under("what is written");
+        s.key(Qt::Key_Escape);
+        s.run(1);
+        if (s.scene.place() != Place::Home)
+            s.key(Qt::Key_Escape);
+        s.run(1);
+        s.invented.tellNow("Added to your likes");
+        s.run(.6);
+        under("what is said");
+        // A press on the water beside the settings leads back to the song, also where something is said.
+        s.scene.act({0, Act::Go, int(Place::Settings)});
+        s.run(1);
+        s.invented.tellNow("Added to your likes");
+        s.run(.6);
+        const Layout l = layoutOf(float(w), float(h), true);
+        if (l.threads) {
+            s.scene.point(l.note.x + 30, l.note.y + l.note.h / 2);
+            s.run(.1);
+            s.scene.press();
+            s.scene.release();
+            s.run(.3);
+            check(s.scene.place() == Place::Home, "a press on what is said doesn't lead back" + at);
+        }
+        // Nor does it cover the way to one's music from a list.
+        s.scene.act({0, Act::Go, int(Place::Likes)});
+        s.run(1);
+        s.invented.tellNow("Taken out of your likes");
+        s.run(.6);
+        const auto all = s.scene.spots();
+        for (const Scene::Spot &q : all)
+            for (const Scene::Spot &o : all) {
+                const float x = std::max(q.box.x, o.box.x) + 1, y = std::max(q.box.y, o.box.y) + 1;
+                if (!q.name.startsWith("Your music") || o.act != Act::None || s.scene.place() != Place::Likes || x >= std::min({q.box.x + q.box.w, o.box.x + o.box.w, float(w)}) || y >= std::min({q.box.y + q.box.h, o.box.y + o.box.h, float(h)}))
+                    continue;
+                s.scene.point(x, y);
+                s.scene.press();
+                s.scene.release();
+                s.run(.2);
+                check(s.scene.place() != Place::Likes, "a press on “" + q.name.toStdString() + "” is taken by “" + o.name.toStdString() + "”" + at);
+            }
+    }
+}
+
+// Enter behind the last letter looks at once.
+void enters()
+{
+    Stage s(0);
+    s.scene.write("midnight");
+    s.run(.1);
+    s.key(Qt::Key_Return);
+    s.run(.1);
+    check(s.asked("search").size() == 1, "Enter right behind what was written does nothing");
+    s.run(1);
+    check(s.asked("search").size() == 1, "it is looked for twice");
+}
+
+// Once the paper is closed the keys are the player's, however long it takes to roll up.
+void rolls()
+{
+    Stage s;
+    s.run(1);
+    s.scene.act({0, Act::Bottle, 0});
+    s.run(8);
+    check(s.scene.afloat().phase == Scene::Afloat::Writes, "the paper isn't open");
+    s.key(Qt::Key_Escape);
+    s.run(.4);
+    s.key(Qt::Key_Space, " ");
+    check(s.asked("toggle").size() == 1, "Space doesn't pause");
+    s.scene.write("abba");
+    s.run(.8);
+    const auto &all = s.scene.spots();
+    check(s.scene.place() == Place::Search && std::any_of(all.begin(), all.end(), [](const Scene::Spot &q) { return q.name == "abba"; }), "what is written then isn't there");
+}
+
+// A window is laid out the same on a screen of any scale, only finer.
+void scaled()
+{
+    for (const auto &[w, h] : {std::pair{480, 300}, {960, 640}, {1280, 760}, {1902, 1062}, {2560, 1440}})
+        for (const float by : {1.25f, 1.5f, 2.f})
+            for (const bool home : {true, false}) {
+                const Layout a = layoutOf(float(w), float(h), home), b = layoutOf(w * by, h * by, home, by);
+                const auto same = [&](float x, float y) { return std::abs(x * by - y) < 2.5f * by; };
+                check(same(a.small, b.small) && same(a.artistSize, b.artistSize) && same(a.titleSize, b.titleSize) && same(a.gear.h, b.gear.h) && same(a.rows.y, b.rows.y) && same(a.rows.x, b.rows.x) && same(a.line.w, b.line.w),
+                    std::to_string(w) + "x" + std::to_string(h) + " at " + std::to_string(by) + ": the artist's name is " + std::to_string(b.artistSize / by) + " high, not " + std::to_string(a.artistSize));
+            }
+    Stage s(60, 1920, 1280); // it goes over to a finer screen of the same size
+    s.run(1);
+    s.scene.scale = 2;
+    s.scene.resize(1920, 1280);
+    s.run(1);
+    float title = 0, artist = 0;
+    for (const auto &[id, t] : s.scene.things()) {
+        if (id >= titleId && id < flyingId && (id - titleId) % 4 == 0 && t.V > .5f)
+            title = std::max(title, t.y);
+        if (const Scene::Spot *q = s.spot(Act::Artist))
+            artist = q->box.y;
+    }
+    check(title > 0 && artist > title + 40, "the title lies at " + std::to_string(title) + ", whose it is at " + std::to_string(artist));
+}
+
+// Playlists of the listener's own: a song goes into one, by keys, by the hand and by a finger, and each of it is taken back.
+struct OwnStage : Stage {
+    explicit OwnStage(int w = 1280, int h = 760, bool any = true) : Stage(260, w, h)
+    {
+        if (any) {
+            invented.own("Slow evenings", {4, 9, 14});
+            invented.own("Kitchen dancing", {3, 8, 13, 21, 34, 55, 89, 100, 101, 102, 103, 104, 105, 106});
+        }
+        invented.tellLists();
+        run(.5);
+    }
+    void held(int k, Qt::KeyboardModifiers m) { check(scene.shortcut(k, int(m)), "keys aren't taken"); run(.1); }
+    const Invented::List &list(const QString &name)
+    {
+        for (const auto &l : invented.lists)
+            if (l.title == name)
+                return l;
+        check(false, "there is no list called " + name.toStdString());
+        static const Invented::List none{};
+        return none;
+    }
+    void open(const QString &name) // one of the own
+    {
+        scene.act({0, Act::Go, int(Place::Mine)});
+        run(1);
+        for (size_t i = 0; i < player.lists().size(); ++i)
+            if (player.lists()[i].title == name) {
+                for (int k = 0; k < 60 && !row(name); ++k)
+                    key(Qt::Key_Down), run(.05);
+                run(.6);
+                press(row(name), name.toStdString());
+                run(1);
+                return check(scene.place() == Place::Inside, "it isn't open: " + name.toStdString());
+            }
+        check(false, "no list " + name.toStdString());
+    }
+    QString under(Act a, const QString &begins) const // is there such a sign?
+    {
+        for (const Scene::Spot &q : scene.spots())
+            if (q.act == a && q.name.startsWith(begins))
+                return q.name;
+        return {};
+    }
+};
+
+void ownKeys()
+{
+    OwnStage s;
+    const int plays = s.invented.queue[s.invented.at];
+    // The song that plays, into the one that was changed last: three keys.
+    s.held(Qt::Key_L, Qt::ControlModifier);
+    check(s.scene.place() == Place::Into, "Ctrl L doesn't ask into which one");
+    s.run(.6);
+    s.key(Qt::Key_Return);
+    s.run(.6);
+    check(s.scene.place() == Place::Home, "the river doesn't go on after a song went into a list");
+    check(s.list("Kitchen dancing").songs.last() == plays, "the song that plays isn't in it");
+    check(s.scene.said().contains("Kitchen dancing"), "nothing is said: " + s.scene.said().toStdString());
+    check(s.spot(Act::Undo), "there is no way beside it to take that back");
+    // Once more: it is there, and goes in again only if it is wanted.
+    s.held(Qt::Key_L, Qt::ControlModifier);
+    s.key(Qt::Key_Return);
+    s.run(.6);
+    check(s.list("Kitchen dancing").songs.count(plays) == 1, "it is in the list twice");
+    s.press(Act::Twice);
+    s.run(.4);
+    check(s.list("Kitchen dancing").songs.count(plays) == 2, "it can't be put in again");
+    s.held(Qt::Key_Z, Qt::ControlModifier);
+    s.run(.3);
+    s.held(Qt::Key_Z, Qt::ControlModifier);
+    s.run(.3);
+    check(!s.list("Kitchen dancing").songs.contains(plays), "Ctrl Z doesn't take it out");
+    // A name that begins one is that one, another name is a new one.
+    s.held(Qt::Key_L, Qt::ControlModifier);
+    s.scene.write("slow");
+    s.run(.3);
+    s.key(Qt::Key_Return);
+    s.run(.5);
+    check(s.list("Slow evenings").songs.last() == plays, "written letters don't find a list");
+    s.held(Qt::Key_L, Qt::ControlModifier);
+    for (const QChar c : QString("Rain, at 4 a.m.")) {
+        c == ' ' ? s.key(Qt::Key_Space, " ") : s.scene.write(QString(c));
+        s.run(.05);
+    }
+    s.key(Qt::Key_Return);
+    s.run(.5);
+    check(s.list("Rain, at 4 a.m.").songs == QList<int>{plays}, "a new list hasn't the song");
+    check(s.asked("find").isEmpty() && s.asked("search").isEmpty(), "what a list is called is looked for elsewhere");
+    // From every page: where no song is in hand it is the one that plays, and what is written then is a name.
+    for (const Place p : {Place::Mine, Place::Settings, Place::Keys, Place::Sources, Place::Words, Place::Search}) {
+        s.scene.act({0, Act::Go, int(p)});
+        s.run(.4);
+        s.held(Qt::Key_L, Qt::ControlModifier);
+        const std::string where = " from page " + std::to_string(int(p));
+        check(s.scene.place() == Place::Into, "Ctrl L does nothing" + where);
+        s.scene.write("slow");
+        s.run(.3);
+        check(s.asked("search").isEmpty(), "a playlist's name is searched for" + where);
+        s.key(Qt::Key_Escape);
+        s.run(.3);
+        check(s.scene.place() == p, "one is elsewhere afterwards" + where);
+        s.scene.act({0, Act::Go, int(Place::Home)});
+        s.run(.3);
+    }
+    // Another window changes a list meanwhile: the one in hand stays in hand.
+    s.held(Qt::Key_L, Qt::ControlModifier);
+    s.key(Qt::Key_Down);
+    s.key(Qt::Key_Down);
+    s.run(.4);
+    s.invented.lists[2].since = 5000;
+    const QString hand = s.scene.inHand() ? s.scene.inHand()->name : QString();
+    s.invented.tellLists();
+    s.run(.4);
+    check(!hand.isEmpty() && s.scene.inHand() && s.scene.inHand()->name == hand, "the hand holds another list now: " + hand.toStdString());
+    s.invented.lists[2].since = 0;
+    s.invented.tellLists();
+    s.key(Qt::Key_Escape);
+    s.run(.4);
+    // A new one is in sight, however small the window is.
+    for (const auto &[w, h] : {std::pair{1366, 768}, {900, 400}, {480, 700}, {480, 300}}) {
+        OwnStage t(w, h);
+        t.held(Qt::Key_L, Qt::ControlModifier);
+        t.run(.8);
+        const Scene::Spot *fresh = t.row("New playlist");
+        check(fresh && fresh->box.y >= 0 && fresh->box.y + fresh->box.h * .6f < h, "no new playlist to be seen at " + std::to_string(w) + "x" + std::to_string(h));
+    }
+    // Esc: nothing happened.
+    const int before = int(s.invented.asked.size());
+    s.held(Qt::Key_L, Qt::ControlModifier);
+    s.scene.write("nothing");
+    s.key(Qt::Key_Escape);
+    s.run(.5);
+    check(s.scene.place() == Place::Home && s.scene.typed().isEmpty(), "Esc doesn't lead back to the song");
+    for (int i = before; i < s.invented.asked.size(); ++i)
+        check(s.invented.asked[i]["do"] != "make" && s.invented.asked[i]["do"] != "putin", "Esc puts it in");
+    // What the search holds is there again afterwards.
+    s.scene.write("midnight");
+    s.run(.8);
+    QThread::msleep(350);
+    s.run(.5);
+    s.key(Qt::Key_Down);
+    s.run(.5);
+    s.held(Qt::Key_L, Qt::ControlModifier);
+    check(s.scene.place() == Place::Into, "a song that was found goes nowhere");
+    s.key(Qt::Key_Return);
+    s.run(.6);
+    check(s.scene.place() == Place::Search && s.scene.typed() == "midnight", "the search is gone: " + s.scene.typed().toStdString());
+    check(s.list("Rain, at 4 a.m.").songs.size() == 2, "what was found isn't in the list");
+}
+
+void ownChange()
+{
+    for (const auto &[w, h] : {std::pair{1902, 1062}, {1366, 768}, {480, 700}, {480, 300}}) {
+        const std::string at = " at " + std::to_string(w) + "x" + std::to_string(h);
+        OwnStage s(w, h);
+        s.open("Kitchen dancing");
+        const QList<int> was = s.list("Kitchen dancing").songs;
+        // Keys carry a song, and it is laid down once they rest.
+        s.held(Qt::Key_Down, Qt::ShiftModifier);
+        s.held(Qt::Key_Down, Qt::ShiftModifier);
+        check(s.scene.carrying(), "Shift and an arrow don't take a song up" + at);
+        s.run(1.4);
+        QList<int> now = was;
+        now.move(0, 2);
+        check(!s.scene.carrying() && s.list("Kitchen dancing").songs == now, "keys don't move a song" + at);
+        check(s.asked("shift").size() == 1, "one move is told " + std::to_string(s.asked("shift").size()) + " times" + at);
+        s.held(Qt::Key_Z, Qt::ControlModifier);
+        s.run(.4);
+        check(s.list("Kitchen dancing").songs == was, "a move isn't taken back" + at);
+        // Shift is let go between two steps, and the answer to one change comes after the next one has begun.
+        s.held(Qt::Key_Down, Qt::ShiftModifier);
+        s.scene.key(Qt::Key_Shift, {});
+        s.held(Qt::Key_Down, Qt::ShiftModifier);
+        s.key(Qt::Key_Down);
+        s.scene.shortcut(Qt::Key_Down, int(Qt::ShiftModifier));
+        s.run(1.4);
+        now = was;
+        now.move(0, 2);
+        now.move(3, 4);
+        check(s.list("Kitchen dancing").songs == now && !s.scene.said().contains("wasn't moved"), "quick moves go wrong" + at + ": " + s.scene.said().toStdString());
+        for (int i = 0; i < 20; ++i)
+            s.key(Qt::Key_Up);
+        s.key(Qt::Key_Delete);
+        s.key(Qt::Key_Delete);
+        s.key(Qt::Key_Delete);
+        s.run(.5);
+        check(s.list("Kitchen dancing").songs == now.mid(3), "Del three times takes " + std::to_string(now.size() - s.list("Kitchen dancing").songs.size()) + " out" + at);
+        for (int i = 0; i < 5; ++i)
+            s.held(Qt::Key_Z, Qt::ControlModifier);
+        s.run(.5);
+        check(s.list("Kitchen dancing").songs == was, "five changes aren't taken back" + at);
+        // Esc in between: as if nothing had been.
+        s.held(Qt::Key_Down, Qt::ShiftModifier);
+        s.key(Qt::Key_Escape);
+        s.run(1.2);
+        check(s.scene.place() == Place::Inside && s.list("Kitchen dancing").songs == was, "Esc doesn't put a song back" + at);
+        for (int i = 0; i < 20; ++i)
+            s.key(Qt::Key_Up);
+        s.run(.5);
+        s.key(Qt::Key_Delete);
+        s.run(.4);
+        check(s.list("Kitchen dancing").songs == was.mid(1), "Del doesn't take the song out" + at);
+        s.held(Qt::Key_Z, Qt::ControlModifier);
+        s.run(.4);
+        // The pen, and its name. Nothing of what is written is looked for.
+        const Scene::Spot *pen = s.spot(Act::Change);
+        if (!pen)
+            continue;
+        s.press(Act::Change);
+        s.run(.4);
+        check(s.scene.changing(), "the pen changes nothing" + at);
+        for (int i = 0; i < 7; ++i)
+            s.key(Qt::Key_Backspace);
+        s.scene.write("cooking");
+        s.run(.3);
+        s.key(Qt::Key_Return);
+        s.run(.5);
+        check(!s.scene.changing() && s.list("Kitchen cooking").songs == was, "it isn't called what was written" + at);
+        check(s.asked("find").isEmpty() && s.scene.place() == Place::Inside, "a name is looked for" + at);
+        s.key(Qt::Key_F2);
+        s.scene.write("!!");
+        s.key(Qt::Key_Escape);
+        s.run(.4);
+        check(!s.scene.changing() && s.list("Kitchen cooking").own && s.asked("rename").size() == 1, "Esc keeps what was written" + at);
+        // By the hand: held at its sign and pulled, and pressed where it belongs.
+        s.press(Act::Change);
+        s.run(.6);
+        const auto grip = [&]() -> const Scene::Spot * {
+            for (const Scene::Spot &q : s.scene.spots())
+                if (q.act == Act::Grip && q.n == 0)
+                    return &q;
+            return nullptr;
+        };
+        const auto shifts = s.asked("shift").size();
+        if (const Scene::Spot *g = grip()) {
+            const float x = g->box.x + g->box.w / 2, y = g->box.y + g->box.h / 2;
+            s.scene.point(x, y);
+            s.run(.1);
+            s.scene.press();
+            const float far = std::min(150.f, h - 60 - y);
+            for (int i = 1; i <= 30; ++i) {
+                s.scene.point(x, y + far * i / 30);
+                s.run(1 / 60.);
+            }
+            s.run(.3);
+            check(s.scene.carrying(), "the hand doesn't carry" + at);
+            s.scene.release();
+            s.run(.5);
+            const int to = int(s.list("Kitchen cooking").songs.indexOf(was[0]));
+            check(to > 0 && s.asked("shift").size() == shifts + 1, "a pulled song lies at " + std::to_string(to) + at);
+            s.held(Qt::Key_Z, Qt::ControlModifier);
+            s.run(.4);
+        } else
+            check(false, "nothing to hold a song by" + at);
+        if (const Scene::Spot *g = grip()) { // without a pull
+            s.press(g, "the grip");
+            check(s.scene.carrying(), "a press doesn't take a song up" + at);
+            s.key(Qt::Key_Down);
+            s.key(Qt::Key_Down);
+            s.key(Qt::Key_Down);
+            s.run(1.5);
+            check(s.scene.carrying(), "it is laid down by itself" + at);
+            s.key(Qt::Key_Return);
+            s.run(.4);
+            now = was;
+            now.move(0, 3);
+            check(s.list("Kitchen cooking").songs == now, "Enter doesn't lay it down" + at);
+        } else
+            check(false, "the first song can't be taken up" + at);
+        // Gone, and back.
+        s.press(Act::Discard);
+        s.run(.6);
+        check(s.scene.place() == Place::Mine && !s.row("Kitchen cooking"), "a deleted list is still open" + at);
+        check(s.scene.said().contains("Deleted"), "nothing is said of it" + at);
+        s.scene.write("abc");
+        s.run(.1);
+        s.held(Qt::Key_Z, Qt::ControlModifier);
+        s.run(.4);
+        check(s.list("Kitchen cooking").songs == now, "a deleted list doesn't come back" + at + ": " + std::to_string(s.asked("undo").size()) + " undos, " + std::to_string(s.invented.before.size()) + " left, first song " + std::to_string(s.list("Kitchen cooking").songs.value(0)));
+    }
+}
+
+// What isn't the listener's own stays as it is, and leads to one that is.
+void ownOthers()
+{
+    OwnStage s;
+    s.open("Sundays");
+    const auto lists = s.invented.lists.size();
+    s.key(Qt::Key_Delete);
+    s.held(Qt::Key_Down, Qt::ShiftModifier);
+    s.key(Qt::Key_F2);
+    check(!s.scene.changing() && !s.scene.carrying() && s.asked("takeout").isEmpty() && s.asked("shift").isEmpty(), "a list of somebody else is changed");
+    check(!s.spot(Act::Change) && s.spot(Act::GiveAll), "it has a pen");
+    s.press(Act::GiveAll);
+    s.run(.5);
+    check(s.scene.place() == Place::Into, "all of it goes nowhere");
+    for (int i = 0; i < 5; ++i)
+        s.key(Qt::Key_Up);
+    s.run(.3);
+    s.key(Qt::Key_Return);
+    s.run(.6);
+    check(s.invented.lists.size() == lists + 1 && s.invented.lists[0].own && s.invented.lists[0].title == "Sundays" && s.scene.place() == Place::Inside, "no list of one's own came of it: " + s.invented.lists[0].title.toStdString());
+    // One that came from a file is the listener's from the first change on, and stays open.
+    s.invented.lists.prepend({"From a file", {1, 2, 3, 4}, false, true, "from-file:abc", {}, 2000});
+    s.invented.tellLists();
+    s.run(.3);
+    s.open("From a file");
+    s.key(Qt::Key_Delete);
+    s.run(.5);
+    check(s.scene.place() == Place::Inside && s.spot(Act::Change) && s.spot(Act::Change)->name == "Change From a file" && s.invented.lists[0].songs.size() == 3, "the list is lost once it goes by another name");
+    s.key(Qt::Key_Delete);
+    s.run(.5);
+    check(s.invented.lists[0].songs.size() == 2, "the second change doesn't reach it");
+    // Enter behind a move lays the song down, and plays nothing.
+    s.held(Qt::Key_Up, Qt::ShiftModifier);
+    s.held(Qt::Key_Down, Qt::ShiftModifier);
+    s.held(Qt::Key_Down, Qt::ShiftModifier);
+    s.key(Qt::Key_Return);
+    s.run(.3);
+    check(!s.scene.carrying() && s.asked("play").isEmpty() && s.scene.place() == Place::Inside, "Enter behind a move plays a song");
+    // While a list is changed a press plays nothing, so no service is asked for a song in it.
+    {
+        OwnStage t;
+        t.open("Kitchen dancing");
+        t.key(Qt::Key_F2);
+        t.run(.3);
+        const auto before = t.asked("point").size();
+        t.key(Qt::Key_Down);
+        t.run(1);
+        t.held(Qt::Key_Down, Qt::ShiftModifier);
+        t.run(1.5);
+        check(t.scene.changing() && t.asked("point").size() == before, "a song is made ready while its list is changed");
+        t.key(Qt::Key_Escape);
+        t.key(Qt::Key_Down);
+        t.run(1);
+        check(t.asked("point").size() > before, "none is made ready afterwards");
+    }
+    // Without the player nothing is shown that didn't happen.
+    {
+        OwnStage t;
+        t.open("Kitchen dancing");
+        const auto rows = [&] { return std::count_if(t.scene.spots().begin(), t.scene.spots().end(), [](const Scene::Spot &q) { return q.act == Act::Row; }); };
+        const auto first = t.scene.inHand()->name;
+        const auto before = rows();
+        t.invented.leave();
+        t.run(.5);
+        t.key(Qt::Key_Delete);
+        t.held(Qt::Key_Down, Qt::ShiftModifier);
+        t.run(1.5);
+        check(rows() == before && t.scene.inHand() && t.scene.inHand()->name == first, "a song seems to be gone or moved, and isn't: " + (t.scene.inHand() ? t.scene.inHand()->name.toStdString() : ""));
+    }
+    s.invented.asked.clear();
+    // A list that changes under a song in the hand: nothing goes to a wrong place.
+    s.held(Qt::Key_Down, Qt::ShiftModifier);
+    s.invented.lists[0].songs = {9, 8, 7};
+    s.invented.tellLists();
+    s.run(1.5);
+    check(s.asked("shift").isEmpty() && !s.scene.carrying() && s.invented.lists[0].songs == QList<int>{9, 8, 7}, "a song is moved in a list that is another one now");
+}
+
+// The first of all, from nothing: made, opened, filled.
+void ownFirst()
+{
+    for (const auto &[w, h] : {std::pair{1366, 768}, {480, 700}}) {
+        const std::string at = " at " + std::to_string(w) + "x" + std::to_string(h);
+        OwnStage s(w, h, false);
+        s.scene.act({0, Act::Go, int(Place::Mine)});
+        s.run(1);
+        s.press(Act::Fresh);
+        s.run(.6);
+        check(s.scene.place() == Place::Into, "a new list can't be made" + at);
+        s.scene.write("Mine");
+        s.key(Qt::Key_Return);
+        s.run(1);
+        check(s.scene.place() == Place::Inside && s.list("Mine").songs.isEmpty(), "a new list isn't open" + at);
+        check(s.spot(Act::Change), "an empty list can't be changed" + at);
+        s.scene.write("midnight");
+        s.run(.8);
+        QThread::msleep(350);
+        s.run(.6);
+        const Scene::Spot *give = nullptr;
+        for (const Scene::Spot &q : s.scene.spots())
+            if (q.act == Act::Give && isRow(q.id))
+                give = &q;
+        if (!give)
+            s.scene.point(w * .5f, h * .5f), s.run(.5);
+        for (const Scene::Spot &q : s.scene.spots())
+            if (q.act == Act::Give && isRow(q.id))
+                give = &q;
+        s.press(give, "a song that was found into a list" + at);
+        s.run(.6);
+        check(s.scene.place() == Place::Into, "the sign of a song that was found does nothing" + at);
+        s.key(Qt::Key_Return);
+        s.run(.8);
+        check(s.list("Mine").songs.size() == 1, "it isn't in the list" + at);
+        // Without any list the song in hand still has a way: a new one.
+        OwnStage t(w, h, false);
+        t.press(Act::Give);
+        t.run(.5);
+        t.key(Qt::Key_Return);
+        t.run(.5);
+        check(t.invented.lists[0].own && t.invented.lists[0].songs.size() == 1, "the first list doesn't come of a song" + at);
+    }
+}
+
+// A finger: what it does, a mouse does.
+void ownFinger()
+{
+    using Finger = Scene::Finger;
+    OwnStage s(480, 900);
+    s.open("Kitchen dancing");
+    const QList<int> was = s.list("Kitchen dancing").songs;
+    s.press(Act::Change);
+    s.run(.6);
+    const Scene::Spot *g = nullptr;
+    for (const Scene::Spot &q : s.scene.spots())
+        if (q.act == Act::Grip && q.n == 0)
+            g = &q;
+    if (!g)
+        return check(false, "nothing to hold");
+    const float x = g->box.x + g->box.w / 2, y = g->box.y + g->box.h / 2;
+    double at = 1;
+    s.scene.finger(Finger::Comes, x, y, at);
+    s.run(.1);
+    for (int i = 1; i <= 30; ++i) {
+        s.scene.finger(Finger::Moves, x, y + 5 * i, at += 1 / 60.);
+        s.run(1 / 60.);
+    }
+    check(s.scene.carrying(), "a finger doesn't carry");
+    s.scene.finger(Finger::Lost, x, y + 150, at);
+    s.run(.3);
+    check(!s.scene.carrying() && s.list("Kitchen dancing").songs == was, "a finger the system took away moves a song");
+    s.scene.finger(Finger::Comes, x, y, at += 1);
+    for (int i = 1; i <= 30; ++i) {
+        s.scene.finger(Finger::Moves, x, y + 5 * i, at += 1 / 60.);
+        s.run(1 / 60.);
+    }
+    s.scene.finger(Finger::Goes, x, y + 150, at);
+    s.run(.5);
+    check(s.list("Kitchen dancing").songs.indexOf(was[0]) > 0, "a finger doesn't move a song");
 }
 
 int main(int n, char **a)
@@ -5925,13 +8087,15 @@ int main(int n, char **a)
         std::puts("no graphics card with OpenGL ES 3 here");
         return 1;
     }
-    const std::pair<const char *, void (*)()> all[] = {{"layouts", layouts}, {"hears", hears}, {"keys", keys}, {"shortcuts", shortcuts}, {"loud", loud}, {"stands", stands}, {"stays", stays}, {"below", below}, {"steps", steps}, {"keeps", keeps}, {"looks", looks}, {"arrives", arrives}, {"many", many}, {"connects", connects}, {"signin", signsIn}, {"brought", brought}, {"hand", hand}, {"stirs", stirs}, {"sings", sings}, {"sung", sung}, {"equaliser", equaliser}, {"itself", itself}, {"settings", settings}, {"threads", threads}, {"sources", sources}, {"adds", adds}, {"server", server}, {"upkeep", upkeep}, {"imports", imports}, {"nothing", nothing}, {"rests", rests}, {"light", light}, {"covers", covers}, {"titles", titles}, {"artists", artists}, {"told", told}, {"reads", reads}, {"peeks", peeks}, {"meant", meant}, {"lines", lines}, {"lit", lit}, {"heard", heard}, {"wave", wave}, {"pulls", pulls}, {"versions", versions}, {"finds", finds}, {"whys", whys}, {"flies", flies}, {"ways", ways}, {"sinks", sinks}, {"bottles", bottles}, {"notes", notes}, {"anything", anything}, {"whence", whence}};
+    const std::pair<const char *, void (*)()> all[] = {{"layouts", layouts}, {"hears", hears}, {"keys", keys}, {"shortcuts", shortcuts}, {"loud", loud}, {"stands", stands}, {"stays", stays}, {"below", below}, {"steps", steps}, {"fingers", fingers}, {"keeps", keeps}, {"looks", looks}, {"arrives", arrives}, {"many", many}, {"connects", connects}, {"signin", signsIn}, {"brought", brought}, {"hand", hand}, {"stirs", stirs}, {"sings", sings}, {"drifting", drifting}, {"carried", carried}, {"fullSize", fullSize}, {"quick", quick}, {"reading", reading}, {"sung", sung}, {"equaliser", equaliser}, {"itself", itself}, {"settings", settings}, {"threads", threads}, {"sources", sources}, {"adds", adds}, {"server", server}, {"upkeep", upkeep}, {"waiting", waiting}, {"imports", imports}, {"nothing", nothing}, {"early", early}, {"submerged", submerged}, {"rests", rests}, {"light", light}, {"covers", covers}, {"titles", titles}, {"artists", artists}, {"told", told}, {"reads", reads}, {"currents", currents}, {"beside", beside}, {"destinations", destinations}, {"peeks", peeks}, {"meant", meant}, {"lines", lines}, {"lit", lit}, {"heard", heard}, {"wave", wave}, {"pulls", pulls}, {"versions", versions}, {"headed", headed}, {"evenly", evenly}, {"finds", finds}, {"whys", whys}, {"flies", flies}, {"ways", ways}, {"sinks", sinks}, {"bottles", bottles}, {"drafts", drafts}, {"notes", notes}, {"anything", anything}, {"whence", whence}, {"taps", taps}, {"ends", ends}, {"answers", answers}, {"turns", turns}, {"returns", returns}, {"twice", twice}, {"spoken", spoken}, {"words", words}, {"enters", enters}, {"rolls", rolls}, {"scaled", scaled}, {"ownKeys", ownKeys}, {"ownChange", ownChange}, {"ownOthers", ownOthers}, {"ownFirst", ownFirst}, {"ownFinger", ownFinger}, {"ready", ready}};
     const std::string only = n > 1 ? a[1] : "";
+    bool ran = false;
     for (const auto &[name, test] : all) {
         if (only == "list")
             std::puts(name);
         if (n > 1 && only != name)
             continue;
+        ran = true;
         std::printf("%s\n", name);
         const int before = ::things();
         test();
@@ -5939,7 +8103,9 @@ int main(int n, char **a)
         for (GLenum e = glGetError(); e; e = glGetError())
             check(false, "the card says " + std::to_string(e));
     }
-    if (only != "list")
+    if (only != "list") {
+        check(ran, "unknown test: " + only);
         std::puts(failed ? "failed" : "passed");
+    }
     return failed ? 1 : 0;
 }

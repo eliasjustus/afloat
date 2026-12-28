@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -44,7 +46,7 @@ func TestLookup(t *testing.T) {
 			return source.Stream{}, refused
 		}
 		return source.Stream{URL: "https://media.invalid/x", HLS: true, Length: time.Minute}, nil
-	}), func(page string) { locked = append(locked, page) }, slog.New(slog.DiscardHandler))
+	}), func(page string, excerpt bool) { locked = append(locked, page) }, slog.New(slog.DiscardHandler))
 	const site = "https://soundcloud.com/a/"
 	if u, hls, length, err := look(find, site+"b"); err != nil || u != "https://media.invalid/x" || !hls || length != time.Minute {
 		t.Errorf("%q %v %v %v", u, hls, length, err)
@@ -91,13 +93,34 @@ func TestLookup(t *testing.T) {
 func TestLookupOfALentSong(t *testing.T) {
 	find := lookup(streams(func(string) (source.Stream, error) {
 		return source.Stream{Length: time.Minute, Lend: func(context.Context) (string, func() error, error) { return "http://127.0.0.1:1/x", nil, nil }}, nil
-	}), func(string) {}, slog.New(slog.DiscardHandler))
+	}), func(string, bool) {}, slog.New(slog.DiscardHandler))
 	got, err := find(t.Context(), engine.Want{Page: "https://soundcloud.com/a/b"})
 	if err != nil || got.Relay == nil || got.Length != time.Minute {
 		t.Fatalf("%+v, %v", got, err)
 	}
 	if address, _, err := got.Relay(t.Context()); address != "http://127.0.0.1:1/x" || err != nil {
 		t.Fatalf("%q, %v", address, err)
+	}
+}
+
+// An excerpt isn't given for the song, except to whoever asks once more.
+func TestLookupOfAnExcerpt(t *testing.T) {
+	var told []string
+	find := lookup(streams(func(page string) (source.Stream, error) {
+		return source.Stream{URL: "https://media.invalid/x", Length: 30 * time.Second, Excerpt: !strings.HasSuffix(page, "/whole")}, nil
+	}), func(page string, excerpt bool) { told = append(told, fmt.Sprint(page, " ", excerpt)) }, slog.New(slog.DiscardHandler))
+	const site = "https://soundcloud.com/a/"
+	if _, _, _, err := look(find, site+"whole"); err != nil {
+		t.Error(err)
+	}
+	if u, _, _, err := look(find, site+"part"); !errors.Is(err, source.ErrExcerpt) || u != "" {
+		t.Errorf("%q, %v", u, err)
+	}
+	if u, _, _, err := look(find, site+"part"); err != nil || u == "" {
+		t.Errorf("%q, %v", u, err)
+	}
+	if !slices.Equal(told, []string{site + "part true"}) {
+		t.Errorf("told %q", told)
 	}
 }
 
@@ -114,6 +137,16 @@ func TestLoudnessIsKept(t *testing.T) {
 		t.Error("a level that can't be is used")
 	}
 	l.measured("b", -5)
+	levels := fmt.Sprintf(`{"%s":-100,"%s":20,"%s":-12}`, mark("low"), mark("high"), mark("valid"))
+	if err := os.WriteFile(file, []byte(levels), 0600); err != nil {
+		t.Fatal(err)
+	}
+	l = openLoudness(file, log)
+	for _, page := range []string{"low", "high", "valid"} {
+		if _, ok := l.known(page); ok != (page == "valid") {
+			t.Errorf("loudness for %s: known %v", page, ok)
+		}
+	}
 	os.WriteFile(file, []byte(`null`), 0o600)
 	openLoudness(file, log).measured("c", -5)
 }
@@ -170,6 +203,47 @@ func TestDeletedCacheIsMadeAgain(t *testing.T) {
 		}
 		if err := os.RemoveAll(cache); err != nil {
 			t.Fatal(err)
+		}
+	}
+}
+
+func TestDropsAreKept(t *testing.T) {
+	file, log := filepath.Join(t.TempDir(), "drops.json"), slog.New(slog.DiscardHandler)
+	const page = "https://soundcloud.com/someone/unreleased/s-Invented"
+	want := []engine.Drop{{At: 30500 * time.Millisecond, Hard: .75}, {At: 91 * time.Second, Hard: 1}}
+	d := openDrops(file, log)
+	if _, ok := d.known(page, 0); ok {
+		t.Error("known before it was found")
+	}
+	d.found(page, 180*time.Second, want)
+	d.found("none", 0, nil)
+	d = openDrops(file, log)
+	for _, long := range []time.Duration{0, 180 * time.Second, 181 * time.Second} {
+		if got, ok := d.known(page, long); !ok || !slices.Equal(got, want) {
+			t.Errorf("%v: %v %v", long, got, ok)
+		}
+	}
+	if got, ok := d.known(page, 30*time.Second); ok {
+		t.Errorf("an excerpt has the drops of its song: %v", got)
+	}
+	if got, ok := d.known("none", time.Minute); !ok || len(got) != 0 { // or it would be looked for each time
+		t.Errorf("%v %v", got, ok)
+	}
+	if raw, _ := os.ReadFile(file); strings.Contains(string(raw), "/") || strings.Contains(string(raw), "Invented") {
+		t.Errorf("an address is kept: %s", raw)
+	}
+	for _, odd := range []string{`{"drops":[[-1,1]]}`, `{"drops":[[5,1],[4,1]]}`, `{"drops":[[5,0]]}`, `{"drops":[[5,2]]}`, `{"drops":[[1e300,1]]}`, `{"drops":[[5]]}`, `{"drops":5}`, "{}", "null", "5", "[]"} {
+		os.WriteFile(file, []byte(`{"`+mark(page)+`":`+odd+`}`), 0o600)
+		if got, ok := openDrops(file, log).known(page, 0); ok {
+			t.Errorf("%s is taken for %v", odd, got)
+		}
+	}
+	for _, broken := range []string{"null", "{", `{"a":5}`} {
+		os.WriteFile(file, []byte(broken), 0o600)
+		d := openDrops(file, log)
+		d.found(page, 0, want)
+		if _, ok := d.known(page, 0); !ok {
+			t.Errorf("after %s nothing is kept", broken)
 		}
 	}
 }

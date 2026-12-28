@@ -2,10 +2,12 @@ package homeserver
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"hash/fnv"
+	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
@@ -124,7 +126,7 @@ func (c *Client) Search(ctx context.Context, words string) ([]library.Place, err
 			Songs []child `json:"song"`
 		} `json:"searchResult3"`
 	}
-	r, err := c.ask(ctx, "search3", url.Values{"query": {words}, "songCount": {strconv.Itoa(found)}, "artistCount": {"0"}, "albumCount": {"0"}}, &a)
+	r, err := c.ask(ctx, nil, "search3", url.Values{"query": {words}, "songCount": {strconv.Itoa(found)}, "artistCount": {"0"}, "albumCount": {"0"}}, &a)
 	if err != nil {
 		return nil, err
 	}
@@ -133,7 +135,7 @@ func (c *Client) Search(ctx context.Context, words string) ([]library.Place, err
 
 // After gives songs like one of its own, as far as the server knows any.
 func (c *Client) After(ctx context.Context, p library.Place) ([]library.Place, error) {
-	id, err := c.own(p.Key)
+	server, id, err := c.own(p.Key)
 	if err != nil {
 		return nil, err
 	}
@@ -142,7 +144,7 @@ func (c *Client) After(ctx context.Context, p library.Place) ([]library.Place, e
 			Songs []child `json:"song"`
 		} `json:"similarSongs"`
 	}
-	r, err := c.ask(ctx, "getSimilarSongs", url.Values{"id": {id}, "count": {"50"}}, &a)
+	r, err := c.ask(ctx, server, "getSimilarSongs", url.Values{"id": {id}, "count": {"50"}}, &a)
 	if source.Has(err, source.Missing) || source.Has(err, source.Odd) { // not every server can do that
 		return nil, nil
 	}
@@ -154,14 +156,14 @@ func (c *Client) After(ctx context.Context, p library.Place) ([]library.Place, e
 
 // Ask reads a song anew.
 func (c *Client) Ask(ctx context.Context, p library.Place) ([]library.Place, error) {
-	id, err := c.own(p.Key)
+	server, id, err := c.own(p.Key)
 	if err != nil {
 		return nil, err
 	}
 	var a struct {
 		Song child `json:"song"`
 	}
-	r, err := c.ask(ctx, "getSong", url.Values{"id": {id}}, &a)
+	r, err := c.ask(ctx, server, "getSong", url.Values{"id": {id}}, &a)
 	if err != nil {
 		return nil, err
 	}
@@ -172,7 +174,7 @@ func (c *Client) Ask(ctx context.Context, p library.Place) ([]library.Place, err
 	return []library.Place{o}, nil
 }
 
-func song(ctx context.Context, direct httpDoer, r *record, id string) (child, error) {
+func song(ctx context.Context, direct *http.Client, r *record, id string) (child, error) {
 	var a struct {
 		Song child `json:"song"`
 	}
@@ -181,14 +183,14 @@ func song(ctx context.Context, direct httpDoer, r *record, id string) (child, er
 }
 
 // own is the song's number at the server that is connected.
-func (c *Client) own(k library.Key) (string, error) {
+func (c *Client) own(k library.Key) (*record, string, error) {
 	n, id, ok := split(k)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !ok || c.now == nil || c.now.Number != n {
-		return "", errNone
+		return nil, "", errNone
 	}
-	return id, nil
+	return c.now, id, nil
 }
 
 // Account is a number for whose likes and lists are read: of the server and
@@ -216,7 +218,7 @@ func (c *Client) Library(ctx context.Context) (parts []library.Part, in []librar
 	c.mu.Lock()
 	c.sure = nil // every few hours it is looked again
 	c.mu.Unlock()
-	r, err := c.ask(ctx, "getStarred2", nil, &liked)
+	r, err := c.ask(ctx, nil, "getStarred2", nil, &liked)
 	if err == nil {
 		likes := library.Part{Name: "likes", Fetched: time.Now(), SignedIn: true}
 		for _, s := range liked.All.Songs[:min(len(liked.All.Songs), mostSong)] {
@@ -231,22 +233,29 @@ func (c *Client) Library(ctx context.Context) (parts []library.Part, in []librar
 	if ctx.Err() != nil || r == nil {
 		return nil, nil, err
 	}
-	lists, songs, failed := c.lists(ctx)
+	lists, songs, failed := c.lists(ctx, r)
+	c.mu.Lock()
+	same := c.now == r
+	c.mu.Unlock()
+	if !same {
+		return nil, nil, errors.Join(err, failed, errNone)
+	}
 	if failed == nil {
 		parts, in = append(parts, lists), append(in, songs...)
 	}
 	return parts, in, errors.Join(err, failed)
 }
 
-func (c *Client) lists(ctx context.Context) (part library.Part, in []library.Place, err error) {
+func (c *Client) lists(ctx context.Context, server *record) (part library.Part, in []library.Place, err error) {
 	var a struct {
 		All struct {
 			Lists []struct {
-				ID text `json:"id"`
+				ID   text `json:"id"`
+				Name text `json:"name"`
 			} `json:"playlist"`
 		} `json:"playlists"`
 	}
-	if _, err := c.ask(ctx, "getPlaylists", nil, &a); err != nil {
+	if _, err := c.ask(ctx, server, "getPlaylists", nil, &a); err != nil {
 		return part, nil, err
 	}
 	part = library.Part{Name: "playlists", Fetched: time.Now(), SignedIn: true}
@@ -262,11 +271,13 @@ func (c *Client) lists(ctx context.Context) (part library.Part, in []library.Pla
 				Songs []child `json:"entry"`
 			} `json:"playlist"`
 		}
-		r, err := c.ask(ctx, "getPlaylist", url.Values{"id": {string(l.ID)}}, &one)
-		if source.Has(err, source.Missing) { // gone meanwhile
+		r, err := c.ask(ctx, server, "getPlaylist", url.Values{"id": {string(l.ID)}}, &one)
+		if err != errNone && source.Has(err, source.Missing) { // gone meanwhile
 			continue
 		}
-		if err != nil {
+		if err == errLong { // the others don't go with it
+			one.List.Name = cmp.Or(l.Name, "Without a name") + " (too long for Afloat)"
+		} else if err != nil {
 			return part, nil, err
 		}
 		songs := places(r.Number, one.List.Songs[:min(len(one.List.Songs), max(0, mostSong-len(in)))])
@@ -287,7 +298,7 @@ func refusal(raw []byte) error {
 	var said struct {
 		Is answer `json:"subsonic-response"`
 	}
-	if json.Unmarshal(raw, &said) == nil && said.Is.Status != "" {
+	if json.Unmarshal(raw, &said) == nil && said.Is.Status != "" && said.Is.Status != "ok" {
 		return said.Is.err()
 	}
 	if i := bytes.Index(raw, []byte("code=")); i >= 0 && bytes.Contains(raw, []byte("subsonic-response")) { // it says it in XML, whatever was asked for

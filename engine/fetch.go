@@ -6,6 +6,7 @@ package engine
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -23,6 +24,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"afloat/internal/alive"
 )
 
 const (
@@ -31,6 +34,7 @@ const (
 	smallLimit = 16 << 20         // the most a playlist, key or encrypted piece may hold
 	drainLimit = 1 << 20          // the most of a stopped request read to keep its connection
 	maxPieces  = 20000            // the most pieces a playlist may list
+	readWait   = netTimeout       // the longest one network read of a body may wait
 )
 
 var (
@@ -40,9 +44,6 @@ var (
 	// lingerWait is the longest a stopped request is read for. Tests
 	// shorten it.
 	lingerWait = 2 * time.Second
-	// readWait is the longest one network read of a body may wait. Tests
-	// shorten it.
-	readWait = netTimeout
 )
 
 // piece is one HLS piece: address, byte range (n < 0: all), where it starts
@@ -128,7 +129,7 @@ type srcKey struct{}
 // belong there.
 func newClient() *http.Client {
 	return &http.Client{
-		Transport: &http.Transport{Proxy: http.ProxyFromEnvironment, ForceAttemptHTTP2: true,
+		Transport: &http.Transport{Proxy: http.ProxyFromEnvironment, ForceAttemptHTTP2: true, HTTP2: alive.HTTP2,
 			MaxIdleConnsPerHost: 2, IdleConnTimeout: 90 * time.Second, ResponseHeaderTimeout: netTimeout,
 			TLSHandshakeTimeout: netTimeout, DialContext: (&net.Dialer{Timeout: netTimeout}).DialContext},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -218,6 +219,7 @@ func (b *backend) get(ctx context.Context, src *source, address string, from, to
 		return nil, errors.New("stream: a partial answer not asked for")
 	}
 	resp.Body.Close()
+	b.heed(statusError(resp.StatusCode))
 	return nil, statusError(resp.StatusCode)
 }
 
@@ -302,9 +304,9 @@ func lingering(ctx context.Context) (context.Context, context.CancelFunc) {
 	return l, func() { stop(); cancel() }
 }
 
-// copyBody writes resp's body, from byte skip on, to w, counting what it
-// took from the body in *n, and closes it. A network read may wait
-// readWait, a write as long as the decoder takes (a pause holds it): the
+// copyBody writes resp's body from byte skip on to w and closes it. Only
+// bytes sent to the decoder count in *n, even if a read fails during skip.
+// A read may wait readWait, a write as long as the decoder takes. The
 // timer runs only while a read waits. Once ctx ends or the decoder stops
 // reading, the rest is read and dropped, at most drainLimit bytes for at
 // most lingerWait in all, to keep the connection.
@@ -312,7 +314,8 @@ func copyBody(ctx context.Context, w io.Writer, resp *http.Response, skip int64,
 	defer resp.Body.Close()
 	var mu sync.Mutex
 	draining, timedOut := false, false
-	stall := time.AfterFunc(readWait, func() {
+	wait := cmp.Or(commands(ctx).readWait, readWait)
+	stall := time.AfterFunc(wait, func() {
 		mu.Lock()
 		timedOut = !draining
 		mu.Unlock()
@@ -333,7 +336,7 @@ func copyBody(ctx context.Context, w io.Writer, resp *http.Response, skip int64,
 	for dropped := int64(0); dropped < drainLimit; {
 		mu.Lock()
 		if !draining {
-			stall.Reset(readWait)
+			stall.Reset(wait)
 		}
 		mu.Unlock()
 		m, err := resp.Body.Read(buf)
@@ -346,10 +349,11 @@ func copyBody(ctx context.Context, w io.Writer, resp *http.Response, skip int64,
 		if d {
 			dropped += int64(m)
 		} else {
-			*n += int64(m)
 			k := min(skip, int64(m))
 			skip -= k
-			if _, werr := w.Write(buf[k:m]); werr != nil {
+			written, werr := w.Write(buf[k:m])
+			*n += int64(written)
+			if werr != nil {
 				gone = errDecoderGone
 				drain()
 			}
@@ -365,7 +369,7 @@ func copyBody(ctx context.Context, w io.Writer, resp *http.Response, skip int64,
 			return gone
 		case ctx.Err() != nil:
 			return ctx.Err()
-		case err == io.EOF:
+		case err == io.EOF && skip == 0:
 			return nil
 		case late:
 			return Fail(Passing, "stream: the network timed out")
@@ -431,7 +435,7 @@ func parsePlaylist(src *source, text string, base *url.URL) (variant string, err
 	var iv *[16]byte
 	var init *piece
 	ends := map[string]int64{}
-	stream := false
+	stream, whole := false, false
 	src.pieces = nil
 	for _, line := range strings.Split(text, "\n") {
 		line = strings.TrimSpace(line)
@@ -442,6 +446,8 @@ func parsePlaylist(src *source, text string, base *url.URL) (variant string, err
 			variant = resolve(a["URI"])
 		case tag == "#EXT-X-STREAM-INF":
 			stream = true
+		case tag == "#EXT-X-ENDLIST", tag == "#EXT-X-PLAYLIST-TYPE" && value == "VOD":
+			whole = true
 		case tag == "#EXT-X-MEDIA-SEQUENCE":
 			seq, _ = strconv.ParseInt(value, 10, 64)
 		case tag == "#EXTINF":
@@ -521,6 +527,9 @@ func parsePlaylist(src *source, text string, base *url.URL) (variant string, err
 		}
 	}
 	if variant == "" && src.length <= 0 {
+		if !whole { // it names a few pieces at a time, and nobody knows its length
+			return "", Fail(Refused, "a live stream, which Afloat doesn't play")
+		}
 		src.length = at
 	}
 	return variant, nil
@@ -592,13 +601,14 @@ func (t *track) feed(ctx context.Context, w io.Writer, at time.Duration, skip ch
 			if m := src.pieces[j].init; header && (m == nil || j > i && m == src.pieces[j-1].init) {
 				continue
 			}
-			for done := int64(0); ; {
+			var done, size int64
+			for {
 				src = t.source()
 				p := &src.pieces[j]
 				if header {
 					p = p.init
 				}
-				err := t.b.copyPiece(ctx, src, p, w, &done, keys)
+				err := t.b.copyPiece(ctx, src, p, w, &done, &size, keys)
 				if err == nil {
 					break
 				}
@@ -655,8 +665,9 @@ func (t *track) again(ctx context.Context, cause error) error {
 }
 
 // copyPiece writes piece p from byte *done on, counting in *done; an
-// encrypted piece is fetched whole and decrypted.
-func (b *backend) copyPiece(ctx context.Context, src *source, p *piece, w io.Writer, done *int64, keys map[string][]byte) error {
+// encrypted piece is fetched whole and decrypted. For an unbounded
+// piece *size keeps the length given by earlier attempts.
+func (b *backend) copyPiece(ctx context.Context, src *source, p *piece, w io.Writer, done, size *int64, keys map[string][]byte) error {
 	to := int64(-1)
 	if p.n >= 0 {
 		to = p.off + p.n - 1
@@ -692,9 +703,20 @@ func (b *backend) copyPiece(ctx context.Context, src *source, p *piece, w io.Wri
 				}{io.LimitReader(resp.Body, p.off+p.n), resp.Body}
 			}
 		}
-		*done -= skip
-		if err := copyBody(ctx, w, resp, skip, done); err != nil || p.n < 0 || *done >= p.n {
+		if p.n < 0 {
+			*size = max(*size, responseSize(resp))
+		}
+		if err := copyBody(ctx, w, resp, skip, done); err != nil {
 			return err
+		}
+		if p.n < 0 {
+			if *done < *size {
+				return netError(ctx, io.ErrUnexpectedEOF)
+			}
+			return nil
+		}
+		if *done >= p.n {
+			return nil
 		}
 		if *done == before {
 			return errors.New("stream: a piece cut short")
@@ -735,7 +757,9 @@ func (t *track) feedFile(ctx context.Context, w io.Writer, at time.Duration, ski
 	for at > 0 && !src.probed.Load() {
 		head, resp, err := t.b.fetch(ctx, src, src.address, 0, 9)
 		if err == nil {
-			fileSize(src, resp)
+			if size := responseSize(resp); size > 0 && resp.StatusCode == http.StatusPartialContent {
+				src.size.Store(size)
+			}
 			tag, mp3 := mp3Tag(head)
 			src.tag.Store(tag)
 			src.mp3.Store(mp3)
@@ -758,26 +782,33 @@ func (t *track) feedFile(ctx context.Context, w io.Writer, at time.Duration, ski
 	if off > 0 {
 		end = errAtEnd
 	}
-	for size := int64(0); size == 0 || off < size; size = src.size.Load() {
+	// A shorter whole response on retry can't revoke a length already
+	// promised for this run, even if it ends cleanly at or past off.
+	for size := int64(0); size == 0 || off < size; {
 		if src = t.source(); src.hls {
 			return errChanged
 		}
 		lctx, done := lingering(ctx)
 		resp, err := t.b.get(lctx, src, src.address, off, off+rangeBlock-1)
-		if s, ok := err.(statusError); ok && s == http.StatusRequestedRangeNotSatisfiable && off > 0 {
+		if s, ok := err.(statusError); ok && s == http.StatusRequestedRangeNotSatisfiable && off > 0 && size == 0 {
 			done()
 			return end
 		}
 		if err == nil {
-			n, whole := int64(0), resp.StatusCode == http.StatusOK
+			whole := resp.StatusCode == http.StatusOK
+			var prefix, n int64
+			size = max(size, responseSize(resp), src.size.Load())
 			if whole {
-				n = -off
-				err = copyBody(ctx, w, resp, off, &n)
-			} else {
-				fileSize(src, resp)
-				err = copyBody(ctx, w, resp, 0, &n)
+				prefix = off
+			} else if size > 0 {
+				src.size.Store(size)
 			}
-			if off += n; err == nil && (whole || n < rangeBlock && src.size.Load() == 0) {
+			err = copyBody(ctx, w, resp, prefix, &n)
+			off += n
+			if err == nil && whole && off < size {
+				err = netError(ctx, io.ErrUnexpectedEOF)
+			}
+			if err == nil && (whole || n < rangeBlock && size == 0) {
 				done()
 				return end
 			}
@@ -795,12 +826,14 @@ func (t *track) feedFile(ctx context.Context, w io.Writer, at time.Duration, ski
 	return end
 }
 
-// fileSize notes the size a ranged answer gives.
-func fileSize(src *source, resp *http.Response) {
-	_, total, _ := strings.Cut(resp.Header.Get("Content-Range"), "/")
-	if n, err := strconv.ParseInt(total, 10, 64); err == nil && n > 0 {
-		src.size.Store(n)
+// responseSize returns the size of the whole resource, if known.
+func responseSize(resp *http.Response) int64 {
+	if resp.StatusCode == http.StatusOK {
+		return resp.ContentLength
 	}
+	_, total, _ := strings.Cut(resp.Header.Get("Content-Range"), "/")
+	n, _ := strconv.ParseInt(total, 10, 64) // validated by partial
+	return n
 }
 
 // mp3Tag reads an MP3 file's first bytes: its ID3 tag's length, and whether

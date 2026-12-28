@@ -21,9 +21,7 @@ void main()
 // The song as one length of cloth, folded by its cover and thick where it is loud. What was heard lies in the light, what is
 // to come in the shade, and where the light ends the cloth is gathered into a crease. Nothing in it is straight.
 // Pixels are the line's own, from the box's lower left corner upwards; W, H: how large it is.
-const char *const fragment = R"glsl(
-in vec2 uv;
-out vec4 o;
+const char *const both = R"glsl(
 uniform sampler2D columns;
 uniform vec4 box;
 uniform float s, now, born, deep;
@@ -33,12 +31,6 @@ uniform vec3 inkA, inkB, inkC;
 #define H (box.w / s)
 
 float ends(float x) { return ease(x / (W * .06)) * ease((W - x) / (W * .06)); }
-vec3 waterInk()
-{
-    vec4 d = texture(colour, since(uv));
-    vec3 t = sqrt(d.rgb / max(d.a, .002) + 1e-6);
-    return t / max(max(t.r, t.g), max(t.b, .2));
-}
 uniform sampler2D threads, memory; // how far up each thread runs and how it lies to the light; what was really heard
 uniform float drawn, zoom, count, day, phase;
 uniform vec3 press, paper; // on light water
@@ -86,14 +78,49 @@ vec3 shape(float x) // how far it reaches up and down, and where its middle runs
     float middle = H * (.036 * sin(u * 8.5 + phase) + .020 * sin(u * 21. + phase * 1.7)) * e * (1. - min(1., eye / 4.));
     return vec3(h, middle);
 }
+const float e = 2.2; // the light follows the broad shape
+)glsl";
+
+// Where the threads run is the same all the way up a column of pixels: it is worked out once for each, a row for a thread.
+// How it leans, how it lies to the light, its height in whole pixels and what is over: half a float is too coarse for both at once.
+const char *const columnText = R"glsl(
+uniform float left; // the first column, in pixels
+out vec4 o;
+void main()
+{
+    float x = (floor(gl_FragCoord.x) + left + .5 - box.x) / s, j = floor(gl_FragCoord.y);
+    float eye = lens(x);
+    vec3 a = shape(x - e), b = shape(x), c_ = shape(x + e);
+    float u = moment(x), u0 = moment(x - e), u2 = moment(x + e), g0 = lens(x - e), g2 = lens(x + e);
+    vec3 m0 = parting(u0, g0, a), m1 = parting(u, eye, b), m2 = parting(u2, g2, c_);
+    float row = (j + .5) / count, side = j < count * .5 ? -1. : 1.;
+    vec4 q = texture(threads, vec2(u, row));
+    q.r = parted(lies(u, row), m1);
+    float Y = b.z + mix(-b.y, b.x, q.r) + side * eye + drawnUp(x, q.r) * (1. - m1.z);
+    float q0 = parted(lies(u0, row), m0), q2 = parted(lies(u2, row), m2);
+    float Y0 = a.z + mix(-a.y, a.x, q0) + side * g0 + drawnUp(x - e, q0) * (1. - m0.z), Y2 = c_.z + mix(-c_.y, c_.x, q2) + side * g2 + drawnUp(x + e, q2) * (1. - m2.z);
+    float slope = (Y2 - Y0) / (2. * e), face = .5 + .5 * slope / sqrt(.45 + slope * slope); // the light comes from the upper left
+    o = vec4(slope, clamp(q.g * .66 + face * .30 + .22 * (q.r - .5), 0., 1.), floor(Y), fract(Y));
+}
+)glsl";
+
+const char *const fragment = R"glsl(
+in vec2 uv;
+out vec4 o;
+uniform highp sampler2D runs; // what columnText worked out
+uniform float left;
+vec3 waterInk()
+{
+    vec4 d = inked(uv);
+    vec3 t = sqrt(d.rgb / max(d.a, .002) + 1e-6);
+    return t / max(max(t.r, t.g), max(t.b, .2));
+}
 void main()
 {
     vec2 p = vec2((uv.x * size.x - box.x) / s, (box.y + box.w - uv.y * size.y) / s);
     float y = p.y - H * .5, px = 1. / s, eye = lens(p.x);
-    const float e = 2.2; // the light follows the broad shape
-    vec3 a = shape(p.x - e), b = shape(p.x), c_ = shape(p.x + e);
-    float u = moment(p.x), u0 = moment(p.x - e), u2 = moment(p.x + e), g0 = lens(p.x - e), g2 = lens(p.x + e);
-    vec3 m0 = parting(u0, g0, a), m1 = parting(u, eye, b), m2 = parting(u2, g2, c_);
+    vec3 b = shape(p.x);
+    float u = moment(p.x);
     // The crease runs down the cloth in a bend.
     float high = clamp((y - b.z) / max(y > b.z ? b.x + eye : b.y + eye, 1.), -1.2, 1.2);
     float d = p.x - bend() - min(6., H * .06) * sin(high * 2.5), over = max(smoothstep(.7, -.7, d), smoothstep(.985, 1., now)); // over is over
@@ -105,14 +132,8 @@ void main()
     vec3 thread = vec3(0);
     if (y < b.x + b.z + eye + 3. && y > b.z - b.y - eye - 3.)
     for (float j = 0.; j < count; j++) {
-        float row = (j + .5) / count, side = j < half_ ? -1. : 1.;
-        vec4 q = texture(threads, vec2(u, row));
-        q.r = parted(lies(u, row), m1);
-        float Y = b.z + mix(-b.y, b.x, q.r) + side * eye + drawnUp(p.x, q.r) * (1. - m1.z);
-        float q0 = parted(lies(u0, row), m0), q2 = parted(lies(u2, row), m2);
-        float Y0 = a.z + mix(-a.y, a.x, q0) + side * g0 + drawnUp(p.x - e, q0) * (1. - m0.z), Y2 = c_.z + mix(-c_.y, c_.x, q2) + side * g2 + drawnUp(p.x + e, q2) * (1. - m2.z);
-        float slope = (Y2 - Y0) / (2. * e), face = .5 + .5 * slope / sqrt(.45 + slope * slope); // the light comes from the upper left
-        float l = clamp(q.g * .66 + face * .30 + .22 * (q.r - .5), 0., 1.);
+        vec4 run = texelFetch(runs, ivec2(int(gl_FragCoord.x) - int(left), int(j)), 0);
+        float slope = run.x, l = run.y, Y = run.z + run.w;
         if (j > 0. && y > lastY - .5 && y <= Y + .5) {
             body = j == half_ ? 1. - smoothstep(0., 2.5, eye) : 1.;
             bodyL = mix(lastL, l, clamp((y - lastY) / max(Y - lastY, .3), 0., 1.));
@@ -162,7 +183,9 @@ void main()
 
 std::string Strand::open()
 {
-    if (std::string wrong = program_.make(vertex, world::World::fragment(fragment)); !wrong.empty())
+    if (std::string wrong = program_.make(vertex, world::World::fragment(std::string(both) + fragment)); !wrong.empty())
+        return wrong;
+    if (std::string wrong = column_.make(world::World::vertex, world::World::fragment(std::string(both) + columnText)); !wrong.empty())
         return wrong;
     glGenVertexArrays(1, &points_);
     laid_ = -1;
@@ -175,6 +198,8 @@ void Strand::close()
     heard.save();
     glUseProgram(0);
     program_.drop();
+    column_.drop();
+    runs_.drop();
     for (GLuint *t : {&columns_, &threads_, &memory_}) {
         glDeleteTextures(1, t);
         *t = 0;
@@ -285,27 +310,20 @@ void Strand::advance(double dt, Crest &c, const State &s)
     hand_ = world::ease(float(c.hand()));
     spot_ = float(c.spot());
     zoom_ = world::ease(float(1 - c.finer()));
-    if (sinks_)
-        return;
-    lay(c);
-    sound_ = c.shape().sounds ? world::ease(float(c.grown())) : 0;
-    if (heard.fresh)
-        remember();
-    born_ = s.still ? 1 : std::min(1., born_ + dt / .7);
+    if (!sinks_) {
+        lay(c);
+        sound_ = c.shape().sounds ? world::ease(float(c.grown())) : 0;
+        if (heard.fresh)
+            remember();
+        born_ = s.still ? 1 : std::min(1., born_ + dt / .7);
+    }
+    if (shows())
+        run();
 }
 
-float Strand::loudAt(double u) const
+// What both drawings are told.
+void Strand::tell(world::Program &p)
 {
-    return loud_.empty() ? .4f : loud_[size_t(std::clamp(u, 0., 1.) * double(loud_.size() - 1))];
-}
-
-void Strand::paint(world::World &world)
-{
-    if (s_.deep > .99f || !columns_ || !threads_ || !memory_)
-        return;
-    world::Program &p = program_;
-    glBindVertexArray(points_);
-    world.share(p);
     const auto put = [&](int unit, const char *name, GLuint t) {
         glActiveTexture(GL_TEXTURE0 + GLenum(unit));
         glBindTexture(GL_TEXTURE_2D, t);
@@ -316,10 +334,49 @@ void Strand::paint(world::World &world)
     put(10, "memory", memory_);
     const world::Box &b = s_.box;
     glUniform4f(p["box"], b.x, b.y, b.w, b.h);
-    const std::pair<const char *, float> all[] = {{"s", s_.scale}, {"now", float(at_)}, {"born", float(born_)}, {"deep", s_.deep}, {"day", s_.day}, {"drawn", sound_}, {"zoom", zoom_}, {"count", float(threads)}, {"phase", phase_}};
+    const std::pair<const char *, float> all[] = {{"s", s_.scale}, {"now", float(at_)}, {"born", float(born_)}, {"deep", s_.deep}, {"day", s_.day}, {"drawn", sound_}, {"zoom", zoom_}, {"count", float(threads)}, {"phase", phase_}, {"left", left_}};
     for (const auto &[n, v] : all)
         glUniform1f(p[n], v);
     glUniform2f(p["hand"], spot_, hand_);
+}
+
+// Works out where the threads run now.
+void Strand::run()
+{
+    const world::Box &b = s_.box;
+    left_ = std::floor(b.x - 6 * s_.scale) - 1;
+    const int wide = std::max(1, int(std::ceil(b.w + 12 * s_.scale)) + 3);
+    if (!runs_.picture || runs_.w < wide || runs_.w > 2 * wide) {
+        runs_.drop();
+        runs_.make({GL_RGBA16F, GL_RGBA, GL_FLOAT}, wide, threads, {});
+    }
+    glDisable(GL_BLEND);
+    glBindVertexArray(points_);
+    glUseProgram(column_.id());
+    tell(column_);
+    glBindFramebuffer(GL_FRAMEBUFFER, runs_.into);
+    glViewport(0, 0, wide, threads);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0); // the caller's to set again, as after the river's
+    glBindVertexArray(0);
+}
+
+float Strand::loudAt(double u) const
+{
+    return loud_.empty() ? .4f : loud_[size_t(std::clamp(u, 0., 1.) * double(loud_.size() - 1))];
+}
+
+void Strand::paint(world::World &world)
+{
+    if (!shows() || !runs_.picture)
+        return;
+    world::Program &p = program_;
+    glBindVertexArray(points_);
+    world.share(p);
+    tell(p);
+    glActiveTexture(GL_TEXTURE11);
+    glBindTexture(GL_TEXTURE_2D, runs_.picture);
+    glUniform1i(p["runs"], 11);
     glUniform3fv(p["inkA"], 1, heardInk_.data());
     glUniform3fv(p["inkC"], 1, otherInk_.data());
     glUniform3fv(p["inkB"], 1, waitInk_.data());

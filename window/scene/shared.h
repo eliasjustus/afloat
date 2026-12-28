@@ -7,7 +7,7 @@
 #include <array>
 #include <cmath>
 
-enum class Act { None, Go, Up, Toggle, Back, Forth, Shuffle, Repeat, Like, Volume, Mute, Row, LikeRow, MoreRow, Out, Keep, PlayAll, ShuffleAll, Artist, Connect, Disconnect, SignIn, SignOut, Yes, CallOff, Paste, Pasted, Peek, Louder, File, Way, Return, TurnOn, TurnOff, Folder, Usual, Take, GoOn, Again, Leave, Keeps, Leaves, Lists, Wrong, Add, Unadd, Pick, ToSources, Origin, Type, Profile, AddAll, AddOne, NotNow, Ask, Bottle, Rejoin, Liked };
+enum class Act { None, Go, Up, Toggle, Back, Forth, Shuffle, Repeat, Like, Volume, Mute, Row, LikeRow, MoreRow, Out, Keep, PlayAll, ShuffleAll, Artist, Connect, Disconnect, SignIn, SignOut, Yes, CallOff, Paste, Pasted, Peek, Louder, File, Way, Return, TurnOn, TurnOff, Folder, Usual, Take, GoOn, Again, Leave, Keeps, Leaves, Lists, Wrong, Add, Unadd, Pick, ToSources, Origin, Type, Profile, AddAll, AddOne, NotNow, Ask, Bottle, Rejoin, Liked, Give, GiveAll, Change, Discard, Undo, Grip, Name, Fresh, Twice };
 // What one can press, and what a screen reader says of it.
 struct Spot {
     int64_t id = 0;
@@ -46,12 +46,12 @@ public:
     int64_t over_ = 0;    // what lies there
     std::array<float, 3> colour_{.86f, .89f, .95f}; // of the song that plays
     std::array<float, 3> ink_{.95f, .955f, .965f};  // of what is written
-    std::vector<Want> wants_;
+    Wants wants_;
     std::vector<Spot> spots_;
 
     bool here() const { return time_ - moved_ < 3.2 || place_ != Place::Home; } // somebody is
 
-    // Something to be drawn in this picture; what comes back can be changed until the next one is asked for.
+    // Something to be drawn in this picture; what comes back can be changed until the picture is drawn.
     Want &line(int64_t id, const QString &, Face, float x, float y, float room, float scale = 1, float deep = 0, float show = 1);
     Want &byline(int64_t id, const Player::Song &, Face, float x, float y, float room, float scale = 1, float deep = 0, float show = 1);
     Want &sign(int64_t id, signs::Sign, float x, float y, float size, float show = 1);

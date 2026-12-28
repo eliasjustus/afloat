@@ -44,7 +44,8 @@ private:
     struct Kept {
         int layer[2] = {-1, -1};
         long since[2] = {0, 0}, used = 0;
-        bool asked[2] = {false, false}, failed = false;
+        bool asked[2] = {};
+        long retry[2] = {}; // after a miss, wait a while before reading that size again
         std::shared_ptr<const world::Cover> cover;
         std::array<float, 3> colour{.86f, .89f, .95f};
     };

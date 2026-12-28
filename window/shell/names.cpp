@@ -34,7 +34,7 @@ struct Item : QAccessibleInterface, QAccessibleActionInterface {
     QString text(QAccessible::Text t) const override
     {
         const Scene::Spot *s = spot();
-        return s && t == QAccessible::Name ? s->name : QString();
+        return s && t == QAccessible::Name ? s->name : s && t == QAccessible::Value && s->act == Scene::Act::Name ? in->scene.typed() : QString();
     }
     void setText(QAccessible::Text, const QString &) override {}
     QRect rect() const override
@@ -45,7 +45,7 @@ struct Item : QAccessibleInterface, QAccessibleActionInterface {
     QAccessible::Role role() const override
     {
         const Scene::Spot *s = spot();
-        return s && s->act == Scene::Act::Row ? QAccessible::ListItem : QAccessible::Button;
+        return s && s->act == Scene::Act::Row ? QAccessible::ListItem : s && s->act == Scene::Act::Name ? QAccessible::EditableText : s && s->act == Scene::Act::None ? QAccessible::StaticText : QAccessible::Button;
     }
     QAccessible::State state() const override
     {
@@ -56,14 +56,19 @@ struct Item : QAccessibleInterface, QAccessibleActionInterface {
             return q;
         }
         q.focusable = true;
+        q.focused = hand && hand->id == id;
         if (s->act == Scene::Act::Row) {
             q.selectable = true;
-            q.selected = q.focused = hand && hand->id == id;
+            q.selected = q.focused;
         }
         return q;
     }
     void *interface_cast(QAccessible::InterfaceType t) override { return t == QAccessible::ActionInterface ? static_cast<QAccessibleActionInterface *>(this) : nullptr; }
-    QStringList actionNames() const override { return {pressAction()}; }
+    QStringList actionNames() const override
+    {
+        const Scene::Spot *s = spot();
+        return s && s->act == Scene::Act::None ? QStringList() : QStringList{pressAction()};
+    }
     QStringList keyBindingsForAction(const QString &) const override { return {}; }
     void doAction(const QString &what) override
     {
@@ -150,6 +155,16 @@ void giveNames()
         auto *w = qobject_cast<Window *>(o);
         return w ? new Root(w) : nullptr;
     });
+}
+
+void speaks(Window &w, const QString &what)
+{
+#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
+    if (QAccessible::isActive()) {
+        QAccessibleAnnouncementEvent e(&w, what);
+        QAccessible::updateAccessibility(&e);
+    }
+#endif
 }
 
 void focused(Window &w, int64_t id)

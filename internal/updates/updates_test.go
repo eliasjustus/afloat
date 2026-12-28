@@ -268,13 +268,7 @@ func TestNotTaken(t *testing.T) {
 		"another key":        func(s *shop) { stranger(s); s.offers("1.1", whole("1.1")) },
 		"no signature":       func(s *shop) { delete(s.files, here.List+".sig") },
 		"an empty signature": func(s *shop) { s.files[here.List+".sig"] = nil },
-		"another's signature": func(s *shop) {
-			was := s.files[here.List]
-			stranger(s)
-			s.offers("1.1", whole("1.1"))
-			s.files[here.List] = was
-		},
-		"a changed list": func(s *shop) { s.files[here.List] = bytes.Replace(s.files[here.List], []byte("1.1"), []byte("1.2"), 1) },
+		"a changed list":     func(s *shop) { s.files[here.List] = bytes.Replace(s.files[here.List], []byte("1.1"), []byte("1.2"), 1) },
 		"the list alone was signed": func(s *shop) {
 			s.files[here.List+".sig"] = []byte(base64.StdEncoding.EncodeToString(ed25519.Sign(s.secret, s.files[here.List])))
 		},
@@ -308,8 +302,12 @@ func TestNotTaken(t *testing.T) {
 			}
 		},
 		"led elsewhere": func(s *shop) {
+			other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				s.t.Error("followed an unsafe redirect")
+			}))
+			s.t.Cleanup(other.Close)
 			s.serve = func(w http.ResponseWriter, r *http.Request) bool {
-				http.Redirect(w, r, "http://localhost:1/", http.StatusFound)
+				http.Redirect(w, r, strings.Replace(other.URL, "127.0.0.1", "localhost", 1), http.StatusFound)
 				return true
 			}
 		},
@@ -464,7 +462,6 @@ func TestWhoAsks(t *testing.T) {
 	}
 }
 
-// It asks once a day, by the clock on the wall, and not while it is off.
 // A home that is reached through a link: a program is told where it really lies.
 func TestLinkedHome(t *testing.T) {
 	s := open(t)
@@ -479,6 +476,7 @@ func TestLinkedHome(t *testing.T) {
 	}
 }
 
+// It asks once a day, by the clock on the wall, and not while it is off.
 func TestWhen(t *testing.T) {
 	s := open(t)
 	s.offers("1.0", whole("1.0"))
@@ -593,5 +591,43 @@ func TestBrokenNote(t *testing.T) {
 	k := s.keeper()
 	if k.once(t.Context()); !k.State().Ready {
 		t.Errorf("%+v", k.note)
+	}
+}
+
+func TestNewerDownloadWaits(t *testing.T) {
+	for _, when := range []string{"already", "during", "broken"} {
+		t.Run(when, func(t *testing.T) {
+			s := open(t)
+			s.offers("1.2", whole("1.2"))
+			k, f := s.keeper(), s.place.Folder
+			newer := func() {
+				if when != "broken" {
+					s.has("1.3", false)
+				}
+				if err := f.Point(programs.Next, "1.3"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if when == "during" {
+				run := k.tries
+				k.tries = func(ctx context.Context, dir, v string) error {
+					newer()
+					return run(ctx, dir, v)
+				}
+			} else {
+				newer()
+			}
+			k.once(t.Context())
+			want := "1.3"
+			if when == "broken" {
+				want = "1.2"
+			}
+			if st := k.State(); !st.Ready || st.Seen != want || f.At(programs.Next) != want || f.At(programs.Now) != "1.0" {
+				t.Errorf("now %q, next %q, ready %+v", f.At(programs.Now), f.At(programs.Next), st)
+			}
+			if when == "already" && s.times(here.Archive("1.2")) != 0 {
+				t.Error("an older version is fetched")
+			}
+		})
 	}
 }

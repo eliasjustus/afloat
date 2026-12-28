@@ -2,6 +2,7 @@ package library
 
 import (
 	"cmp"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -10,10 +11,22 @@ import (
 // HistoryLimit is how many plays history keeps.
 const HistoryLimit = 2000
 
+// An older library can mark a place private without naming it again
+// in the list of private keys. Both forms block a public search result.
+type privacy uint8
+
+const (
+	unmarked privacy = iota
+	privatePlace
+	privateNotice
+)
+
 // Library is what the listener has, from every source. A song is the places
 // known to hold the same recording. Everything else names a song by the place
 // it came by, so joining and splitting songs changes no like and no list.
 type Library struct {
+	queueRestricted bool // a privacy restriction known only to the saved queue
+
 	places map[Key]Place
 	songs  map[Key][]Key    // the places of a song, for each of them; only where there are several
 	apart  map[[2]Key]bool  // split by hand, never joined again by itself
@@ -21,11 +34,13 @@ type Library struct {
 	names  map[string][]Key // names without a length, by their titles; nil if some came since
 	folded map[Key][]string // words to search in, made when first needed
 
-	own     Part // likes and lists kept here only
-	parts   []Part
-	history []Heard      // newest first
-	late    map[Key]bool // and since when the reading under way began: it can be older
-	private map[Key]bool // called so by SoundCloud, also songs that aren't known here: a search doesn't know better
+	own      Part     // likes and lists kept here only
+	steps    []change // of the listener's own lists, to be taken back, the last one last
+	fromFile int      // see LastFromFile
+	parts    []Part
+	history  []Heard         // newest first
+	late     map[Key]bool    // and since when the reading under way began: it can be older
+	private  map[Key]privacy // called so by SoundCloud, also songs that aren't known here: a search doesn't know better
 }
 
 // Part is one piece of the library: the listener's own, or a copy of what an
@@ -66,7 +81,7 @@ type Heard struct {
 // New returns an empty library.
 func New() *Library {
 	return &Library{places: map[Key]Place{}, songs: map[Key][]Key{}, apart: map[[2]Key]bool{},
-		near: map[int64][]Key{}, folded: map[Key][]string{}, private: map[Key]bool{}, late: map[Key]bool{}}
+		near: map[int64][]Key{}, folded: map[Key][]string{}, private: map[Key]privacy{}, late: map[Key]bool{}}
 }
 
 // Put takes in what a source says of places, from a search or a station say,
@@ -82,8 +97,8 @@ func (l *Library) Put(places ...Place) []Key {
 		if !ok {
 			continue
 		}
-		if p.Public = p.Public && !l.private[p.Key]; !p.Public && !p.Unsure && !p.Key.Source().silent() && p.Key.Source() != Name {
-			l.private[p.Key], l.late[p.Key] = true, true
+		if p.Public = p.Public && l.private[p.Key] == unmarked; !p.Public && !p.Unsure && !p.Key.Source().silent() && p.Key.Source() != Name {
+			l.private[p.Key], l.late[p.Key] = privateNotice, true
 		}
 		switch old, known := l.places[p.Key]; {
 		case known && p.Unread:
@@ -98,13 +113,41 @@ func (l *Library) Put(places ...Place) []Key {
 }
 
 func (l *Library) put(p Place) {
+	before := l.places[p.Key]
 	if l.store(p) {
-		l.settle(l.places[p.Key])
+		p = l.places[p.Key]
+		if p.Key.Source() == File && l.fits(before) && !l.fits(p) { // another song lies at that path now, or its names were put right
+			l.leave(p.Key)
+		}
+		l.settle(p)
 	}
+}
+
+// fits says that what a place is called makes it the song it is joined to.
+func (l *Library) fits(p Place) bool {
+	return slices.ContainsFunc(l.songs[p.Key], func(k Key) bool {
+		if k == p.Key {
+			return false
+		}
+		q := l.places[k]
+		if k.Source() == Name {
+			if _, ok := fits(q, p); ok {
+				return true
+			}
+			if q.Length == 0 && p.Artist == "" {
+				_, ok := fits(q, fileName(p))
+				return ok
+			}
+		}
+		return SameRecording(p, q)
+	})
 }
 
 // store keeps a place, and says whether it goes by another name now.
 func (l *Library) store(p Place) bool {
+	if p.Unsure && l.private[p.Key] != unmarked {
+		p.Unsure = false
+	}
 	old, known := l.places[p.Key]
 	if known {
 		p.Locked = old.Locked
@@ -145,10 +188,14 @@ func (l *Library) settle(p Place) {
 		defer l.meetNames(p)
 	}
 	var best Place
+	title := needed(p)
 	for s := seconds(p) - 3; s <= seconds(p)+3; s++ {
 		for _, k := range l.near[s] {
+			if from := k.Source(); from == p.Key.Source() && from != Name {
+				continue // as mayJoin has it, and most of a large profile
+			}
 			q := l.places[k]
-			if !l.mayJoin(p.Key, k) || !SameRecording(p, q) {
+			if !l.named(k, title) || !l.mayJoin(p.Key, k) || !SameRecording(p, q) {
 				continue
 			}
 			d, off := (q.Length - p.Length).Abs(), (best.Length - p.Length).Abs()
@@ -222,16 +269,97 @@ func (l *Library) Meet(a, b Key) bool {
 // Split makes a place a song of its own again. It stays one: names alone
 // don't join it to those places any more.
 func (l *Library) Split(k Key) {
-	rest := slices.DeleteFunc(l.Places(k), func(o Key) bool { return o == k })
+	for _, o := range l.leave(k) {
+		l.apart[pair(k, o)] = true
+	}
+}
+
+// leave takes a place out of its song, and says which it leaves there.
+func (l *Library) leave(k Key) []Key {
+	rest := l.Places(k)[1:]
 	delete(l.songs, k)
 	for _, o := range rest {
-		l.apart[pair(k, o)] = true
 		if len(rest) == 1 {
 			delete(l.songs, o)
 		} else {
 			l.songs[o] = rest
 		}
 	}
+	return rest
+}
+
+// Move has all that is kept of a file go on at another path: it was moved, or a
+// folder it lies in. It reports false if there is nothing to move, or something
+// is known there already.
+func (l *Library) Move(from, to Key) bool {
+	p, ok := l.places[from]
+	if !ok || l.Has(to) || from.Source() != File || to.Source() != File {
+		return false
+	}
+	song := l.Places(from)
+	for _, k := range song {
+		delete(l.songs, k)
+	}
+	delete(l.places, from)
+	delete(l.folded, from)
+	s := seconds(p)
+	l.near[s] = append(slices.DeleteFunc(l.near[s], func(k Key) bool { return k == from }), to)
+	p.Key, p.Address = to, string(to)
+	l.places[to] = p
+	if len(song) > 1 {
+		song[0] = to
+		slices.Sort(song)
+		for _, k := range song {
+			l.songs[k] = song
+		}
+	}
+	for two := range maps.Clone(l.apart) {
+		if two[0] == from || two[1] == from {
+			delete(l.apart, two)
+			other := two[0]
+			if other == from {
+				other = two[1]
+			}
+			l.apart[pair(to, other)] = true
+		}
+	}
+	moved := func(p Part) Part {
+		p.Likes, p.Lists = slices.Clone(p.Likes), slices.Clone(p.Lists)
+		for i := range p.Likes {
+			if p.Likes[i].Key == from {
+				p.Likes[i].Key = to
+			}
+		}
+		for i, li := range p.Lists {
+			if slices.Contains(li.Songs, from) {
+				p.Lists[i].Songs = replaced(li.Songs, from, to)
+			}
+		}
+		return p
+	}
+	l.own = moved(l.own)
+	l.movedSteps(from, to)
+	l.parts = slices.Clone(l.parts)
+	for i := range l.parts {
+		l.parts[i] = moved(l.parts[i])
+	}
+	l.history = slices.Clone(l.history)
+	for i := range l.history {
+		if l.history[i].Key == from {
+			l.history[i].Key = to
+		}
+	}
+	return true
+}
+
+func replaced(keys []Key, from, to Key) []Key {
+	keys = slices.Clone(keys)
+	for i, k := range keys {
+		if k == from {
+			keys[i] = to
+		}
+	}
+	return keys
 }
 
 // Has reports whether a place is known.
@@ -310,6 +438,14 @@ func (l *Library) SetLocked(k Key, at time.Time) {
 	}
 }
 
+// SetPreview notes whether only an excerpt plays at a place now.
+func (l *Library) SetPreview(k Key, only bool) {
+	if p, ok := l.places[k]; ok {
+		p.Preview = only
+		l.places[k] = p
+	}
+}
+
 // Unlock forgets what was found locked before then: it is tried once more,
 // so that a song that is offered again comes back by itself.
 func (l *Library) Unlock(before time.Time) {
@@ -324,7 +460,8 @@ func (l *Library) Unlock(before time.Time) {
 // Name is what may be said of a song outside this computer, to look up its
 // lyrics or another place: the title, artist and length at one of its public
 // places. ok is false for a song that has none, and for one that any source
-// doesn't call public, wherever else its names stand. A file says nothing of it,
+// doesn't call public, wherever else its names stand. An excerpt may only be
+// known by its own length, a minute at most: then it says nothing. A file says nothing of it,
 // and neither does the listener's own server.
 func (l *Library) Name(k Key) (p Place, ok bool) {
 	places := l.Places(k)
@@ -332,7 +469,7 @@ func (l *Library) Name(k Key) (p Place, ok bool) {
 		return Place{}, false
 	}
 	for _, o := range places {
-		if p := l.places[o]; p.Public && !p.Preview && p.Title != "" {
+		if p := l.places[o]; p.Public && !(p.Preview && p.Length <= time.Minute) && p.Title != "" {
 			return p, true
 		}
 	}
@@ -358,14 +495,26 @@ func (l *Library) Unsure(k Key) (p Place, ok bool) {
 // source says so. It reports whether that is new of one of them.
 func (l *Library) Hide(keys []Key) (news bool) {
 	for _, k := range keys {
-		news = news || !l.private[k]
-		l.private[k], l.late[k] = true, true
+		news = news || l.private[k] != privateNotice
+		l.private[k], l.late[k] = privateNotice, true
 		if p, ok := l.places[k]; ok && (p.Public || p.Unsure) {
 			p.Public, p.Unsure, news = false, false, true
 			l.places[k] = p
 		}
 	}
 	return news
+}
+
+// Doubt has nothing named by a public place until its source says once more
+// that it is public. It reports whether it was.
+func (l *Library) Doubt(k Key) bool {
+	p := l.places[k]
+	if !p.Public {
+		return false
+	}
+	p.Public, p.Unsure = false, true
+	l.places[k] = p
+	return true
 }
 
 // Answered takes in what a source said when it was asked about the place k
@@ -388,7 +537,7 @@ func (l *Library) MirrorSoFar(from Source, account int64, parts []Part, places [
 	places = slices.Clone(places)
 	for i, p := range places {
 		if old, known := l.places[p.Key]; p.Public && !old.Public {
-			places[i].Public, places[i].Unsure = false, !l.private[p.Key] && (!known || old.Unsure)
+			places[i].Public, places[i].Unsure = false, l.private[p.Key] == unmarked && (!known || old.Unsure)
 		}
 	}
 	l.Mirror(from, account, parts, places)
@@ -415,14 +564,11 @@ func (l *Library) Mirror(from Source, account int64, parts []Part, places []Plac
 		}
 		said[p.Key] = p
 	}
-	order := make([]Key, 0, len(said))
-	for k := range said {
-		order = append(order, k)
-	}
-	slices.Sort(order)
-	for _, k := range order {
+	for _, k := range slices.Sorted(maps.Keys(said)) {
 		if said[k].Public {
 			delete(l.private, k)
+		} else if from == SoundCloud && !said[k].Unsure {
+			l.private[k] = privateNotice
 		}
 		l.put(said[k])
 	}
@@ -525,6 +671,25 @@ func (l *Library) Liked(k Key) (here bool, at []Source) {
 	return in(l.own.Likes), at
 }
 
+// Hearts are all places of all liked songs, here or in an account: for whoever
+// asks about many at once, as Liked looks through every like for each.
+func (l *Library) Hearts() map[Key]bool {
+	out := make(map[Key]bool, len(l.own.Likes))
+	mark := func(likes []Like) {
+		for _, k := range likes {
+			out[k.Key] = true
+			for _, o := range l.songs[k.Key] {
+				out[o] = true
+			}
+		}
+	}
+	mark(l.own.Likes)
+	for _, p := range l.parts {
+		mark(p.Likes)
+	}
+	return out
+}
+
 // SetLiked likes the song at k here, or takes that back. A like held by an
 // account is that account's and stays.
 func (l *Library) SetLiked(k Key, liked bool, at time.Time) {
@@ -568,6 +733,7 @@ func (l *Library) KeepList(li List) {
 	if li = l.knownList(li); li.ID == "" {
 		return
 	}
+	l.numbered(li.ID)
 	lists := slices.Clone(l.own.Lists)
 	if i := slices.IndexFunc(lists, func(o List) bool { return o.ID == li.ID }); i >= 0 {
 		lists[i] = li
@@ -662,14 +828,31 @@ func (l *Library) Find(text string) []Key {
 }
 
 func (l *Library) says(k Key, want []string) bool {
+	have := l.words(k)
+	for _, w := range want {
+		if !slices.ContainsFunc(have, func(h string) bool { return strings.HasPrefix(h, w) }) {
+			return false
+		}
+	}
+	return true
+}
+
+// words are those of a place's title and artist.
+func (l *Library) words(k Key) []string {
 	have, ok := l.folded[k]
 	if !ok {
 		p := l.places[k]
 		have = append(words(p.Title), words(p.Artist)...)
 		l.folded[k] = have
 	}
-	for _, w := range want {
-		if !slices.ContainsFunc(have, func(h string) bool { return strings.HasPrefix(h, w) }) {
+	return have
+}
+
+// named says that all those words are in what a place is called.
+func (l *Library) named(k Key, title []string) bool {
+	have := l.words(k)
+	for _, w := range title {
+		if !slices.Contains(have, w) {
 			return false
 		}
 	}
@@ -745,18 +928,53 @@ func Listened(listened, length time.Duration) bool {
 	return listened >= need
 }
 
-// Adopt takes in places as they were saved beside the queue, where the
-// library doesn't know them. It reports whether every key is known then.
+// QueueRestricted reports whether the library needs saving before the
+// restored queue can safely be replaced.
+func (l *Library) QueueRestricted() bool { return l.queueRestricted }
+
+// Adopt adds the missing places saved beside the queue only if they
+// account for every required key. A rejected queue leaves no new joins.
 func (l *Library) Adopt(places []Place, keys []Key) bool {
-	for _, p := range places {
-		if checked, ok := p.checked(); ok && !l.Has(p.Key) {
-			if l.private[p.Key] {
-				checked.Public, checked.Unsure = false, false
-			}
-			l.put(checked)
+	missing := make(map[Key]bool)
+	for _, k := range keys {
+		if !l.Has(k) {
+			missing[k] = true
 		}
 	}
-	return !slices.ContainsFunc(keys, func(k Key) bool { return !l.Has(k) })
+	var valid []Place
+	for _, p := range places {
+		if checked, ok := p.checked(); ok {
+			delete(missing, p.Key)
+			valid = append(valid, checked)
+		}
+	}
+	if len(missing) != 0 {
+		return false
+	}
+	for _, p := range valid {
+		if l.Has(p.Key) {
+			continue
+		}
+		if l.private[p.Key] != unmarked {
+			p.Public, p.Unsure = false, false
+		} else if p.Key.Source() == SoundCloud && p.Public {
+			p.Public, p.Unsure = false, true
+		}
+		l.put(p)
+	}
+	// A private notice for a known song counts even if the address in
+	// this copy is damaged. Only a full account reading can reverse it.
+	for _, p := range places {
+		if p.Key.Source() != SoundCloud || p.Public || !l.Has(p.Key) {
+			continue
+		}
+		if p.Unsure {
+			l.queueRestricted = l.Doubt(p.Key) || l.queueRestricted
+		} else {
+			l.queueRestricted = l.Hide([]Key{p.Key}) || l.queueRestricted
+		}
+	}
+	return true
 }
 
 // used are the places that something points at, and those of the same songs.
@@ -769,6 +987,11 @@ func (l *Library) used(queued []Key) (used map[Key]bool, apart [][2]Key) {
 			for _, o := range l.Places(k) {
 				used[o] = true
 			}
+		}
+	}
+	for _, g := range l.gone() {
+		for _, k := range g.List.Songs {
+			use(k)
 		}
 	}
 	for _, p := range append([]Part{l.own}, l.parts...) {

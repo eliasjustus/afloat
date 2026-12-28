@@ -18,8 +18,19 @@ flat out vec2 px;
 void main()
 {
     vec2 q = vec2(gl_VertexID & 1, gl_VertexID >> 1);
+    float top = 0., foot = 1.;
+    if (what.w < .5) { // only as high as its ink, and as far beyond as water, waves and blur can carry that: see the word below
+        float level = ceil(max(0., log2(112. / box.w) - .35) + log2(1. + 7.5 * pow(how.x, 1.5) * how.z));
+        float far = level > 4. ? 1. : (6. * (.08 + 1.5 * how.x) + 4.5) / box.w + 1.5 * exp2(level) / 112.; // the smallest size has lines of its own
+        top = max(0., what.y - far);
+        foot = min(1., tint.w + far);
+    }
     float grow = what.w > .5 ? .5 * how.x * box.w : 0.; // a sunk picture loses its edge beyond itself
-    vec2 p = box.xy - grow + q * (box.zw + 2. * grow);
+    vec2 p = box.xy - grow + vec2(q.x, mix(top, foot, q.y)) * (box.zw + 2. * grow);
+    // A glimpse of the next cover. Leave the water under the playing
+    // picture clear even when it sinks, and shade only the narrow edge.
+    if (what.w > .5 && what.y > 0. && q.x == 0.)
+        p.x = box.x + max(0., what.y * box.z - 1.);
     uv = p / size;
     at = (p - box.xy) / box.zw;
     kind = what;
@@ -32,7 +43,7 @@ void main()
 
 const char *const fragment = R"glsl(
 in vec2 uv, at;
-flat in vec4 kind;  // how much of its layer it takes, where another one lies over it, the layer, 0 words 1 small picture 2 large 3 none
+flat in vec4 kind;  // how much of its layer it takes, where another one lies over it (of a word: where its ink begins, and in ink_.a where it ends), the layer, 0 words 1 small picture 2 large 3 none
 flat in vec4 state; // how deep, how much is seen, how large a pixel is, how far a hand lifts it
 flat in vec4 ink_;
 flat in vec2 px;
@@ -42,10 +53,10 @@ uniform sampler2DArray inks, smalls, larges;
 void main()
 {
     float deep = state.x;
-    Look l = look(uv);
-    vec2 swell = waked(uv);
+    Look l = lookHere(uv);
+    vec2 swell = wakedHere(uv);
     swell /= 1. + length(swell) * 1.4;
-    vec4 d = texture(colour, since(uv));
+    vec4 d = inkHere(uv);
     vec3 t = sqrt(d.rgb / max(d.a, .002) + 1e-6);
     t /= max(max(t.r, t.g), max(t.b, .2));
     float over = clamp((l.light - l.soft) * 4., -1., 1.); // a fold that lies over it
@@ -120,6 +131,8 @@ void Things::close()
     glUseProgram(0);
     glBindVertexArray(0);
     program_.drop();
+    told_.drop();
+    toldFails_ = false;
     glDeleteBuffers(1, &buffer_);
     glDeleteVertexArrays(1, &points_);
     buffer_ = points_ = 0;
@@ -128,7 +141,7 @@ void Things::close()
     all_.clear();
 }
 
-void Things::advance(double seconds, const std::vector<Want> &wants, const world::River &river, float near, float unit)
+void Things::advance(double seconds, const Wants &wants, const world::River &river, float near, float unit)
 {
     const float dt = float(seconds);
     near_ = near;
@@ -235,16 +248,8 @@ bool Things::moves() const
 {
     return std::any_of(all_.begin(), all_.end(), [&](const auto &i) {
         const Thing &t = i.second;
-        return t.wanted && t.V > .2f && std::hypot(t.vx, t.vy, t.vs) > 30 * near_;
+        return t.wanted && !t.drifts && t.V > .2f && std::hypot(t.vx, t.vy, t.vs) > 30 * near_;
     });
-}
-
-void Things::shift(float dx, float dy)
-{
-    for (auto &[id, t] : all_) {
-        t.X += dx;
-        t.Y += dy;
-    }
 }
 
 void Things::settle()
@@ -268,12 +273,14 @@ void Things::paint(world::World &world, int from, int to)
     rows_.clear();
     for (const Thing *t : order) {
         const float wide = t->S * t->aspect;
-        float part = 1, layer = 0, kind = 0, seen = t->V;
+        float part = 1, layer = 0, kind = 0, seen = t->V, shade = t->shade, last = t->B;
         if (t->kind == Want::Word) {
             if (t->ink.layer < 0)
                 continue;
             part = t->ink.w / Inks::width;
             layer = float(t->ink.layer);
+            shade = t->ink.top;
+            last = t->ink.foot;
         } else {
             const bool sharp = t->edge > 0 && t->S > t->edge;
             const Pictures::Lies large = sharp ? pictures.find(t->path, true) : Pictures::Lies{}, small = large.layer < 0 ? pictures.find(t->path, false) : Pictures::Lies{};
@@ -290,19 +297,22 @@ void Things::paint(world::World &world, int from, int to)
             } else
                 continue;
         }
-        rows_.insert(rows_.end(), {t->X, t->Y - t->S / 2, wide, t->S, part, t->shade, layer, kind, t->D, seen, unit_, t->L, t->r, t->g, t->b, t->B});
+        rows_.insert(rows_.end(), {t->X, t->Y - t->S / 2, wide, t->S, part, shade, layer, kind, t->D, seen, unit_, t->L, t->r, t->g, t->b, last});
     }
     if (rows_.empty())
         return;
     glBindVertexArray(points_);
     glBindBuffer(GL_ARRAY_BUFFER, buffer_);
     glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(rows_.size() * sizeof(float)), rows_.data(), GL_STREAM_DRAW);
-    world.share(program_);
+    // Where the water is painted coarsely it has told what it is like: each pixel looks there and works nothing out again.
+    const bool told = world.tells() && !toldFails_ && (told_.id() || !(toldFails_ = !told_.make(vertex, world::World::fragment(fragment, true)).empty()));
+    world::Program &program = told ? told_ : program_;
+    told ? world.shareTold(program) : world.share(program);
     int unit = 8;
     for (const auto &[name, texture] : {std::pair{"inks", inks.texture()}, {"smalls", pictures.texture(false)}, {"larges", pictures.texture(true)}}) {
         glActiveTexture(GLenum(GL_TEXTURE0 + unit));
         glBindTexture(GL_TEXTURE_2D_ARRAY, texture);
-        glUniform1i(program_[name], unit++);
+        glUniform1i(program[name], unit++);
     }
     glEnable(GL_BLEND);
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);

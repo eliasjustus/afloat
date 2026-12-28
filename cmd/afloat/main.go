@@ -17,6 +17,7 @@ import (
 	"time"
 	"unicode"
 
+	"afloat/internal/alive"
 	"afloat/internal/childproc"
 	"afloat/internal/version"
 	"afloat/player"
@@ -39,6 +40,7 @@ type answer struct {
 const isRunning = 3
 
 func main() {
+	alive.Always()
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, plain(err.Error()))
 		if err == errRunning {

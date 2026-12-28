@@ -182,12 +182,18 @@ func TestProgramThatEndsAtOnce(t *testing.T) {
 		loaded := make(chan error, 1)
 		go func() { _, err := p.Load(t.Context()); loaded <- err }()
 		var r *run
-		for r == nil {
+		for until := time.Now().Add(p.Wait + margin); r == nil; {
 			p.mu.Lock()
 			if r = p.last; r != nil {
 				time.Sleep(8 * time.Millisecond)
 			}
 			p.mu.Unlock()
+			if r == nil {
+				if time.Now().After(until) {
+					t.Fatal("no run started")
+				}
+				time.Sleep(time.Millisecond)
+			}
 		}
 		if err := <-loaded; err != nil {
 			t.Fatal(err)

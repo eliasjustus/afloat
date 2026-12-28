@@ -17,7 +17,9 @@ double run(World &w, double from, double seconds, bool playing = true)
     const int n = int(std::lround(seconds * 30));
     for (int k = 0; k < n; ++k) {
         const double t = from + k / 30., beat = std::fmod(t, .5);
-        w.hear({float(std::exp(-beat / .19)), .6f, std::abs(t - 5) < 1 / 60.});
+        if (beat < 1 / 30. - 1e-6)
+            w.strike(0, .8f);
+        w.hear({.6f, std::abs(t - 5) < 1 / 60.});
         w.advance(1 / 30., playing);
     }
     return from + n / 30.;
@@ -214,6 +216,16 @@ void rests()
     t = run(r, t, 25, false);
     const double pool = moves(t, false);
     check(r.pace().pool() > .9 && pool < flowing * .4, "a pause doesn't calm it: " + std::to_string(pool) + " after " + std::to_string(flowing));
+    { // a paused cover can be seen through: what lies under it is smooth
+        const Picture p = picture(r, 640, 400);
+        double under = 0;
+        for (int y = 144; y < 256; ++y)
+            for (int x = 264; x < 376; ++x)
+                under += std::abs(p.at(x, y, 1) - p.at(x, y - 1, 1)) + std::abs(p.at(x, y, 1) - p.at(x - 1, y, 1));
+        under /= 112 * 112;
+        std::printf("  folds under a paused cover %.2f\n", under);
+        check(under < .9, "stripes show through a paused cover");
+    }
     r.hide(true);
     t = run(r, t, 10);
     check(picture(r, 640, 400).edges() > .1, "without a cover there is no river");
@@ -226,9 +238,9 @@ void weeks()
     double wanders[2];
     for (int i : {0, 1}) {
         const double age = i * 60. * 86400;
-        Pace pace(age);
+        Pace pace;
         River r(age);
-        r.resize(960, 600, 1);
+        r.resize(960, 600);
         r.source(middle(960, 600, 240));
         const auto go = [&](double seconds) {
             for (int k = 0; k < seconds * 20; ++k) {
@@ -287,7 +299,11 @@ void coarse()
         t = run(r, t, 2);
         const Picture p = picture(r, 960, 600);
         light = p.light();
-        edges = p.edges();
+        edges = p.edges() / 4;
+        for (int k = 0; k < 3; ++k) { // one moment has more folds than another
+            t = run(r, t, 2);
+            edges += picture(r, 960, 600).edges() / 4;
+        }
         // A wave of a hand goes as far, and is seen as well.
         r.answers(1, 0);
         const auto still = [&](float press) {
@@ -330,10 +346,14 @@ void coarse()
     World r;
     if (!ready(r, 960, 600, middle(960, 600, 240), sunset()))
         return;
-    run(r, 0, 6);
+    run(r, 0, 6 + 1 / 30.); // just before a stirring, whose own change is seen by then
+    const Picture before = picture(r, 960, 600);
     r.detail(half);
     r.detail({});
-    check(apart(picture(r, 960, 600), fine) < 3, "a while of being drawn coarsely changes the river");
+    const double off = apart(picture(r, 960, 600), before);
+    run(r, 6, .2);
+    const double goes = apart(picture(r, 960, 600), before); // what a fifth of a second changes
+    check(off < .5 * goes, "a while of being drawn coarsely changes the river by " + std::to_string(off) + ", its way by " + std::to_string(goes));
     // A view that isn't the whole picture, and the framebuffer it was given.
     r.detail(half);
     const Picture p = picture(960, 600, [&] {
@@ -348,6 +368,440 @@ void coarse()
     check(p.at(700, 300, 0) == 255 && p.at(700, 300, 1) == 0 && p.at(200, 300, 1) > 0, "it is painted outside of its view");
     r.resize(500, 400);
     check(picture(r, 500, 400).edges() > .1, "another size leaves nothing of a coarse river");
+    r.close();
+}
+
+// The cover stands in the river: the water parts before it, runs faster past it, and is slack behind it. It goes its way:
+// it doesn't roll up beside the cover, and hardly behind it.
+void stands()
+{
+    const Box at{90, 120, 520, 520};
+    const auto go = [](River &r, Pace &p, double seconds) {
+        for (int k = 0; k < seconds * 20; ++k) {
+            p.advance(.05, {}, true);
+            r.advance(.05f, p);
+        }
+    };
+    const auto mean = [](const River &r, const std::vector<float> &v, Box b) {
+        double s = 0;
+        int n = 0;
+        for (int j = int(b.y / r.cell) + 1; j * r.cell < b.y + b.h; ++j)
+            for (int i = int(b.x / r.cell) + 1; i * r.cell < b.x + b.w; ++i, ++n)
+                s += v[size_t(j * r.columns + i)];
+        return s / std::max(1, n);
+    };
+    Pace pace;
+    River r;
+    r.source(at);
+    r.resize(1280, 760);
+    double before = 0, up = 0, down = 0, past = 0, behind = 0, comes = 0;
+    double back[3] = {}, all[3] = {}; // above it, below it, behind it: how much water runs back
+    go(r, pace, 5);
+    for (int k = 0; k < 60; ++k) {
+        go(r, pace, 1);
+        comes += r.comes() / 60;
+        before += mean(r, r.vx, {at.x - 50, at.y + 100, 50, 320}) / 60;
+        up += mean(r, r.vy, {at.x - 60, at.y, 60, 200}) / 60;
+        down += mean(r, r.vy, {at.x - 60, at.y + 320, 60, 200}) / 60;
+        double most = 0; // across all of the river, beside the cover's middle
+        for (int j = 0; j < r.allRows; ++j)
+            most = std::max(most, double(r.all[(size_t(j) * r.allColumns + size_t((at.x + 260 + 640) / r.cell)) * 4 + 2]));
+        past += most / 60;
+        behind += mean(r, r.vx, {at.x + 540, at.y + 60, 300, 400}) / 60;
+        for (int j = 0; j < r.rows; ++j)
+            for (int i = 0; i < r.columns; ++i) {
+                const float x = float(i) * r.cell, y = float(j) * r.cell;
+                const int where = x > at.x && x < at.x + at.w + 70 ? y < at.y ? 0 : y > at.y + at.h ? 1 : 3 : x > at.x + at.w ? 2 : 3;
+                if (where < 3) {
+                    ++all[where];
+                    back[where] += r.vx[size_t(j * r.columns + i)] < 0;
+                }
+            }
+    }
+    std::printf("  the river comes at %.2f: before the cover %.2f, up %.2f and down %.2f, past it %.2f, behind it %.2f; back run %.1f %% above, %.1f %% below, %.1f %% behind\n", comes, before, -up, down, past, behind, 100 * back[0] / all[0], 100 * back[1] / all[1], 100 * back[2] / all[2]);
+    check(before < .4 * comes, "it runs into the cover");
+    check(-up > .1 * comes && down > .1 * comes, "it doesn't part before the cover");
+    check(past > 1.4 * comes, "it isn't pressed past the cover");
+    check(behind < .5 * comes, "behind the cover it isn't slack");
+    check(behind > .05 * comes, "behind the cover it stands still, and what is there would stay");
+    check(back[0] < .02 * all[0] && back[1] < .02 * all[1], "it rolls up beside the cover");
+    check(back[2] < .15 * all[2], "it rolls up behind the cover");
+    // It goes round all of the cover, its corners too: what crosses the drawn edges, by the speed of the river over one of them.
+    double corners = 0, between = 0;
+    for (int k = 0; k < 10; ++k) {
+        go(r, pace, 1);
+        const auto through = [&](const std::vector<float> &v, float x, float y) { return std::abs(v[size_t(std::lround(y / r.cell)) * size_t(r.columns) + size_t(std::lround(x / r.cell))]) / r.comes() / 1000; };
+        for (int i = 0; i < 100; ++i) {
+            const float a = (float(i) + .5f) / 100 * at.w;
+            (i < 20 || i >= 80 ? corners : between) += through(r.vy, at.x + a, at.y) + through(r.vy, at.x + a, at.y + at.h) + through(r.vx, at.x, at.y + a) + through(r.vx, at.x + at.w, at.y + a);
+        }
+    }
+    std::printf("  through the cover's edges goes %.2f at the corners, %.2f between\n", corners, between);
+    check(corners < .4 && between < .15, "it runs through the cover");
+
+    // Another song: it comes quicker for a moment, and then quietly. What slows there must not roll up behind the cover.
+    const auto rolls = [&](float lively) {
+        double most = 0;
+        for (int k = 0; k < 160; ++k) {
+            pace.advance(.05, {lively}, true);
+            r.advance(.05f, pace);
+            int turns = 0, places = 0;
+            for (int y = 1; y < r.rows - 1; ++y)
+                for (int x = int((at.x + at.w) / r.cell) + 2; x < r.columns - 1; ++x, ++places)
+                    turns += r.vx[size_t(y * r.columns + x)] < -.01f;
+            most = std::max(most, 100. * turns / places);
+        }
+        return most;
+    };
+    pace.pour();
+    const double most = rolls(.05f);
+    std::printf("  after another song has come up to %.1f %% of the water beside the cover runs back\n", most);
+    check(most < 1, "the river rolls up behind the cover when a song has changed");
+    r.source(at, false); // the first cover, or one that was hidden, comes up in a river without one
+    go(r, pace, 10);
+    r.source(at);
+    const double comes_up = rolls(.45f);
+    std::printf("  after a cover has come up, up to %.1f %%\n", comes_up);
+    check(comes_up < .5, "the river rolls up behind a cover that comes up");
+
+    go(r, pace, 20);
+    // A small cover beside a list stands in the same river.
+    const float speed = r.comes(), wide = r.cover();
+    r.source({40, 670, 60, 60});
+    go(r, pace, 25);
+    check(r.cover() == wide && std::abs(r.comes() - speed) < .3 * speed, "a small cover makes another river");
+    check(mean(r, r.vx, {700, 200, 400, 400}) > .6 * r.comes(), "the slack water stays where no cover is");
+    double winds = 0;
+    for (int k = 0; k < 20; ++k) {
+        go(r, pace, 1);
+        for (float v : r.vy)
+            winds += std::abs(v) / r.comes() / double(r.vy.size()) / 20;
+    }
+    std::printf("  beside a list it winds by %.2f\n", winds);
+    check(winds > .05, "where no big cover stirs the river it runs as if combed");
+}
+
+// Where title and buttons stand the water is calmer than around, and it stays so.
+void shelters()
+{
+    World r;
+    if (!ready(r, 1280, 760, {90, 120, 520, 520}, sunset()))
+        return;
+    const auto folds = [](const Picture &p, int x0, int y0, int x1, int y1) {
+        double s = 0;
+        for (int y = y0; y < y1; ++y)
+            for (int x = x0; x < x1; ++x)
+                s += std::abs(p.at(x, y, 1) - p.at(x - 1, y, 1)) + std::abs(p.at(x, y, 1) - p.at(x, y - 1, 1));
+        return s / ((x1 - x0) * (y1 - y0));
+    };
+    double t = run(r, 0, 10), title[3] = {}, around[3] = {}, light[3] = {}, strip = 0;
+    for (int part : {0, 1, 2}) {
+        for (int k = 0; k < 8; ++k) {
+            t = run(r, t, 2.3);
+            const Picture p = picture(r, 1280, 760);
+            title[part] += folds(p, 690, 200, 1080, 520) / 8;
+            around[part] += (folds(p, 100, 5, 1275, 110) + folds(p, 100, 650, 1275, 755)) / 16;
+            light[part] += p.light() / 8;
+            strip += folds(p, 632, 140, 690, 620) / 8;
+        }
+        if (part < 2)
+            t = run(r, t, 60);
+    }
+    std::printf("  folds at the title %.2f %.2f %.2f, around %.2f %.2f %.2f, light %.1f %.1f %.1f, right behind the cover %.2f\n", title[0], title[1], title[2], around[0], around[1], around[2], light[0], light[1], light[2], strip / 3);
+    check(title[0] + title[1] + title[2] < .8 * (around[0] + around[1] + around[2]), "the water at the title is as restless as around it");
+    check(strip < .7 * (around[0] + around[1] + around[2]), "right behind the cover it lies in ribs");
+    check(light[2] > .75 * light[0] && light[2] < 1.33 * light[0], "it runs dry, or full");
+    r.close();
+}
+
+// A stroke of the music plucks a strand of the river: that is seen at once, and after a while nothing is left of it. The
+// river itself runs on as if nothing had been.
+void plucks()
+{
+    World a, b;
+    for (World *r : {&a, &b}) {
+        if (!ready(*r, 1280, 760, {90, 120, 520, 520}, sunset()))
+            return;
+        run(*r, 0, 6);
+    }
+    const auto differs = [&] { return apart(picture(a, 1280, 760), picture(b, 1280, 760)); };
+    check(differs() == 0, "the same river twice is another one");
+    double seen[3] = {};
+    for (int k = 0; k < 3; ++k) { // the bass, what lies above it, and a beat that comes back
+        Music m;
+        if (k < 2)
+            a.strike(0, k ? -.8f : .8f);
+        m.drop = k == 2;
+        a.hear(m);
+        b.hear({});
+        for (int i = 0; i < 60 * 5; ++i) {
+            a.advance(1 / 60., true);
+            b.advance(1 / 60., true);
+            if (i == 5)
+                seen[k] = differs();
+        }
+        check(differs() == 0, "something of a stroke stays");
+    }
+    std::printf("  a tenth of a second after a stroke of the bass the picture is another by %.3f, a fine one %.3f, several %.3f\n", seen[0], seen[1], seen[2]);
+    check(seen[0] > .05 && seen[1] > .01 && seen[2] > seen[1], "nothing is seen of a stroke");
+    check(a.river().vx == b.river().vx && a.river().vy == b.river().vy, "a stroke pushes the river");
+
+    // It is told ahead, shows when it is heard and not before, and is brightest at once: a stroke, not a swelling.
+    a.strike(.1, 1);
+    double lit[40] = {};
+    for (double &l : lit) {
+        for (World *r : {&a, &b})
+            r->advance(1 / 60., true);
+        l = differs();
+    }
+    const auto most = std::max_element(std::begin(lit), std::end(lit));
+    std::printf("  told .1 s ahead it is brightest at %.0f ms, %.0f %% of that a quarter of a second later\n", 1000 * double(most - lit + 1) / 60, 100 * most[15] / *most);
+    check(lit[5] == 0 && most - lit >= 6 && most - lit <= 8 && most[15] < .65 * *most, "a string doesn't sound with its stroke");
+    a.close();
+    b.close();
+
+    // Where the folds run across a string it doesn't lie over them as a stroke of its own: they catch its light. And each
+    // kind of stroke goes now above the cover, now below it, also where they take turns.
+    const int w = 1902, h = 500;
+    for (World *r : {&a, &b}) {
+        if (!ready(*r, w, h, {320, 78, 345, 345}, sunset()))
+            return;
+        run(*r, 0, 25);
+        r->hear({.45f});
+    }
+    double on[2] = {}, sides[2][2] = {}; // on the darker and the lighter half of the water; of each kind above and below
+    for (int k = 0; k < 8; ++k) {
+        a.strike(0, k & 1 ? -1 : 1);
+        for (int i = 0; i < 60 * 4; ++i) {
+            for (World *r : {&a, &b})
+                r->advance(1 / 60., true);
+            if (i != 6)
+                continue;
+            const Picture lit = picture(a, w, h), dark = picture(b, w, h);
+            const auto light = [&](const Picture &p, int x, int y) { return p.at(x, y, 0) + p.at(x, y, 1) + p.at(x, y, 2); };
+            std::vector<int> all;
+            for (int y = 0; y < h; y += 3)
+                for (int x = 0; x < 300; x += 3)
+                    all.push_back(light(dark, x, y));
+            std::nth_element(all.begin(), all.begin() + long(all.size() / 2), all.end());
+            const int middle = all[all.size() / 2];
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < w; ++x) {
+                    const double more = std::max(0, light(lit, x, y) - light(dark, x, y));
+                    if (x < 300)
+                        on[light(dark, x, y) > middle] += more;
+                    sides[k & 1][y > h / 2] += more;
+                }
+        }
+    }
+    std::printf("  a string's light on the folds is %.1f times that between them; the bass above and below %.0f to %.0f, the others %.0f to %.0f\n", on[1] / on[0], sides[0][0] / 1e4, sides[0][1] / 1e4, sides[1][0] / 1e4, sides[1][1] / 1e4);
+    check(on[1] > 1.6 * on[0], "a string lies over the folds");
+    for (const auto &s : sides)
+        check(std::min(s[0], s[1]) > .3 * std::max(s[0], s[1]), "one kind of stroke stays on one side of the cover");
+
+    // On a quick screen it glides along with the folds and doesn't move once a stirring.
+    std::vector<double> steps;
+    for (int k = 0; k < 4; ++k) {
+        a.strike(0, k & 1 ? -1 : 1);
+        Picture was;
+        for (int i = 0; i < 144 * 3; ++i) {
+            for (World *r : {&a, &b})
+                r->advance(1 / 144., true);
+            if (i < 20 || i > 50)
+                continue;
+            const Picture is = picture(a, w, h), dark = picture(b, w, h);
+            double sum = 0, places = 0;
+            for (int y = 0; i > 20 && y < h; ++y)
+                for (int x = 0; x < w; ++x)
+                    if (is.at(x, y, 1) - dark.at(x, y, 1) > 20) {
+                        sum += std::abs(is.at(x, y, 1) - was.at(x, y, 1));
+                        ++places;
+                    }
+            if (i > 20)
+                steps.push_back(sum / std::max(places, 1.));
+            was = is;
+        }
+    }
+    std::sort(steps.begin(), steps.end());
+    const double usual = steps[steps.size() / 2], quick = steps[steps.size() * 19 / 20];
+    std::printf("  where a string shines a picture changes by %.1f, by %.1f with a stirring\n", usual, quick);
+    check(quick < 1.9 * usual, "a string jumps at every stirring");
+    a.close();
+    b.close();
+}
+
+// On a quick screen there are several pictures to a stirring. They follow each other evenly.
+void glides()
+{
+    for (const float sheets : {1.f, .5f}) {
+        World r;
+        World::Detail d;
+        d.sheets = sheets;
+        r.detail(d);
+        if (!ready(r, 1280, 760, {90, 120, 520, 520}, sunset()))
+            return;
+        r.hear({.8f});
+        for (int k = 0; k < 240; ++k)
+            r.advance(1 / 30., true);
+        double most = 0, sum = 0;
+        Picture was = picture(r, 1280, 760);
+        for (int k = 0; k < 36; ++k) {
+            r.advance(1 / 120., true);
+            const Picture is = picture(r, 1280, 760);
+            const double a = apart(was, is);
+            most = std::max(most, a);
+            sum += a / 36;
+            was = is;
+        }
+        std::printf("  from picture to picture %.2f, at most %.2f\n", sum, most);
+        check(most < 1.35 * sum, "it jumps at every stirring");
+        r.close();
+    }
+}
+
+// A cover that swims away takes the water along, and its side doesn't stay behind as an upright line.
+void leaves()
+{
+    const Box from{90, 152, 456, 456}, to{30, 660, 70, 70};
+    double lines = 0, taken = 0, back = 0;
+    for (const double age : {0., 40., 95.}) {
+        World r(age);
+        if (!ready(r, 1280, 760, from, sunset()))
+            return;
+        r.hear({.6f}); // nothing strikes: a string is a line, too
+        const auto down = [&] { // how fast the water goes down where the cover's lower part was
+            const River &w = r.river();
+            return double(w.vy[size_t(int(560 / w.cell) * w.columns + int(260 / w.cell))]);
+        };
+        for (int k = 0; k < 360; ++k)
+            r.advance(1 / 30., true);
+        const double before = down();
+        for (int k = 1; k <= 144 * 6; ++k) {
+            const float f = ramp(0, 72, float(k));
+            r.place({std::lerp(from.x, to.x, f), std::lerp(from.y, to.y, f), std::lerp(from.w, to.w, f), std::lerp(from.h, to.h, f)});
+            r.advance(1 / 144., true);
+            if (k == 60)
+                taken += (down() - before) / 3;
+        }
+        const River &w = r.river(); // what it stirred doesn't go on turning
+        for (const float a : w.vx)
+            back += (a < 0 ? 1. : 0.) / 3 / double(w.vx.size());
+        // How much lighter or darker it gets within four pixels, over all of the height the cover had.
+        const Picture p = picture(r, 1280, 760);
+        double most = 0;
+        for (int x = 340; x < 900; ++x) {
+            double step = 0;
+            for (int y = int(from.y); y < from.y + from.h; ++y)
+                step += p.at(x + 2, y, 1) - p.at(x - 2, y, 1);
+            most = std::max(most, std::abs(step) / from.h);
+        }
+        lines += most / 3;
+        r.close();
+    }
+    std::printf("  an upright line of %.1f, the water goes along at %.2f, %.0f %% of it runs back after\n", lines, taken, back * 100);
+    check(lines < 4.6, "the side of a cover that left stays as a line");
+    check(back < .02, "a cover that left leaves the river turning");
+    check(taken > .08, "a cover that leaves doesn't take the water along");
+}
+
+// Before a drop that is known of the river is held back, with it a wave comes, and then it runs as ever.
+void holds()
+{
+    // The same song each time, 20 seconds of it, with its drop at 10. where: what the listener does with it.
+    struct Seen { double held = 0, back = 0, first = 99, last = 0, surge = 0, fast = 0, usual = 0, jump = 0, late = 0; };
+    const auto hears = [](auto &&where, double each = 1 / 60.) {
+        Pace p;
+        Seen s;
+        double was = 0, told = -1, to = 0;
+        float hard = 0;
+        for (double t = 0; t < 20; t += each) {
+            const auto [at, playing] = where(t);
+            if (playing && at >= 0 && t - told > 1 / 30.) { // thirty times a second, and never quite evenly
+                told = t;
+                to = 10 - at + .02 * std::sin(t * 77);
+                hard = to < 8 && to > -4 ? .9f : 0;
+                p.nears(hard > 0 ? to : 0, hard);
+            }
+            p.advance(each, {.6f}, playing);
+            p.hold(each, playing);
+            s.jump = std::max(s.jump, double(p.held()) - was);
+            was = p.held();
+            s.held = std::max<double>(s.held, p.held());
+            s.back = std::max<double>(s.back, p.back());
+            s.surge = std::max<double>(s.surge, p.surge());
+            s.fast = std::max(s.fast, p.run());
+            if (p.waves()) {
+                s.first = std::min(s.first, t);
+                s.last = t;
+            }
+            if (t < 2)
+                s.usual = std::max(s.usual, p.run());
+            if (t > 19)
+                s.late = std::max<double>(s.late, p.held());
+        }
+        return s;
+    };
+    struct Heard { double at; bool playing; }; // at less than 0: nothing is heard
+    for (const double each : {1 / 20., 1 / 60., 1 / 144.}) {
+        const Seen s = hears([](double t) { return Heard{t, true}; }, each);
+        check(s.held > .85 && s.held <= .901 && s.back > .85, "it is held back by " + std::to_string(s.held));
+        check(s.first > 9 && s.first < 9.5 && s.last > 11.9 && s.last < 12.2, "the wave comes from " + std::to_string(s.first) + " to " + std::to_string(s.last));
+        check(s.surge > .8 && s.fast > 3 * s.usual, "the river doesn't surge");
+        check(s.jump < 1.2 * each, "it is held back in jumps of " + std::to_string(s.jump));
+        check(s.late == 0, "it stays held back");
+    }
+    Seen s = hears([](double t) { return Heard{t < 8.5 ? t : t + 60, true}; });
+    check(s.held > .5 && s.first == 99 && s.surge == 0 && s.late == 0, "gone on in the song: the wave comes all the same");
+    s = hears([](double t) { return Heard{t < 8.5 ? t : 8.5, t < 8.5}; });
+    check(s.first == 99 && s.surge == 0 && s.late == 0, "paused before the drop: the wave comes, or it stays held back");
+    s = hears([](double t) { return Heard{t < 9 ? t : t < 12 ? -1 : t + 60, true}; });
+    check(s.first == 99 && s.surge == 0 && s.late == 0, "the next song is loading: the wave of the one before comes");
+    s = hears([](double t) { return Heard{t < 9 ? t : t < 12 ? -1 : t - 3, true}; });
+    check(s.first > 12 && s.first < 12.6 && s.surge > .15 && s.late == 0, "the sound stopped for a while before the drop: the wave comes at " + std::to_string(s.first));
+    s = hears([](double t) { return Heard{t < 11 ? t : 11, t < 11}; });
+    check(s.first < 9.5 && s.last > 11.9 && s.late == 0, "paused under the wave: it doesn't run out");
+    s = hears([](double t) { return Heard{t + 10.5, true}; });
+    check(s.held < .01 && s.first == 99, "come in just after the drop: a wave comes");
+    s = hears([](double t) { return Heard{t + 8, true}; });
+    check(s.first > 1 && s.first < 1.6 && s.surge > .5 && s.jump < .02, "come in just before the drop: no wave, or it jumps");
+
+    // Seen: darker before it, the wave behind which it is light, and as ever a while after.
+    World r;
+    if (!ready(r, 1280, 760, {440, 120, 400, 400}, sunset()))
+        return;
+    double usual = 0, before = 0, left = 0, right = 0, after = 0;
+    for (int k = 0; k < 30 * 34; ++k) {
+        const double t = k / 30., to = 12 - t;
+        if (k % 15 == 0)
+            r.strike(0, .8f);
+        Music m{.6f};
+        if (to < 8 && to > -4)
+            m.to = to, m.hard = 1;
+        r.hear(m);
+        r.tide(nullptr);
+        r.advance(1 / 30., true);
+        const auto light = [&](int from, int upto) {
+            const Picture p = picture(r, 1280, 760);
+            double sum = 0;
+            int n = 0;
+            for (int y = 20; y < 740; y += 6)
+                for (int x = from; x < upto; x += 6, ++n)
+                    sum += p.at(x, y, 1);
+            return sum / n;
+        };
+        if (t > 4 && t < 6.5 && k % 15 == 0)
+            usual += light(0, 1280) / 5;
+        if (k == 30 * 11)
+            before = light(0, 1280);
+        if (k == 30 * 12 + 8)
+            left = light(0, 420), right = light(900, 1280);
+        if (t > 30 && k % 24 == 0)
+            after += light(0, 1280) / 5;
+    }
+    std::printf("  light %.1f, held back %.1f, under the wave %.1f and before it %.1f, long after %.1f\n", usual, before, left, right, after);
+    check(before < .75 * usual, "the river doesn't darken before a drop");
+    check(left > 1.8 * right, "no wave comes from the left");
+    check(after > .7 * usual && after < 1.5 * usual, "it doesn't become what it was");
     r.close();
 }
 
@@ -371,7 +825,7 @@ void sweeps()
     for (int k : {0, 1}) {
         Pace pace;
         River r;
-        r.resize(960, 600, 1);
+        r.resize(960, 600);
         r.source({40, 180, 240, 240});
         const Prow p = prow(false, 700, 1);
         r.sweep(k ? &p : nullptr);
@@ -392,7 +846,8 @@ void sweeps()
             most = std::max(most, double(std::abs(v)));
         check(most < 3, "it tears the water along at " + std::to_string(most));
     }
-    check(with[1] - with[0] > .25f, "it carries nothing: " + std::to_string(with[0]) + " " + std::to_string(with[1]));
+    // Not all of what the hand pulls: the rest of the river weighs, too, and gives way.
+    check(with[1] - with[0] > .2f, "it carries nothing: " + std::to_string(with[0]) + " " + std::to_string(with[1]));
     check(off[1] - off[0] < .2f * (with[1] - with[0]), "far from the hand it carries as much: " + std::to_string(off[0]) + " " + std::to_string(off[1]));
 
     World r, same; // both live the same, but through one a wave goes
@@ -403,7 +858,7 @@ void sweeps()
     }
     check(apart(picture(r, 960, 600), picture(same, 960, 600)) == 0, "two of them aren't alike");
     for (int i = 0; i < 40; ++i) {
-        const Prow p = prow(i % 80 > 60, 400 + 10.f * float(i), 1);
+        const Prow p = prow(false, 400 + 10.f * float(i), 1);
         r.tide(&p);
         run(r, 4 + i / 30., 1 / 30.);
         run(same, 4 + i / 30., 1 / 30.);
@@ -516,7 +971,7 @@ int main()
         return 1;
     }
     std::printf("on %s\n", reinterpret_cast<const char *>(glGetString(GL_RENDERER)));
-    for (const auto &[name, test] : {std::pair{"sizes", sizes}, {"covers", covers}, {"lights", lights}, {"leaks", leaks}, {"rims", rims}, {"grows", grows}, {"turns", turns}, {"rests", rests}, {"weeks", weeks}, {"coarse", coarse}, {"sweeps", sweeps}, {"kept", kept}}) {
+    for (const auto &[name, test] : {std::pair{"sizes", sizes}, {"covers", covers}, {"lights", lights}, {"leaks", leaks}, {"rims", rims}, {"grows", grows}, {"turns", turns}, {"rests", rests}, {"weeks", weeks}, {"coarse", coarse}, {"stands", stands}, {"shelters", shelters}, {"plucks", plucks}, {"glides", glides}, {"leaves", leaves}, {"sweeps", sweeps}, {"kept", kept}, {"holds", holds}}) {
         std::printf("%s\n", name);
         const int before = things();
         test();

@@ -13,6 +13,9 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"afloat/signin"
+	"afloat/source"
 )
 
 const streamID = "STREAMIDstream0123456789abcdefgh"
@@ -258,6 +261,9 @@ func TestStreamDiscoveryRest(t *testing.T) {
 			homes++
 			return idResponse(500, "")
 		}
+		if strings.HasPrefix(r.URL.Path, "/media/") {
+			return idResponse(200, `{"url":"https://cdn.example/recovered"}`)
+		}
 		return idResponse(200, trackJSON(nil, offer("mp3_0_1", "progressive", "sq", false)))
 	})
 	for range 2 {
@@ -269,7 +275,9 @@ func TestStreamDiscoveryRest(t *testing.T) {
 		t.Fatalf("%d discoveries during the rest, want 1", homes)
 	}
 	os.WriteFile(filepath.Join(c.Cache, "client-id"), []byte(streamID+"\n"), 0o600)
-	_, _ = c.Stream(context.Background(), "https://soundcloud.com/u/t", "", nil)
+	if got, err := c.Stream(context.Background(), "https://soundcloud.com/u/t", "", nil); err != nil || got.URL != "https://cdn.example/recovered" {
+		t.Fatalf("stream after a valid id appeared: %q, %v", got.URL, err)
+	}
 	if homes != 1 {
 		t.Fatalf("a valid id in the file was not used: %d discoveries", homes)
 	}
@@ -320,7 +328,7 @@ func TestStreamTokenAndSecret(t *testing.T) {
 		})
 	}
 	// \u-escaped token in the track's answer
-	s := &streamService{resolve: answer(strings.Replace(ok, `"policy"`, `"title":"`+strings.ReplaceAll(token, "T", `T`)+`","policy"`, 1))}
+	s := &streamService{resolve: answer(strings.Replace(ok, `"policy"`, `"title":"`+strings.ReplaceAll(token, "T", `\u0054`)+`","policy"`, 1))}
 	if _, err := streamClient(t, s).Stream(context.Background(), page, token, contains); !errors.Is(err, ErrNotUnderstood) {
 		t.Fatalf("escaped token echo: %v", err)
 	}
@@ -362,5 +370,24 @@ func TestStreamRefusalSaysWhich(t *testing.T) {
 				t.Fatalf("%d requests, want the track's answer alone", len(s.requests))
 			}
 		})
+	}
+}
+
+// Of some songs only 30 seconds are offered. That is said, unless the listener's
+// account, which may have the whole song, can't be used just then.
+func TestStreamIsAnExcerpt(t *testing.T) {
+	for _, c := range []struct {
+		snipped, want bool
+		access        func(context.Context, string) (string, error)
+	}{
+		{false, false, nil}, {true, true, nil},
+		{true, true, func(context.Context, string) (string, error) { return "", errors.New("nobody is signed in") }},
+		{true, false, func(context.Context, string) (string, error) { return "", signin.ErrRenewal }},
+	} {
+		s := streamClient(t, &streamService{resolve: answer(trackJSON(map[string]any{"policy": "SNIP", "sharing": "public"}, offer("mp3", "progressive", "sq", c.snipped)))})
+		s.Access = c.access
+		if got, err := Source(s).Stream(t.Context(), source.Want{Address: "https://soundcloud.com/someone/t1"}); err != nil || got.Excerpt != c.want {
+			t.Errorf("%+v: %+v, %v", c, got, err)
+		}
 	}
 }

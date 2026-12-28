@@ -6,9 +6,11 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net"
+	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -31,7 +33,7 @@ import (
 // told before anything that names it.
 
 // WindowLine is the version of what is said on the line.
-const WindowLine = "19"
+const WindowLine = "23"
 
 // message is what a window hears: one of these at a time.
 type message struct {
@@ -55,11 +57,16 @@ type message struct {
 	Sounds   []string       `json:"sounds,omitempty"`  // how songs can sound
 	Self     *toldSelf      `json:"self,omitempty"`    // which Afloat this is, and whether a newer one is ready
 	Said     string         `json:"said,omitempty"`    // what became of a request
+	Changed  *toldChange    `json:"changed,omitempty"` // what became of a change to a list, after the lists
 	Offer    *toldOffer     `json:"offer,omitempty"`   // playlists of a file; empty: none any more
 	Read     *toldRead      `json:"read,omitempty"`    // the profile, or why it wasn't
 	Levels   [][3]float64   `json:"levels,omitempty"`  // low, middle and high of 0 to 1, 30 a second, of what is heard now
+	Strokes  [][2]float64   `json:"strokes,omitempty"` // what is struck: in how many seconds it is heard; how hard, more than 0 the bass, less than 0 what lies above it
+	Drop     *[2]float64    `json:"drop,omitempty"`    // with levels, where one is near: seconds from the last of them, less than 0 when it was before; how much it is one
 	Front    *toldFront     `json:"front,omitempty"`   // the listener opened Afloat again: come to where they are
-	Ended    bool           `json:"ended,omitempty"`   // Afloat was ended: this is the last line
+	Hide     bool           `json:"hide,omitempty"`    // the last window stays available in the tray
+	Ended    bool           `json:"ended,omitempty"`   // this window or Afloat was ended
+	Stays    bool           `json:"stays,omitempty"`   // it was closed, and isn't yet: what is said tells why
 }
 
 type toldSong struct {
@@ -98,23 +105,24 @@ type toldQueue struct {
 }
 
 type toldNow struct {
-	Playing  bool    `json:"playing"`
-	Waiting  bool    `json:"waiting"` // it wants to play and nothing is heard yet
-	Position float64 `json:"position"`
-	Length   float64 `json:"length"`
-	Note     string  `json:"note,omitempty"`
-	Volume   int     `json:"volume"`           // 0 to 100, more once the listener has allowed it
-	Louder   bool    `json:"louder,omitempty"` // they have
-	Even     bool    `json:"even"`
-	Shuffle  bool    `json:"shuffle"`
-	Repeat   string  `json:"repeat"`
-	Autoplay bool    `json:"autoplay"`
-	Profile  string  `json:"profile,omitempty"` // whose likes and lists are read
-	Titles   bool    `json:"titles"`            // they are shown clean
-	Sound    string  `json:"sound"`
-	Starts   string  `json:"starts,omitempty"` // at login: on or off; "" where it can't
-	Sung     bool    `json:"sung"`             // the line that is sung is shown while a song plays
-	Guess    bool    `json:"guess,omitempty"`  // it plays from a place that was found for its name: that can be another song
+	Playing    bool    `json:"playing"`
+	Waiting    bool    `json:"waiting"` // it wants to play and nothing is heard yet
+	Position   float64 `json:"position"`
+	Length     float64 `json:"length"`
+	Note       string  `json:"note,omitempty"`
+	Volume     int     `json:"volume"`           // 0 to 100, more once the listener has allowed it
+	Louder     bool    `json:"louder,omitempty"` // they have
+	Even       bool    `json:"even"`
+	Shuffle    bool    `json:"shuffle"`
+	Repeat     string  `json:"repeat"`
+	Autoplay   bool    `json:"autoplay"`
+	Profile    string  `json:"profile,omitempty"` // whose likes and lists are read
+	Titles     bool    `json:"titles"`            // they are shown clean
+	Sound      string  `json:"sound"`
+	Starts     string  `json:"starts,omitempty"` // at login: on or off; "" where it can't
+	Sung       bool    `json:"sung"`             // the line that is sung is shown while a song plays
+	Background bool    `json:"background,omitempty"`
+	Guess      bool    `json:"guess,omitempty"` // it plays from a place that was found for its name: that can be another song
 }
 
 // toldFeedback is what a window needs for a message to Afloat's makers.
@@ -128,7 +136,10 @@ type toldList struct {
 	ID    string        `json:"id"`
 	Title string        `json:"title"`
 	Keys  []library.Key `json:"keys"`
-	Kept  bool          `json:"kept,omitempty"` // here, and can be let go
+	Kept  bool          `json:"kept,omitempty"`  // here, and can be let go
+	Own   bool          `json:"own,omitempty"`   // the listener can change it
+	Since int64         `json:"since,omitempty"` // when they did, in seconds
+	Was   string        `json:"was,omitempty"`   // the ID it had before they did
 }
 
 type toldFound struct {
@@ -193,14 +204,15 @@ type ask struct {
 	N      float64       `json:"n"`
 	On     bool          `json:"on"`
 	Text   string        `json:"text"`
-	List   string        `json:"list"`   // the ID of the list that keys are, if it has one
+	List   string        `json:"list"`   // the ID of the list that keys are, if it has one, or of the one to change
+	To     int           `json:"to"`     // a place in it
 	Screen []string      `json:"screen"` // the variables that name the window's screen
 	Values []string      `json:"values"` // of a sign-in, pasted; or what is written, and what that was before
 }
 
 const (
 	windowFound = 60      // songs shown for words
-	windowOwn   = 12      // of them from the library, before the sources'
+	windowOwn   = 12      // of them from the library, before the sources'; the others come behind those
 	windowBack  = 2048    // what may wait for a window that doesn't listen
 	windowAsk   = 8 << 20 // bytes of one ask: every song of a large folder, by its path
 
@@ -211,9 +223,11 @@ const (
 type window struct {
 	out    chan message
 	gone   context.CancelFunc
+	here   context.Context // until it is gone
 	gen    atomic.Uint64   // what the levels are of
 	levels atomic.Bool     // it shows them
 	calls  []chan struct{} // closed once it has come to the front
+	hidden bool            // put away by the listener, still reachable by front
 	nth    int             // it was opened as
 	screen []string        // where it is; none: not known yet
 
@@ -237,6 +251,15 @@ type window struct {
 	offer   *offer                        // it was asked about
 }
 
+// A close supersedes pending requests to bring this window forward. The
+// launcher must not open another one when the listener just closed it.
+func (w *window) finishCalls() {
+	for _, came := range w.calls {
+		close(came)
+	}
+	w.calls = nil
+}
+
 func (w *window) say(t message) {
 	select {
 	case w.out <- t:
@@ -253,12 +276,15 @@ func (ws *windows) sayAll(t message) {
 }
 
 // tell is say with the songs that it names.
-func (ws *windows) tell(w *window, t message, keys ...[]library.Key) {
-	ws.tellSongs(w, slices.Concat(keys...))
+func (ws *windows) tell(w *window, t message, keys []library.Key) {
+	ws.tellSongs(w, keys)
 	w.say(t)
 }
 
 func (ws *windows) tellSongs(w *window, keys []library.Key) {
+	if len(keys) > 20 {
+		defer ws.holdHearts()()
+	}
 	var fresh []toldSong
 	for _, k := range keys {
 		if s := ws.toldSong(k); w.songs[k] != s {
@@ -274,10 +300,15 @@ func (ws *windows) tellSongs(w *window, keys []library.Key) {
 // windows are those that are open, and what they are told.
 type windows struct {
 	*Control
-	open    map[*window]bool
-	opened  int                     // so many were
-	titles  map[library.Key]cleaned // as they are shown
-	bottled *window                 // the one that shows the next bottle
+	open     map[*window]bool
+	opened   int                     // so many were
+	titles   map[library.Key]cleaned // as they are shown
+	bottled  *window                 // the one that shows the next bottle
+	was      map[string]string       // the IDs that changed lists had
+	unsaving bool                    // a change can't be saved, and is tried again
+	hearts   map[library.Key]bool    // only while many songs are told, see holdHearts
+	saving   bool                    // it is tried once more before Afloat ends
+	warned   bool                    // the listener knows that ending now loses something
 }
 
 type cleaned struct{ from, artist, title, version string }
@@ -296,14 +327,31 @@ func (ws *windows) clean(p library.Place) (title, version string) {
 	return was.title, was.version
 }
 
+// holdHearts has many songs told without looking through the likes for each,
+// until what it returns is called. Meanwhile the library must not change.
+func (ws *windows) holdHearts() (let func()) {
+	if ws.hearts != nil { // somebody holds them already
+		return func() {}
+	}
+	ws.hearts = ws.Library.Hearts()
+	return func() { ws.hearts = nil }
+}
+
+func (ws *windows) liked(k library.Key) bool {
+	if ws.hearts != nil {
+		return ws.hearts[k]
+	}
+	here, at := ws.Library.Liked(k)
+	return here || len(at) > 0
+}
+
 func (ws *windows) toldSong(k library.Key) toldSong {
 	p := ws.Library.Place(k)
-	here, at := ws.Library.Liked(k)
 	title, version := p.Title, ""
 	if ws.set.Titles {
 		title, version = ws.clean(p)
 	}
-	t := toldSong{k, title, p.Artist, math.Round(p.Length.Seconds()), here || len(at) > 0, version, p.Preview && !ws.Library.Place(ws.Library.PlayAt(k)).Whole(), ws.from.artistOf(p).ID,
+	t := toldSong{k, title, p.Artist, math.Round(p.Length.Seconds()), ws.liked(k), version, p.Preview && !ws.Library.Place(ws.Library.PlayAt(k)).Whole(), ws.from.artistOf(p).ID,
 		!slices.ContainsFunc(ws.Library.Places(k), ws.here), ""}
 	if name, ok := ws.nameOnly(k); ok && t.Away && k.Source() == library.Name && len(ws.Library.Places(k)) == 1 {
 		switch t.Away = false; {
@@ -312,8 +360,26 @@ func (ws *windows) toldSong(k library.Key) toldSong {
 		case !name.Sought.IsZero():
 			t.Lost = "not found"
 		}
+	} else if !t.Away {
+		t.Lost = ws.refused(k)
 	}
 	return t
+}
+
+// refused says why no source that is on plays a song it has.
+func (ws *windows) refused(k library.Key) (why string) {
+	for _, o := range ws.Library.Places(k) {
+		switch p := ws.Library.Place(o); {
+		case o.Source() == library.Name || !ws.here(o):
+		case p.Blocked:
+			why = "blocked by " + ws.from.name(o.Source())
+		case !p.Locked.IsZero():
+			why = cmp.Or(why, "only for "+ws.from.name(o.Source())+"'s own player")
+		default:
+			return ""
+		}
+	}
+	return why
 }
 
 // EndTurn is the player's, and tells every window what has changed.
@@ -381,14 +447,23 @@ func (ws *windows) watch(w *window, all bool) {
 		w.self = t
 		w.say(message{Self: &t})
 	}
+	if ws.Note != "" { // of the start: that something was set aside, say
+		w.say(message{Said: ws.Note})
+		ws.Note = ""
+	}
 	s := ws.Now()
+	if !ws.unkept() {
+		ws.warned = false
+	} else if s.Note == "" {
+		s.Note = cantSave
+	}
 	w.gen.Store(ws.gen)
 	of, _ := ws.account()
 	if tool, ok := ws.waitsForTool(); ok && s.Waiting && s.Note == "" {
 		s.Note = "Fetching " + tool + ", which this song needs…"
 	}
 	volume, louder := ws.loud.now()
-	now := toldNow{s.Playing, s.Waiting, s.Position.Seconds(), s.Length.Seconds(), s.Note, volume, louder, ws.set.Even, ws.Queue.Shuffled(), ws.Queue.Repeat.String(), ws.Queue.Autoplay, of.Name, ws.set.Titles, ws.set.Sound, ws.starts, ws.set.Sung, s.At != s.Song.Key && ws.Library.FoundFor(s.At)}
+	now := toldNow{s.Playing, s.Waiting, s.Position.Seconds(), s.Length.Seconds(), s.Note, volume, louder, ws.set.Even, ws.Queue.Shuffled(), ws.Queue.Repeat.String(), ws.Queue.Autoplay, of.Name, ws.set.Titles, ws.set.Sound, ws.starts, ws.set.Sung, ws.set.Background, s.At != s.Song.Key && ws.Library.FoundFor(s.At)}
 	// Where the song is it knows by itself, as long as that goes on evenly.
 	expected := w.now
 	if expected.Playing {
@@ -438,6 +513,7 @@ func (ws *windows) windowFeedback(ctx context.Context, a ask) {
 
 // watchLibrary tells what is new in the library.
 func (ws *windows) watchLibrary(w *window, all bool) {
+	defer ws.holdHearts()()
 	var known []library.Key // what it knows may have another name now
 	for k, s := range w.songs {
 		if ws.toldSong(k) != s {
@@ -457,11 +533,15 @@ func (ws *windows) watchLibrary(w *window, all bool) {
 	lists := []toldList{}
 	var keys []library.Key
 	for _, l := range ws.playlists() {
-		lists = append(lists, toldList{l.ID, l.Title, append([]library.Key{}, l.Songs...), ws.Library.Kept(l.ID)})
+		t := toldList{ID: l.ID, Title: l.Title, Keys: append([]library.Key{}, l.Songs...), Kept: ws.Library.Kept(l.ID), Own: ws.Library.Own(l.ID)}
+		if t.Own {
+			t.Since, t.Was = l.Fetched.Unix(), ws.was[l.ID]
+		}
+		lists = append(lists, t)
 		keys = append(keys, l.Songs...)
 	}
 	if all || !slices.EqualFunc(lists, w.lists, func(a, b toldList) bool {
-		return a.ID == b.ID && a.Title == b.Title && a.Kept == b.Kept && slices.Equal(a.Keys, b.Keys)
+		return a.ID == b.ID && a.Title == b.Title && a.Kept == b.Kept && a.Own == b.Own && a.Since == b.Since && a.Was == b.Was && slices.Equal(a.Keys, b.Keys)
 	}) {
 		w.lists = lists
 		ws.tell(w, message{Lists: &lists}, keys)
@@ -470,6 +550,25 @@ func (ws *windows) watchLibrary(w *window, all bool) {
 		w.played = played
 		ws.tell(w, message{Played: &played}, played)
 	}
+}
+
+// heard is what a window sends. What it said before it went, that it was closed
+// say, is still read where the player was held up meanwhile and only learned
+// by its own answer that the window is gone.
+type heard struct {
+	net.Conn
+	afloat context.Context
+	last   bool
+}
+
+func (h *heard) Read(b []byte) (int, error) {
+	n, err := h.Conn.Read(b)
+	if n > 0 || h.last || h.afloat.Err() != nil || !errors.Is(err, os.ErrDeadlineExceeded) {
+		return n, err
+	}
+	h.last = true
+	h.Conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	return h.Conn.Read(b)
 }
 
 // serve serves a window until it leaves or ctx ends. cover finds a song's
@@ -481,7 +580,7 @@ func (ws *windows) serve(ctx context.Context, conn net.Conn, cover func(context.
 	var all sync.WaitGroup
 	defer all.Wait()
 	defer gone()
-	w := &window{out: make(chan message, windowBack), gone: gone, songs: map[library.Key]toldSong{}}
+	w := &window{out: make(chan message, windowBack), gone: gone, here: ctx, songs: map[library.Key]toldSong{}}
 	if _, err := ws.on(func() (string, error) {
 		if ws.open == nil {
 			ws.open = map[*window]bool{}
@@ -505,9 +604,16 @@ func (ws *windows) serve(ctx context.Context, conn net.Conn, cover func(context.
 		conn.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
 	})()
 	all.Go(func() { defer gone(); w.write(ctx, afloat, conn, levels) })
-	wanted := &stack{more: make(chan struct{}, 1)}
+	wanted := &stack{latest: new(sync.Map), more: make(chan struct{}, 1)}
+	fetch := wanted
+	if ws.OnDisk != nil { // what is here doesn't wait behind what has to come
+		fetch = &stack{latest: wanted.latest, more: make(chan struct{}, 1)}
+		for range 4 { // a folder that no longer answers holds one up, not all
+			all.Go(func() { ws.coversHere(ctx, w, wanted, fetch) })
+		}
+	}
 	for range 4 {
-		all.Go(func() { ws.covers(ctx, w, wanted, cover) })
+		all.Go(func() { ws.covers(ctx, w, fetch, cover) })
 	}
 	// Of these only the last one asked for is wanted.
 	latest := func() func(func(context.Context)) {
@@ -520,7 +626,7 @@ func (ws *windows) serve(ctx context.Context, conn net.Conn, cover func(context.
 		}
 	}
 	search, words, wave, people, profile, open, choose := latest(), latest(), latest(), latest(), latest(), latest(), latest()
-	in := bufio.NewScanner(conn)
+	in := bufio.NewScanner(&heard{Conn: conn, afloat: afloat})
 	in.Buffer(nil, windowAsk)
 	for in.Scan() {
 		if len(bytes.TrimSpace(in.Bytes())) == 0 { // so the end of the line that opened it comes too
@@ -539,6 +645,13 @@ func (ws *windows) serve(ctx context.Context, conn net.Conn, cover func(context.
 			open(func(ctx context.Context) { ws.windowOpen(ctx, w, a.Text) })
 		case "words":
 			words(func(ctx context.Context) { ws.windowWords(ctx, w) })
+		case "sung":
+			if _, err := ws.on(func() (string, error) { ws.windowDo(w, a); return "", nil }); err != nil {
+				return
+			}
+			if a.On { // the song that plays was told to have none
+				words(func(ctx context.Context) { ws.windowWords(ctx, w) })
+			}
 		case "file": // text is one with the words of the song that plays; none: the listener chooses one
 			choose(func(ctx context.Context) { ws.windowFile(ctx, w, a.Text) })
 		case "lists": // values are files with playlists; none: the listener chooses one
@@ -551,9 +664,13 @@ func (ws *windows) serve(ctx context.Context, conn net.Conn, cover func(context.
 			}
 		case "people":
 			people(func(ctx context.Context) { ws.windowPeople(ctx, w, a.Text) })
-		case "folder": // text is the music folder; none: the listener chooses it
-			choose(func(ctx context.Context) { ws.music.windowFolder(ctx, w, a.Text) })
-		case "usualfolder", "source", "tool": // the desktop's again; the source text is turned on or off; the program that sources need is kept up to date or not
+		case "folder": // a path, or the listener chooses one
+			n := ws.folders.asked.Add(1)
+			choose(func(ctx context.Context) { ws.music.windowFolder(ctx, w, a, n) })
+		case "usualfolder": // no picker, so don't cancel a file or playlist dialog
+			n := ws.folders.asked.Add(1)
+			all.Go(func() { ws.music.windowFolder(ctx, w, a, n) })
+		case "source", "tool":
 			all.Go(func() {
 				var note string
 				var err error
@@ -562,8 +679,6 @@ func (ws *windows) serve(ctx context.Context, conn net.Conn, cover func(context.
 					note, err = ws.turn(library.Source(a.Text), a.On)
 				case "tool":
 					note, err = ws.keepTool(a.On)
-				default:
-					note, err = ws.music.choose(ctx, "")
 				}
 				if err != nil {
 					note = err.Error()
@@ -582,35 +697,47 @@ func (ws *windows) serve(ctx context.Context, conn net.Conn, cover func(context.
 			choose(func(ctx context.Context) { ws.shelf.windowAdd(ctx, a.Text) })
 		case "anotheryes": // whether that is meant, once it is said whose it is
 			ws.shelf.windowAnswer(a.On)
+		case "make", "putin", "rename", "takeout", "shift", "discard", "undo": // a list of the listener's own
+			if err := ws.windowChange(ctx, w, a, all.Go); err != nil {
+				return
+			}
 		case "server": // values are its address, a name and the password; on: also without encryption
 			if len(a.Values) == 3 {
-				all.Go(func() { ws.home.connect(ctx, a.Values[0], a.Values[1], a.Values[2], a.On) })
+				ws.home.connect(ctx, a.Values[0], a.Values[1], a.Values[2], a.On, all.Go)
 			}
 		case "serverstop":
-			all.Go(ws.home.stop)
+			ws.home.stop()
 		case "serveroff":
-			all.Go(func() {
-				note, err := ws.home.leave()
-				if err != nil {
-					note = err.Error()
-				}
-				ws.on(func() (string, error) { w.say(message{Said: note}); return "", nil })
-			})
+			note, err := ws.home.leave()
+			if err != nil {
+				note = err.Error()
+			}
+			ws.on(func() (string, error) { w.say(message{Said: note}); return "", nil })
 		case "signin", "signinyes", "signinstop", "signout":
 			all.Go(func() { ws.door.windowSign(w, a) })
 		case "profile": // somebody's of those told, or an address
+			n := ws.profiles.asked.Add(1)
 			profile(func(ctx context.Context) {
 				if len(a.Keys) == 1 {
 					ws.on(func() (string, error) { a.Text = w.people[a.Keys[0]].Address; return "", nil })
 				}
-				text, err := ws.reader.profile(ctx, cmp.Or(a.Text, "/"))
-				if ctx.Err() != nil {
-					return
-				}
+				text, err := ws.reader.chooseProfile(ctx, cmp.Or(a.Text, "/"), n)
 				if err != nil {
 					text = err.Error()
 				}
-				ws.on(func() (string, error) { w.say(message{Read: &toldRead{text, err == nil}}); return "", nil })
+				ws.on(func() (string, error) {
+					if ctx.Err() != nil {
+						return "", nil
+					}
+					// If another client changed the profile, this window
+					// still needs the reply that ends its wait.
+					reply := toldRead{text, err == nil}
+					if n < ws.profiles.chosen {
+						reply = toldRead{}
+					}
+					w.say(message{Read: &reply})
+					return "", nil
+				})
 			})
 		default:
 			if _, err := ws.on(func() (string, error) { ws.windowDo(w, a); return "", nil }); err != nil {
@@ -681,6 +808,7 @@ func (w *window) write(ctx, afloat context.Context, conn net.Conn, levels func(u
 	beat.Stop()
 	defer beat.Stop()
 	var last uint32
+	var struck int64 // where the last stroke was that it was told
 	for {
 		var t message
 		select {
@@ -701,12 +829,26 @@ func (w *window) write(ctx, afloat context.Context, conn net.Conn, levels func(u
 				continue
 			}
 			l := levels(w.gen.Load(), last)
+			if l.Count > 0 && uint32(l.Frames[0]>>32) <= last { // another song, or a jump back
+				struck = 0
+			}
 			for _, f := range l.Frames[:l.Count] {
 				last = uint32(f >> 32)
 				t.Levels = append(t.Levels, [3]float64{part(f >> 16), part(f >> 8), part(f)})
 			}
-			if t.Levels == nil {
+			newest := struck
+			for _, s := range l.Strokes[:l.Struck] {
+				if s.At > struck {
+					t.Strokes = append(t.Strokes, [2]float64{math.Round(s.In*1000) / 1000, math.Round(s.Hard*100) / 100})
+					newest = max(newest, s.At)
+				}
+			}
+			struck = newest
+			if t.Levels == nil && t.Strokes == nil {
 				continue
+			}
+			if t.Levels != nil && l.Hard > 0 {
+				t.Drop = &[2]float64{math.Round(l.ToDrop*1000) / 1000, l.Hard}
 			}
 		}
 		if ctx.Err() == nil {
@@ -727,9 +869,16 @@ func part(level uint64) float64 { return math.Round(float64(level&255)/255*1000)
 // stack is what is wanted, the last first: it is the one being looked at. Of
 // those asked for at once the first is the first.
 type stack struct {
-	mu   sync.Mutex
-	keys []library.Key
-	more chan struct{}
+	latest *sync.Map // key to ask number, shared by this window's disk and fetch workers
+	mu     sync.Mutex
+	items  []wantedCover // by when they were asked for, the next one last
+	asks   int
+	more   chan struct{}
+}
+
+type wantedCover struct {
+	key library.Key
+	ask int // the higher, the sooner it is wanted
 }
 
 const mostWanted = 10000
@@ -738,16 +887,34 @@ func (s *stack) put(keys []library.Key) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, k := range slices.Backward(keys) {
-		s.keys = append(s.keys, k)
+		s.asks++
+		s.latest.Store(k, s.asks)
+		s.items = append(s.items, wantedCover{key: k, ask: s.asks})
 	}
-	if over := len(s.keys) - mostWanted; over > 0 {
-		s.keys = slices.Delete(s.keys, 0, over)
+	s.added()
+}
+
+// pass takes on what another stack gave out, where it lay in that one.
+func (s *stack) pass(c wantedCover) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	i, _ := slices.BinarySearchFunc(s.items, c.ask, func(o wantedCover, ask int) int { return o.ask - ask })
+	s.items = slices.Insert(s.items, i, c)
+	s.added()
+}
+
+func (s *stack) added() {
+	if over := len(s.items) - mostWanted; over > 0 {
+		for _, c := range s.items[:over] {
+			s.latest.CompareAndDelete(c.key, c.ask)
+		}
+		s.items = slices.Delete(s.items, 0, over)
 	}
 	s.wake()
 }
 
 func (s *stack) wake() {
-	if len(s.keys) > 0 {
+	if len(s.items) > 0 {
 		select {
 		case s.more <- struct{}{}:
 		default:
@@ -755,57 +922,152 @@ func (s *stack) wake() {
 	}
 }
 
-func (s *stack) take(ctx context.Context) (library.Key, bool) {
+func (s *stack) take(ctx context.Context) (wantedCover, bool) {
 	for {
 		select {
 		case <-ctx.Done():
-			return "", false
+			return wantedCover{}, false
 		case <-s.more:
 		}
 		s.mu.Lock()
-		n := len(s.keys)
+		n := len(s.items)
 		if n == 0 {
 			s.mu.Unlock()
 			continue
 		}
-		k := s.keys[n-1]
-		s.keys = s.keys[:n-1]
+		c := s.items[n-1]
+		s.items = slices.Delete(s.items, n-1, n)
 		s.wake()
 		s.mu.Unlock()
-		return k, true
+		return c, true
+	}
+}
+
+type coverAt struct {
+	path string
+	here bool // or it has to come from outside
+}
+
+// A drive that doesn't answer holds up a song's cover for so long.
+const (
+	coverSeen = 5 * time.Second
+	coverMade = 2 * time.Minute // longer than fetching one takes, also where it waits for others
+)
+
+// coversHere answers what needs nothing fetched and passes the rest on.
+func (ws *windows) coversHere(ctx context.Context, w *window, wanted, fetch *stack) {
+	for {
+		c, ok := wanted.take(ctx)
+		if !ok {
+			return
+		}
+		places, err := ws.placesOf(w, c.key)
+		if err != nil {
+			return
+		}
+		at := coverAt{"", true}
+		if len(places) > 0 {
+			got, ok := soon(ctx, coverSeen, func() coverAt {
+				path, here := ws.OnDisk(places)
+				return coverAt{path, here}
+			})
+			if ok {
+				at = got
+			}
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if !at.here {
+			fetch.pass(c)
+			continue
+		}
+		ws.tellCover(w, wanted, c, at.path)
 	}
 }
 
 func (ws *windows) covers(ctx context.Context, w *window, wanted *stack, cover func(context.Context, []library.Place) (string, error)) {
 	for {
-		k, ok := wanted.take(ctx)
+		c, ok := wanted.take(ctx)
 		if !ok {
 			return
 		}
-		var places []library.Place
-		if _, err := ws.on(func() (string, error) {
-			if p, ok := w.people[k]; ok {
-				places = append(places, p)
-			} else if id, ok := strings.CutPrefix(string(k), listKey); ok {
-				places = ws.pictured(w, id)
-			} else if ws.Library.Has(k) {
-				for _, o := range ws.Library.Places(k) {
-					places = append(places, ws.Library.Place(o))
-				}
-			}
-			return "", nil
-		}); err != nil {
+		places, err := ws.placesOf(w, c.key)
+		if err != nil {
 			return
 		}
 		path := ""
 		if len(places) > 0 {
-			path, _ = cover(ctx, places)
+			path, _ = soon(ctx, coverMade, func() string {
+				path, _ := cover(ctx, places)
+				return path
+			})
 		}
 		if ctx.Err() != nil {
 			return
 		}
-		ws.on(func() (string, error) { w.say(message{Cover: &toldCover{k, path}}); return "", nil })
+		ws.tellCover(w, wanted, c, path)
 	}
+}
+
+// A second request can finish first, even on a different stack.
+func (ws *windows) tellCover(w *window, wanted *stack, c wantedCover, path string) {
+	ws.on(func() (string, error) {
+		if wanted.latest.CompareAndDelete(c.key, c.ask) {
+			w.say(message{Cover: &toldCover{c.key, path}})
+		}
+		return "", nil
+	})
+}
+
+// placesOf finds where what is wanted lies now: it may have changed while it waited.
+func (ws *windows) placesOf(w *window, k library.Key) (places []library.Place, err error) {
+	_, err = ws.on(func() (string, error) {
+		if p, ok := w.people[k]; ok {
+			places = append(places, p)
+		} else if id, ok := strings.CutPrefix(string(k), listKey); ok {
+			places = ws.pictured(w, id)
+		} else if ws.Library.Has(k) {
+			for _, o := range ws.Library.Places(k) {
+				places = append(places, ws.Library.Place(o))
+			}
+		}
+		return "", nil
+	})
+	return places, err
+}
+
+const lastSave = 2 * time.Second // the window waits five for its answer
+
+// holds keeps Afloat from ending with its last window while nothing can be
+// saved: what was changed would be lost. It is tried once more, and then the
+// listener is told. Whoever closes it again means it, and one that is gone
+// by then can't be told: nobody could end the music otherwise.
+func (ws *windows) holds(w *window) bool {
+	if ws.saving {
+		return true
+	}
+	if ws.warned || ws.Saved == nil || !ws.unkept() || w.here.Err() != nil {
+		return false
+	}
+	ws.saving = true
+	go func() {
+		err, ok := soon(ws.ctx, lastSave, ws.Saved)
+		ws.on(func() (string, error) {
+			ws.saving = false
+			if ok && err == nil || w.here.Err() != nil {
+				if ws.Quit != nil {
+					ws.Quit()
+				}
+				return "", nil
+			}
+			ws.warned = true
+			w.hidden = false
+			w.say(message{Stays: true, Said: "Your last changes can't be saved: the disk may be full or read-only. Close Afloat again to end it without them."})
+			return "", nil
+		})
+	}()
+	return true
 }
 
 // windowDo does what needs nothing from outside.
@@ -815,15 +1077,42 @@ func (ws *windows) windowDo(w *window, a ask) {
 	}
 	entry := func() int { return ws.Queue.Index(a.ID) }
 	switch a.Do {
+	case "background":
+		ws.set.Background = a.On
+		ws.keep()
+	case "shown":
+		w.hidden = false
+	case "close":
+		w.finishCalls()
+		// Decide in the same order as setting changes, even for two closes
+		// before either socket disconnects. Losing a socket never quits.
+		for other := range ws.open {
+			if other != w && !other.hidden {
+				delete(ws.open, w)
+				w.say(message{Ended: true})
+				return
+			}
+		}
+		if ws.set.Background {
+			w.hidden = true
+			w.levels.Store(false)
+			w.say(message{Hide: true})
+			return
+		}
+		fallthrough
+	case "quit":
+		for other := range ws.open {
+			other.finishCalls()
+		}
+		if !ws.holds(w) && ws.Quit != nil {
+			ws.Quit()
+		}
 	case "here":
 		w.screen = Screen(a.Screen)
 	case "front":
-		for _, came := range w.calls { // it says so once for all of them
-			close(came)
-		}
-		w.calls = nil
+		w.finishCalls()
 	case "levels": // only while something moves with them
-		w.levels.Store(a.On)
+		w.levels.Store(a.On && !w.hidden) // the initial levels request may arrive after close
 	case "toggle":
 		if ws.Queue.Len() > 0 {
 			ws.Toggle()
@@ -861,7 +1150,7 @@ func (ws *windows) windowDo(w *window, a ask) {
 	case "updates":
 		ws.keepUpToDate(a.On)
 	case "sung":
-		ws.set.Sung = a.On
+		ws.findLyrics(a.On)
 		ws.keep()
 	case "shuffle":
 		ws.SetShuffle(a.On)
@@ -879,6 +1168,10 @@ func (ws *windows) windowDo(w *window, a ask) {
 	case "playnow": // this one, and then what was added and songs like it
 		if len(a.Keys) == 1 {
 			ws.PlayNow(a.Keys[0])
+		}
+	case "point": // the hand rests on the first, and the others are near it
+		if len(a.Keys) > 0 && !w.hidden {
+			ws.Point(a.Keys[0], a.Keys[1:]...)
 		}
 	case "add": // ahead of all others, behind those added before
 		ws.Add(a.Keys, true)
@@ -989,9 +1282,11 @@ func (ws *windows) windowGot(ctx context.Context, w *window, f toldFound, got fo
 		f.Note = err.Error()
 	}
 	ws.on(func() (string, error) {
+		var rest []library.Key // of what is here: somebody may just be at one of them
 		if !f.Whole && f.Profile == "" {
 			own := ws.windowFind(text)
-			if got.own = own[:min(windowOwn, len(own))]; len(own) > 0 && !words {
+			got.own = slices.Clip(own[:min(windowOwn, len(own))])
+			if rest = own[len(got.own):min(windowFound, len(own))]; len(own) > 0 && !words {
 				f.Note = ""
 			}
 		}
@@ -1020,6 +1315,11 @@ func (ws *windows) windowGot(ctx context.Context, w *window, f toldFound, got fo
 		for _, l := range lists {
 			if _, have := ws.Library.List(l.ID); !have {
 				others = append(others, set{List: l.List, by: l.By, count: l.Songs, cover: l.Cover})
+			}
+		}
+		for _, k := range rest {
+			if !slices.ContainsFunc(f.Keys, func(o library.Key) bool { return ws.Library.Same(o, k) }) {
+				f.Keys = append(f.Keys, k)
 			}
 		}
 		w.among(&f, own, mine, others)

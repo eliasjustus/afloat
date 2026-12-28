@@ -9,8 +9,9 @@ import (
 type Group struct {
 	Cmd   *exec.Cmd // to be completed before Start
 	held  bool
-	Seen  bool // it has a window
-	First bool // sound waits for it: Windows gives it its turn before other programs
+	Seen  bool  // it has a window
+	First bool  // sound waits for it: Windows gives it its turn before other programs
+	Most  int64 // bytes of memory it may take; 0: any
 
 	mu   sync.Mutex
 	over bool // its number may be another's by now

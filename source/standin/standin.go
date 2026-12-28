@@ -59,8 +59,8 @@ func Run(how string) {
 	in := bufio.NewScanner(os.Stdin)
 	for in.Scan() {
 		var q struct {
-			N                       int64
-			Ask, Words, Address, ID string
+			N                   int64
+			Ask, Words, Address string
 		}
 		json.Unmarshal(in.Bytes(), &q)
 		switch how {
@@ -114,7 +114,7 @@ func Run(how string) {
 			}
 		}
 		if how == "busy" && q.Ask != "open" {
-			fmt.Printf(`{"n":%d,"error":"limited"}`+"\n", q.N)
+			fmt.Printf(`{"n":%d,"error":"limited","why":"HTTP error 429"}`+"\n", q.N)
 			continue
 		}
 		switch q.Ask {

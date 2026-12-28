@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -313,12 +314,7 @@ func (l *Library) Names() *Names {
 			}
 		}
 	}
-	keys := make([]Key, 0, len(l.places))
-	for k := range l.places {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	for _, k := range keys {
+	for _, k := range slices.Sorted(maps.Keys(l.places)) {
 		n.add(k)
 	}
 	return n
@@ -410,6 +406,13 @@ func (n *Names) near(title string) (few []Key) {
 	return few
 }
 
+func fileName(p Place) Place {
+	if before, after, ok := strings.Cut(p.Title, " - "); ok && p.Artist == "" {
+		p.Artist, p.Title = before, after
+	}
+	return p
+}
+
 // meetNames joins a file of the listener's to the names without a length that
 // it is. Names with one meet it as every place does.
 func (l *Library) meetNames(p Place) {
@@ -422,9 +425,7 @@ func (l *Library) meetNames(p Place) {
 			}
 		}
 	}
-	if before, after, ok := strings.Cut(p.Title, " - "); ok && p.Artist == "" { // one that is known by its file's name
-		p.Artist, p.Title = before, after
-	}
+	p = fileName(p)
 	for _, k := range slices.Clone(l.names[plain(p.Title)]) {
 		if _, ok := fits(l.places[k], p); ok {
 			l.Meet(k, p.Key)

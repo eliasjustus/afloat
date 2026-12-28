@@ -152,6 +152,7 @@ type Want struct {
 	Address string
 	CutOff  bool   // the last stream was refused in the middle, and so was a fresh one
 	Way     string // as Again gave it, "" at first
+	Early   bool   // nobody asked for it yet: one try is enough
 }
 
 // Stream is where a song's sound is, and what fetching it takes.
@@ -167,7 +168,13 @@ type Stream struct {
 	Lend   func(ctx context.Context) (address string, failed func() error, err error)
 	HLS    bool
 	Length time.Duration // 0: unknown
+	// Excerpt says that only a part of the song is offered now.
+	Excerpt bool
+	Quiet   bool // it was found, but wants to be asked less
 }
+
+// ErrExcerpt says that of a song's sound only a part is offered.
+var ErrExcerpt = Fail(Unclear, "only an excerpt is offered")
 
 // Kind is why a source gave no answer, as far as it matters to what is done
 // then.

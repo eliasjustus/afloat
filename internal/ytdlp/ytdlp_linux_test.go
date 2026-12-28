@@ -66,13 +66,15 @@ func zipApp(t *testing.T, path, shebang, version, out string, extra map[string]s
 	}
 }
 
-// ytdlpSetup prepares the app for real in dir, as isolate does, and returns
+// ytdlpSetup prepares the app for real in dir, as Keep does, and returns
 // a function that runs yt-dlp as a start does then (deciding which to run)
 // and reports what ran.
 func ytdlpSetup(t *testing.T, dir, real string) (appErr error, run func() []string) {
 	t.Helper()
 	app, appErr := Prepare(dir, real)
-	removeOthers(filepath.Join(dir, apps), filepath.Base(app.app)) // as Keep does at the start
+	if appErr == nil {
+		removeOthers(filepath.Join(dir, apps), filepath.Base(app.app)) // as Keep does at the start
+	} // on failure inspect the folder before cleanup
 	return appErr, func() []string {
 		t.Helper()
 		out := filepath.Join(dir, "out")
@@ -277,11 +279,11 @@ func TestYtdlpZipAppFallsBack(t *testing.T) {
 			if appErr == nil {
 				t.Fatal("no error reported")
 			}
+			if _, err := os.Lstat(filepath.Join(dir, apps, "escape.py")); !os.IsNotExist(err) {
+				t.Fatalf("outside the app folder before cleanup: %v", err)
+			}
 			if a := appDirs(t, dir); len(a) != 0 {
 				t.Fatalf("left %q", a)
-			}
-			if _, err := os.Stat(filepath.Join(dir, "escape.py")); err == nil {
-				t.Fatal("wrote outside the app folder")
 			}
 			if name == "interpreter" {
 				return // the zip itself can't run either

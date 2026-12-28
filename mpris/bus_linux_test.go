@@ -2,6 +2,7 @@ package mpris
 
 import (
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -215,31 +216,34 @@ func TestReadsWhileTracksChange(t *testing.T) {
 	}
 	defer s.Close()
 	stop := make(chan struct{})
-	done := make(chan struct{})
-	for i := 0; i < 4; i++ {
-		go func() {
-			defer func() { done <- struct{}{} }()
+	var readers sync.WaitGroup
+	defer readers.Wait()
+	defer close(stop)
+	for range 4 {
+		readers.Go(func() {
 			obj := client.Object(Name, objectPath)
 			for {
+				var all map[string]dbus.Variant
+				if err := obj.Call("org.freedesktop.DBus.Properties.GetAll", 0, playerIface).Store(&all); err != nil {
+					t.Errorf("GetAll: %v", err)
+					return
+				}
+				var md dbus.Variant
+				if err := obj.Call("org.freedesktop.DBus.Properties.Get", 0, playerIface, "Metadata").Store(&md); err != nil {
+					t.Errorf("Metadata: %v", err)
+					return
+				}
 				select {
 				case <-stop:
 					return
 				default:
 				}
-				var all map[string]dbus.Variant
-				obj.Call("org.freedesktop.DBus.Properties.GetAll", 0, playerIface).Store(&all)
-				var md dbus.Variant
-				obj.Call("org.freedesktop.DBus.Properties.Get", 0, playerIface, "Metadata").Store(&md)
 			}
-		}()
+		})
 	}
 	for n := uint64(1); n <= 2000; n++ {
 		if err := s.Update(State{Status: Playing, Track: n, Title: "t", Artist: "a", Position: time.Duration(n)}); err != nil {
 			t.Fatal(err)
 		}
-	}
-	close(stop)
-	for i := 0; i < 4; i++ {
-		<-done
 	}
 }

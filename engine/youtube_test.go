@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"afloat/internal/patient"
 	"afloat/internal/testpath"
 )
 
@@ -178,19 +179,28 @@ func pageThatIsLetGo(t *testing.T, how string) {
 				})
 				return its
 			}
-			r.source("fm.m3u8", 24*time.Second)
 			over := make(chan error, 1)
 			switch what {
+			case "look-ahead of the song before":
+				gen := r.p.Load(Source{Location: filepath.Join(fixtures(t), "src.wav"), Duration: 24 * time.Second}, 0, false)
+				r.want(t, Started)
+				if !r.p.LookAhead(gen, page) {
+					t.Fatal("look-ahead refused")
+				}
 			case "open":
 				r.p.Load(Source{Location: page}, 0, false)
 			case "peaks":
 				go func() { _, err := r.p.Peaks(t.Context(), Source{Location: page}, 10); over <- err }()
 			default:
-				r.b.LookAhead(page) // as it goes on while paused, or under another song
+				r.b.LookAhead(page)
 			}
 			await(t, "yt-dlp", func() bool { return len(asked()) == 1 })
 			if how != addOn && ownRunning.Load() == 0 {
 				t.Fatal("it doesn't run")
+			}
+			if what == "look-ahead of the song before" {
+				r.p.Load(Source{Location: filepath.Join(fixtures(t), "short.wav"), Duration: 3 * time.Second}, 0, true)
+				r.want(t, Started)
 			}
 			stop()
 			await(t, "its end", func() bool {
@@ -209,7 +219,7 @@ func pageThatIsLetGo(t *testing.T, how string) {
 					if err == nil {
 						t.Error("it was read all the same")
 					}
-				case <-time.After(3 * time.Second):
+				case <-patient.Context(t, 3*time.Second).Done():
 					t.Error("it is read on")
 				}
 			}

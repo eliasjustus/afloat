@@ -61,7 +61,7 @@ func Clean(title string, by ...string) (name, version string) {
 		}
 	}
 	if !strings.ContainsFunc(s, named) || (artist(s) && !artist(title)) {
-		if s = strings.Join(strings.Fields(plain(title)), " "); s == "" {
+		if s = strings.Join(strings.Fields(plain(title)), " "); strings.Trim(s, " \u200c\u200d") == "" { // what joins letters and emoji shows nothing itself
 			s = title
 		}
 		return s, ""
@@ -105,7 +105,7 @@ var (
 		`out now.*`, `out (?:now )?on (?:all|spotify|soundcloud|youtube|apple|itunes|beatport|bandcamp|deezer|tidal|streaming|every)\b.*`, `free(?:[ -]*(?:dl|download|release|track))?`, `(?:dl|download)(?: link)?(?: in desc.*)?`, `buy ?= ?free.*`,
 		`prod\b.*`, `produced by .*`, `\d{2,3} ?bpm`,
 		`(?:official )?(?:music |lyrics? |hd |4k )?(?:video|audio|visuali[sz]er|clip|mv|m/v)`, `(?:with )?lyrics?`, `official`, `hd|hq|4k|uhd|1080p`,
-		`tik ?tok(?: (?:loop|version|song))?`, `old song`, `premiere`, `explicit`, `clip`,
+		`tik ?tok(?: (?:loop|version|song))?`, `old song`, `premiere`, `explicit`,
 		`frenchcore|uptempo|hardstyle|hardtekk|hardcore|techno|tekk`,
 	}, `|`) + `)[\s!.]*$`)
 	loose  = regexp.MustCompile(`(?i)\b\d{2,3} ?bpm\b|\bout now\b!*|\bfree (?:dl|download)\b!*`)
@@ -140,11 +140,7 @@ func versions(text string) (found []string) {
 
 func add(list []string, words ...string) []string {
 	for _, w := range words {
-		have := false
-		for _, l := range list {
-			have = have || l == w
-		}
-		if !have {
+		if !slices.Contains(list, w) {
 			list = append(list, w)
 		}
 	}
@@ -156,12 +152,12 @@ func add(list []string, words ...string) []string {
 func plain(s string) string {
 	all := []rune(norm.NFKC.String(s))
 	// beside says what stands next to a sign, over more of the same.
-	beside := func(i, way int, gaps bool) (r rune, gap bool) {
+	beside := func(i, way int) (r rune, gap bool) {
 		sign, from := all[i], i
 		for i += way; i >= 0 && i < len(all) && (i-from)*way < 12; i += way {
 			switch {
 			case all[i] == sign, unicode.Is(unicode.Variation_Selector, all[i]):
-			case gaps && all[i] == ' ':
+			case all[i] == ' ':
 				gap = true
 			default:
 				return all[i], gap
@@ -176,8 +172,8 @@ func plain(s string) string {
 		case r == '°':
 			return r
 		case r == '*' || r == '♥' || r == '❤' || r == '♡': // F**k, 4 * 4, I ♥ U; around a word it only decorates
-			before, a := beside(at, -1, true)
-			after, b := beside(at, 1, true)
+			before, a := beside(at, -1)
+			after, b := beside(at, 1)
 			if named(before) && named(after) && a == b {
 				return r
 			}

@@ -5,19 +5,26 @@
 #include <algorithm>
 #include <cmath>
 
-using world::Box;
-
 namespace {
 
-const QString own = QStringLiteral("file"), home = QStringLiteral("server"), rest = QStringLiteral("all"), add = QStringLiteral("+");
+const QString own = QStringLiteral("file"), home = QStringLiteral("server"), rest = QStringLiteral("all");
+
+const QString search = QStringLiteral("Search for a song");
+struct Field { float room, size, under; };
+Field fieldOf(const Layout &l)
+{
+    const float room = std::min(l.title.w, l.w - l.title.x - 12 * l.s);
+    const float size = std::min(l.titleSize, l.titleSize * room / float(wide(search, serif(l.titleSize)) + 6));
+    return {room, size, middle(l.title) + .86f * size};
+}
 
 } // namespace
 
 // ---- where one looks ----
 
-bool Scene::roomy() const
+bool Scene::roomy(float w, float h) const
 {
-    const Layout l = layoutOf(l_.w, l_.h, true);
+    const Layout l = layoutOf(w, h, true, scale);
     return l.art.h >= 130 * l.s && (l.beside ? l.title.x - l.art.x : l.title.w) >= 230 * l.s;
 }
 
@@ -28,7 +35,7 @@ std::vector<Scene::Row> Scene::origins() const
     const auto put = [&](const QString &id) { all.push_back({rowOf(Place::Sources, id, 0), id, int(all.size())}); };
     if (player_.sources().empty())
         return all;
-    if (l_.raised || roomy()) {
+    if (l_.raised || roomy(l_.w, l_.h)) {
         const auto [from, to] = namesRoom();
         const size_t most = size_t(std::max(2.f, (to - from) / (1.9f * nameSize())));
         for (const Player::Source &o : player_.sources())
@@ -66,12 +73,11 @@ void Scene::openOrigin(const QString &id)
 
 void Scene::arrangeStart()
 {
-    static const QString text = "Search for a song";
-    const float s = l_.s, x = l_.title.x, room = std::min(l_.title.w, l_.w - x - 12 * s), y = middle(l_.title);
-    const float size = std::min(l_.titleSize, l_.titleSize * room / float(wide(text, serif(l_.titleSize)) + 6)), under = y + .86f * size;
-    Want &field = line(fieldId, text, serif(size), x, y, room + 8 * s, 1, 0, .8f);
+    const float s = l_.s, x = l_.title.x, y = middle(l_.title);
+    const auto [room, size, under] = fieldOf(l_);
+    Want &field = line(fieldId, search, serif(size), x, y, room + 8 * s, 1, 0, .8f);
     field.swell = .02f;
-    spot(field, Act::Type, 0, text, {x - 14 * s, y - .8f * size, room + 28 * s, under - y + .8f * size + 6 * s});
+    spot(field, Act::Type, 0, search, {x - 14 * s, y - .8f * size, room + 28 * s, under - y + .8f * size + 6 * s});
     if (std::fmod(time_ - typedAt_, 1.06) < .6 || still || idle_ > 6) // it stays where nothing moves any more
         bar(fieldCaretId, x - 7 * s, y - .56f * size, std::max(1.5f, 2 * s), 1.12f * size).quick = 200;
     caretX_ = x - 7 * s;
@@ -107,7 +113,7 @@ void Scene::arrangeNames()
     const bool start = starting();
     const float s = l_.s;
     const auto [top, end] = namesRoom();
-    const Layout alone = start ? l_ : layoutOf(l_.w, l_.h, true); // they stay where they were
+    const Layout alone = start ? l_ : layoutOf(l_.w, l_.h, true, scale); // they stay where they were
     const float x = start && !l_.beside ? l_.title.x : l_.art.x, room = start ? (l_.beside ? l_.title.x - x : l_.title.w) * .52f : l_.title.w * .62f;
     const float mid = alone.beside ? middle(alone.title) + .5f * alone.titleSize : (top + end) / 2;
     const float size = nameSize(), pitch = std::clamp((end - top) / float(n), 1.9f * size, 2.25f * size);
@@ -147,11 +153,11 @@ void Scene::arrangeNames()
             const float y_ = middle(l_.search) + .92f * 30 * s;
             to = {l_.search.x - 12 * s, y_ + k * 1.6f * s, -1, 0};
         } else {
-            const float size_ = std::min(l_.titleSize, l_.titleSize * std::min(l_.title.w, l_.w - l_.title.x - 12 * s) / float(wide("Search for a song", serif(l_.titleSize)) + 6)), y_ = middle(l_.title) + .86f * size_;
+            const auto field = fieldOf(l_);
             if (l_.beside)
-                to = {l_.title.x - 14 * s, y_ + k * 1.6f * s, -1, 0};
+                to = {l_.title.x - 14 * s, field.under + k * 1.6f * s, -1, 0};
             else { // round what lies below them, and into the line from its other side
-                to = {l_.title.x + std::min(l_.title.w, l_.w - l_.title.x - 12 * s), y_ - k * 1.6f * s, 1, 0, 50 * s};
+                to = {l_.title.x + field.room, field.under - k * 1.6f * s, 1, 0, 50 * s};
                 from.far = std::max(40 * s, l_.title.x + l_.title.w - from.x) * (1.2f - .4f * float(i) / float(std::max(1, n - 1)));
             }
         }
@@ -171,16 +177,13 @@ std::vector<QString> Scene::addable() const
     return all;
 }
 
-QString Scene::namesOf(const std::vector<QString> &ids, const char *and_) const
+QString Scene::namesOf(const std::vector<QString> &ids) const
 {
     QStringList all;
     for (const QString &id : ids)
         if (const Player::Source *o = source(id))
             all << called(o->name);
-    if (all.size() < 2)
-        return all.value(0);
-    const QString last = all.takeLast();
-    return all.join(", ") + and_ + last;
+    return joined(all);
 }
 
 // A list's ID begins with its source; see library.List.
@@ -194,18 +197,17 @@ QString Scene::originOf(const QString &list, bool brief) const
     };
     if (list.startsWith("from-file:"))
         return "from a file";
+    if (list.startsWith("own:"))
+        return {};
     if (!list.isEmpty())
         return one(list.section(':', 0, 0));
     QStringList all;
     for (const QString &id : likedAt_)
         if (const QString name = one(id); !name.isEmpty())
             all << name;
-    if (all.size() < 2)
-        return all.value(0);
-    if (brief)
+    if (brief && all.size() > 1)
         return all[0] + " and " + QString::number(all.size() - 1) + " more";
-    const QString last = all.takeLast();
-    return all.join(", ") + " and " + last;
+    return joined(all);
 }
 
 // Something was looked for that isn't here, or it was asked for more.

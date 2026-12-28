@@ -2,12 +2,13 @@ package engine
 
 // The own backend at its interface: a Player over it, the system's ffmpeg
 // (or a stand-in that records what it was given and runs it), a stand-in
-// HTTPS service serving streams made from one chirp, and the fake oto
+// HTTPS service serving streams made from one chirp, and the fake sound
 // device. What the device got is compared with the chirp itself: exactly for
 // a WAV file, by correlation for the lossy forms.
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -28,6 +29,7 @@ import (
 	"testing"
 	"time"
 
+	"afloat/internal/patient"
 	"afloat/internal/testpath"
 )
 
@@ -45,9 +47,7 @@ func TestMain(m *testing.M) {
 		return
 	}
 	retryWait = 10 * time.Millisecond   // the product waits a second
-	audioWait = 3 * time.Second         // the product waits 30 s
 	lingerWait = 300 * time.Millisecond // the product reads a stopped request for 2 s
-	readWait = 2 * time.Second          // the product waits 15 s for a network read
 	code := m.Run()
 	if fix.dir != "" {
 		os.RemoveAll(fix.dir)
@@ -276,6 +276,16 @@ type rig struct {
 	programs []string
 	mark     int                    // a count of frames heard, for a test's later look
 	wrap     func(*backend) Backend // when set, what the Player is given
+	speed    float64                // of its device, if not rigSpeed
+}
+
+// prepares prepares src behind gen, and has the device go on (standsAt) once
+// that is armed. How soon that is TestPreparationIsSoon says.
+func (r *rig) prepares(t *testing.T, gen, entry uint64, src Source) {
+	t.Helper()
+	r.p.Prepare(&Plan{Gen: gen, Entry: entry, Src: src})
+	await(t, "the preparation", func() bool { r.b.mu.Lock(); defer r.b.mu.Unlock(); return r.b.next != nil })
+	r.f.goesOn()
 }
 
 const pagePrefix = "https://soundcloud.com/test/"
@@ -347,7 +357,7 @@ func makeRig(t *testing.T, serial bool, edit func(*rig, *Commands)) *rig {
 		r.b.cmds = &c
 	}
 	r.b.client.Transport.(*http.Transport).TLSClientConfig = r.s.Client().Transport.(*http.Transport).TLSClientConfig
-	r.f = &fakeDevice{speed: rigSpeed}
+	r.f = &fakeDevice{speed: cmp.Or(r.speed, rigSpeed)}
 	attach(r.b, r.f)
 	var be Backend = r.b
 	if r.wrap != nil {
@@ -365,11 +375,11 @@ func makeRig(t *testing.T, serial bool, edit func(*rig, *Commands)) *rig {
 			}
 		}
 		var started, released int
-		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		for over := patient.For(5 * time.Second); ; time.Sleep(time.Millisecond) {
 			r.mu.Lock()
 			started, released = len(r.pids), r.released
 			r.mu.Unlock()
-			if started == released || time.Now().After(deadline) {
+			if started == released || over() {
 				break
 			}
 		}
@@ -407,7 +417,7 @@ func (r *rig) want(t *testing.T, kind Kind) Event {
 			t.Fatalf("event %+v (%v), want kind %d", e, e.Err, kind)
 		}
 		return e
-	case <-time.After(15 * time.Second):
+	case <-patient.Context(t, 15*time.Second).Done():
 		t.Fatalf("no event, want kind %d", kind)
 	}
 	return Event{}
@@ -749,7 +759,7 @@ func TestOwnRecovery(t *testing.T) {
 				}
 				continuous(t, r.f.heard(), n, fix.ref, 0, 2*sampleRate)
 			} else {
-				continuous(t, r.f.heard(), 0, fix.ref, 0, 4*sampleRate-speakerBuf)
+				continuous(t, r.f.heard(), 0, fix.ref, 0, 4*sampleRate-deviceFrames)
 			}
 			if n := r.lookupCount(); n != c.lookups {
 				t.Fatalf("%d lookups, want %d", n, c.lookups)
@@ -880,11 +890,8 @@ func TestOwnSecretsStayInTheProcess(t *testing.T) {
 	})
 	r.pages[pagePrefix+"own"] = "r/ts.m3u8?sig=CANARY-ADDR"
 	var said strings.Builder
-	var saidMu sync.Mutex
 	report := func(e Event) {
-		saidMu.Lock()
 		fmt.Fprintf(&said, "%+v %v\n", e, e.Err)
-		saidMu.Unlock()
 	}
 	for _, page := range []string{"own", "yt"} {
 		r.p.Load(r.source(page, 24*time.Second), 3*time.Second, false)
@@ -990,13 +997,38 @@ func TestOwnFailuresKeepTheirWords(t *testing.T) {
 	}
 }
 
+// The next track is armed within a second, of the five it has (prepLead): on a
+// busy computer in one of ten tries.
+func TestPreparationIsSoon(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"src.wav", "fm.m3u8"} {
+		for try := 1; ; try++ {
+			r := makeRig(t, false, nil)
+			r.f.standsAt(sampleRate)
+			gen := r.p.Load(r.source("short.wav", 3*time.Second), 0, false)
+			r.want(t, Started)
+			asked := time.Now()
+			r.prepares(t, gen, 2, r.source(name, 24*time.Second))
+			d := time.Since(asked)
+			r.p.Close()
+			if d <= time.Second {
+				break
+			}
+			if try == 10 {
+				t.Fatalf("%s: prepared %v after it was asked for, and not within a second in %d tries", name, d, try)
+			}
+		}
+	}
+}
+
 // M4, D8: the prepared track follows a natural end without a gap and is
 // opened once; a failed preparation falls through to the end.
 func TestOwnGapless(t *testing.T) {
 	r := newRig(t, nil)
+	r.f.standsAt(sampleRate)
 	gen := r.p.Load(r.source("short.wav", 3*time.Second), 0, false)
 	r.want(t, Started)
-	r.p.Prepare(&Plan{Gen: gen, Entry: 2, Src: r.source("src.wav", 24*time.Second)})
+	r.prepares(t, gen, 2, r.source("src.wav", 24*time.Second))
 	e := r.want(t, Advanced)
 	if e.From != gen || e.Final < 2900*time.Millisecond || e.Final > 3100*time.Millisecond {
 		t.Fatalf("switch %+v", e)

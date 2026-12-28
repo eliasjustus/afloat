@@ -38,7 +38,6 @@ Layout reflow(int w, int h, bool open, Form form)
         dw = w - 2 * e;
         titleX = e + side - 1 + std::clamp(side / 4, 13, 25);
         const int cue = w >= 640 ? 142 : 32;
-        l.search = box(gearX - 2 - cue, lineTop, cue, gear);
         titleW = (y <= lineTop + gear + 3 ? gearX - 2 - cue - 3 : w - e) - titleX - 25;
         d.title = std::clamp(std::min(titleW / 7, side / 2), 17, 34);
         d.least = 15;
@@ -194,14 +193,14 @@ Layout reflow(int w, int h, bool open, Form form)
 
 } // namespace
 
-Layout layoutOf(float w, float h, bool home)
+Layout layoutOf(float w, float h, bool home, float scale)
 {
-    const float s = std::max(1.f, std::min(w / 1902, h / 1062));
+    const float s = std::max(scale, std::min(w / 1902, h / 1062));
     Layout l = reflow(int(w / s), int(h / s), !home, Form::Best);
     l.w = w;
     l.h = h;
     l.s = s;
-    l.k = std::clamp(std::min(w / 1902, h / 1062) * (l.folded ? 1.6f : 1), .6f, s);
+    l.k = std::clamp(std::min(w / 1902, h / 1062) * (l.folded ? 1.6f : 1), .6f * scale, s);
     for (Box *b : {&l.art, &l.title, &l.artist, &l.heart, &l.line, &l.elapsed, &l.total, &l.signs[0], &l.signs[1], &l.signs[2], &l.signs[3], &l.signs[4], &l.volume, &l.rail, &l.note, &l.search, &l.gear, &l.rows}) {
         b->x *= s;
         b->y *= s;
@@ -285,6 +284,22 @@ Dive diveOf(const Layout &l, double further, bool heading)
     return d;
 }
 
+Chart chartOf(const Layout &l, int lines)
+{
+    const float s = l.s, gaps = float(std::max(1, lines - 1)), large = l.narrow ? 18 : 23;
+    Chart a;
+    a.first = l.rows.y + (l.folded ? 30 : 62) * s;
+    a.last = l.h - 24 * s;
+    a.apart = std::floor(std::min((a.last - a.first) / gaps, 1.7f * large * s)); // on whole pixels, or they look uneven
+    if (a.apart < 22.2f * s) { // too close to be read
+        a.apart = std::round(32 * s);
+        a.last = l.h - 40 * s; // the next one shows that there is more
+        a.over = std::max(0.f, gaps * a.apart - (a.last - a.first));
+    }
+    a.size = std::min(a.apart / s / 1.58f, large) * s;
+    return a;
+}
+
 Berth bend(const Layout &l, double away)
 {
     const float k = l.k, r = std::abs(float(away)), large = 250 * k, usual = 134 * k;
@@ -317,4 +332,55 @@ Berth bend(const Layout &l, double away)
     b.side *= 1 - .28f * b.deep;
     b.show = ramp(l.rows.x - 60 * k, l.rows.x + 60 * k, b.x);
     return b;
+}
+
+Layout playlists(float w, float h, float scale)
+{
+    Layout l;
+    l.w = w;
+    l.h = h;
+    l.s = std::min({std::max(scale, std::min(w / 1902, h / 1062)), w / 400, h / 275});
+    l.k = std::clamp(std::min(w / 1280, h / 720), .6f * l.s, 1.5f * l.s);
+    l.beside = l.bends = false;
+    const float s = l.s, u = l.k, e = 44 * u, right = w - e;
+    l.narrow = w < 850 * s;
+    l.search = {e, 10 * s, std::min(420 * s, w - 2 * e - 52 * s), 34 * s};
+    l.gear = {right - 32 * s, 10 * s, 32 * s, 34 * s};
+    // At small sizes put the transport and volume under the names and seek,
+    // keeping finger targets large enough for each independently.
+    const bool two = l.narrow;
+    const float unit = two ? s : std::max(u, .85f * s);
+    const float y = h - (two ? 93 * s : 78 * unit), side = (two ? 54 : 92) * unit;
+    const float keys = two ? h - 36 * s : y;
+    const float v = right - (two ? std::min(144 * s, w * .27f) : 128 * unit);
+    const float stop = v - 84 * unit;
+    const float start = e + side + (two ? 16 : 24) * unit;
+    const float title = two ? std::min(.34f * w, w - start - e - 160 * s) : std::min(.24f * w, 270 * unit);
+    l.art = {e, y - side / 2, side, side};
+    l.title = {start, y - 28 * unit, title, 30 * unit};
+    l.artist = {start, y + 3 * unit, title, 21 * unit};
+    l.heart = {start + title + 7 * unit, y - 24 * unit, 22 * unit, 48 * unit};
+    l.titleSize = (two ? 20 : 25) * unit;
+    l.artistSize = std::max(12 * s, 14 * unit);
+    l.leastTitle = 15 * unit;
+    l.small = std::max(10 * s, 11 * unit);
+    l.sign = 15 * unit;
+    l.room = l.title.y;
+    const float b = two ? e : l.heart.x + 52 * unit;
+    l.signs[Layout::Back] = {b, keys - 16 * unit, 32 * unit, 32 * unit};
+    l.signs[Layout::Play] = {b + 40 * unit, keys - 22 * unit, 44 * unit, 44 * unit};
+    l.signs[Layout::Forth] = {b + 92 * unit, keys - 16 * unit, 32 * unit, 32 * unit};
+    l.signs[Layout::Shuffle] = {stop, keys - 15 * unit, 30 * unit, 30 * unit};
+    l.signs[Layout::Repeat] = {v - 44 * unit, keys - 15 * unit, 30 * unit, 30 * unit};
+    l.volume = {v, keys - 13 * unit, right - v, 26 * unit};
+    l.rail = {v + 28 * s, keys - 1.5f * s, right - v - 28 * s, 3 * s};
+    const float a = two ? l.heart.x + 45 * s : b + 150 * unit;
+    const float length = (two ? right : stop - 26 * unit) - a;
+    l.line = {a, y - 27 * unit, length, (two ? 36 : 46) * unit};
+    l.elapsed = {a, y + (two ? 11 : 23) * unit, length / 2, 14 * unit};
+    l.total = {a + length / 2, l.elapsed.y, length / 2, l.elapsed.h};
+    l.note = two ? Box{e, h - 15 * s, w - 2 * e, 14 * s} : Box{start, y + 29 * unit, a - start - 8 * s, 16 * unit};
+    const float top = 48 * s;
+    l.rows = {e, top, w - 2 * e, l.art.y - top - 8 * s};
+    return l;
 }

@@ -23,7 +23,7 @@ const char *const both = R"glsl(
 in vec2 uv, at;
 out vec4 o;
 uniform vec4 place;
-uniform vec3 ink, accent;
+uniform vec3 accent;
 uniform float unit, seen;
 void over(inout vec4 under, vec3 c, float much) { under = under * (1. - much) + vec4(c, 1.) * much; }
 vec3 toneAt(vec2 u) { vec2 T = sheet(u); return mix(texture(toneWas, T).rgb, texture(tone, T).rgb, change); }
@@ -32,7 +32,7 @@ vec3 molten(vec2 u, vec2 lean, vec2 lit, float mirrors, float least, float words
 {
     vec2 m = u + lean * mirrors / size;
     Look l = look(m);
-    vec4 d = texture(colour, since(m));
+    vec4 d = inked(m);
     float bright = max(mix(l.light, l.soft, .5), least);
     vec2 n = lit + l.lean * .22 * (1. - words);
     n /= max(1., length(n) * 1.02);
@@ -81,7 +81,7 @@ vec3 round_(vec2 p)
 vec3 river(vec2 u, vec2 more)
 {
     Look l = look(u);
-    vec4 d = texture(colour, since(u));
+    vec4 d = inked(u);
     vec2 n = l.lean / sqrt(max(1. - dot(l.lean, l.lean), .01)) + more;
     l.lean = n / sqrt(1. + dot(n, n));
     l.light = mix(l.light, max(l.light, l.soft), min(1., length(more)));
@@ -153,12 +153,12 @@ void main()
 // In pixels, from the middle of its upper edge: a thin sheet of the river's metal, calm enough to write on.
 const char *const paperText = R"glsl(
 uniform vec4 page; // its width, how far it is unrolled, the roll's thickness
-float flatly(vec4 g) { return clamp((g.y - g.z) / (4. * g.z), 0., 1.); }
 void main()
 {
     Look l = look(uv);
     vec2 w = waked(uv), p = at + (l.lean * 2. + w / (1. + length(w)) * 4.) * unit;
-    float half_ = page.x * .5 + flatly(page) * unit * (3.5 * sin(p.y / unit * .013 + 1.) + 2. * sin(p.y / unit * .031 + (p.x < 0. ? 0. : 2.))), r = page.z * .5, end = page.y - r, flat_ = clamp((page.y - page.z) / (4. * page.z), 0., 1.);
+    float flat_ = clamp((page.y - page.z) / (4. * page.z), 0., 1.);
+    float half_ = page.x * .5 + flat_ * unit * (3.5 * sin(p.y / unit * .013 + 1.) + 2. * sin(p.y / unit * .031 + (p.x < 0. ? 0. : 2.))), r = page.z * .5, end = page.y - r;
     p.y -= flat_ * unit * (2.5 * sin(p.x / unit * .011 + 2.) + 1.5 * sin(p.x / unit * .027));
     float inX = abs(p.x) - half_, up_ = length(max(vec2(inX, -p.y) + 7. * unit, 0.)) - 7. * unit, sheet_ = max(max(max(inX, -p.y), up_), p.y - end), roll = max(inX - .5 * unit, abs(p.y - end) - r);
     float on = clamp(.5 - sheet_, 0., 1.) * step(.001, flat_), rolled = clamp(.5 - roll, 0., 1.), out_ = max(min(sheet_, roll), 0.);
@@ -206,13 +206,12 @@ void Glass::close()
     points_ = 0;
 }
 
-void Glass::begin(world::World &world, world::Program &p, float seen, const world::Colour &ink, const world::Colour &accent, float unit)
+void Glass::begin(world::World &world, world::Program &p, float seen, const world::Colour &accent, float unit)
 {
     glBindVertexArray(points_);
     glEnable(GL_BLEND);
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     world.share(p);
-    glUniform3f(p["ink"], ink[0], ink[1], ink[2]);
     glUniform3f(p["accent"], accent[0], accent[1], accent[2]);
     glUniform1f(p["unit"], unit);
     glUniform1f(p["seen"], seen);
@@ -225,11 +224,11 @@ void Glass::end()
     glBindVertexArray(0);
 }
 
-void Glass::paint(world::World &world, const Bottle &b, const world::Colour &ink, const world::Colour &accent, float unit, double time)
+void Glass::paint(world::World &world, const Bottle &b, const world::Colour &accent, float unit, double time)
 {
     if (b.seen <= .004f || b.along <= 1)
         return;
-    begin(world, bottle_, b.seen, ink, accent, unit);
+    begin(world, bottle_, b.seen, accent, unit);
     glUniform4f(bottle_["place"], b.x, b.y, b.along, 0);
     glUniform4f(bottle_["reach"], -1, -1, 1, 1);
     glUniform4f(bottle_["state"], b.cork, b.slides, b.lit, b.water);
@@ -240,11 +239,11 @@ void Glass::paint(world::World &world, const Bottle &b, const world::Colour &ink
     end();
 }
 
-void Glass::paint(world::World &world, const Paper &s, const world::Colour &ink, const world::Colour &accent, float unit)
+void Glass::paint(world::World &world, const Paper &s, const world::Colour &accent, float unit)
 {
     if (s.seen <= .004f || s.w <= 1)
         return;
-    begin(world, paper_, s.seen, ink, accent, unit);
+    begin(world, paper_, s.seen, accent, unit);
     const float edge = 60 * unit;
     glUniform4f(paper_["place"], s.x, s.y, 1, s.turn);
     glUniform4f(paper_["reach"], -s.w / 2 - edge, -edge, s.w / 2 + edge, s.h + edge);

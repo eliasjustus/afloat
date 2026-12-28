@@ -207,6 +207,11 @@ func parse(raw []byte) ([]library.Place, error) {
 	if err := json.Unmarshal(raw, &whole); err != nil {
 		return nil, errors.New("YouTube: unreadable answer")
 	}
+	return songsIn(whole), nil
+}
+
+// songsIn walks search and playlist responses in display order.
+func songsIn(whole any) []library.Place {
 	var out []library.Place
 	var walk func(any)
 	walk = func(v any) {
@@ -236,7 +241,7 @@ func parse(raw []byte) ([]library.Place, error) {
 		}
 	}
 	walk(whole)
-	return out, nil
+	return out
 }
 
 func (it item) track() (library.Place, bool) {

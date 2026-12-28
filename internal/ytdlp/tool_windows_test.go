@@ -58,4 +58,9 @@ func archive(exe []byte) []byte {
 
 func needs(*testing.T, string) {}
 
-func another(string) bool { return false }
+// another is as if Smart App Control had been turned on or off.
+func another(string) bool {
+	was := guarded()
+	guarded = func() bool { return !was }
+	return true
+}

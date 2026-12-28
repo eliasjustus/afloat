@@ -1,7 +1,7 @@
 // Package player is Afloat without a window: it plays the queue, passes
 // from a place that fails to another one of the same song, keeps music
 // coming, and remembers where it was. What it does is asked of it through
-// Control, by the commands now and by a window later.
+// Control, by commands and the window.
 package player
 
 import (
@@ -30,6 +30,7 @@ type Sound interface {
 	LoadAfterEnd(engine.Source, bool) uint64
 	Prepare(*engine.Plan) (engine.Event, bool)
 	LookAhead(uint64, string) bool
+	Poise(src engine.Source, near ...string)
 	TakeSwitch(uint64) (engine.Event, bool)
 	SetPaused(bool)
 	SeekTo(uint64, time.Duration) bool
@@ -71,11 +72,18 @@ const (
 	soughtFor     = 24 * time.Hour   // a song that is known by name only is found nowhere
 	keepPlace     = 30 * time.Second // how often the place in a song is saved while it plays
 	keepLibrary   = 2 * time.Second  // changes to the library are saved together
+	keepRead      = 20 * time.Second // so is what files say of themselves, which can be read again
 )
 
 // A song that no place gives for want of a connection is tried again after
-// these waits. After that it stops, and playing is the listener's again.
+// these waits, then every retryEvery. Once that went on for retryFor it stops,
+// and playing is the listener's again: nobody expects music after so long.
 var retryWaits = []time.Duration{3 * time.Second, 12 * time.Second}
+
+const (
+	retryEvery = 20 * time.Second
+	retryFor   = 10 * time.Minute
+)
 
 // Player holds the queue and what plays. All its methods belong to one
 // goroutine, the one Post runs functions on.
@@ -103,6 +111,7 @@ type Player struct {
 	aside           []library.Key            // similar songs that wait while the list begins anew
 	noMoreFiles     uint64                   // the entry behind which no other file was found
 	silent          func(library.Place) bool // of a file: it is known to have no sound
+	kit             func() source.Tool       // the program that is kept up to date
 	waiting         bool                     // the queue has run out and more is asked for
 	asks            int                      // how often in a row that failed
 	gaveUp          error                    // why it isn't asked for any more
@@ -110,11 +119,13 @@ type Player struct {
 	back            backPlace
 	note            string
 	unplayable      unplayable
-	Heard           func(time.Duration) // music that was listened to
-	missing         map[string]bool     // folders that weren't there when playing stopped for one
+	Heard           func(time.Duration)    // music that was listened to
+	missing         map[string]bool        // folders that weren't there when playing stopped for one
+	looking         map[string]chan string // the folders whose drive hasn't answered yet, and where it will
 
 	heardAt   time.Duration
 	heardTime time.Time
+	still     bool // nothing more of the song comes, though it was to play
 	listened  time.Duration
 	counted   bool
 	afterSeek bool
@@ -131,9 +142,11 @@ type Player struct {
 	nobody    time.Time                 // none before then: every source is turned off
 	over      int                       // songs passed over since music was last heard
 	savedAt   time.Time
+	kept      string // the mark of the queue that was saved last, "" before one was
 	unsaved   dirty
 	saving    func() // stops the timer to save the library
-	soon      bool   // songs that may not be named any more are counted in a moment
+	savesAt   time.Time
+	soon      bool // songs that may not be named any more are counted in a moment
 	settings  func() ([]byte, error)
 	telling   map[*telling]bool
 	closed    bool
@@ -145,7 +158,9 @@ type Player struct {
 // waited for. Work under way for it ends with it.
 type try struct {
 	entry   uint64
-	chosen  bool // by the listener: then an excerpt plays, and a locked place is tried again
+	part    library.Key // the place that turned out to give only an excerpt
+	partly  bool        // it is what is left
+	chosen  bool        // by the listener: then an excerpt plays, and a locked place is tried again
 	tried   map[library.Key]bool
 	again   map[library.Key]bool
 	broken  error  // some place could not be reached
@@ -154,15 +169,20 @@ type try struct {
 	refused bool   // some source answered that it doesn't give the song: there is a connection
 	denied  bool   // one of them for other reasons than that it is locked
 	waits   int
-	lost    int  // places that were found for it and are gone
-	looking bool // for other places
-	probed  bool // a source was asked whether it is there, in this round
+	since   time.Time // when the first of them began, by the clock on the wall: a computer that slept counts as away
+	broke   int       // how often it began to play and broke off at once
+	lost    int       // places that were found for it and are gone
+	looking bool      // for other places
+	probed  bool      // a source was asked whether it is there, in this round
 	probing bool
 	asked   bool          // they were looked for in this round
 	from    time.Duration // where the last load began
 	ctx     context.Context
 	stop    func()
 }
+
+// gone is for how long there has been no connection for it.
+func (t *try) gone() time.Duration { return time.Now().Round(0).Sub(t.since.Round(0)) }
 
 // telling is something under way that names the song at k outside.
 type telling struct {
@@ -187,7 +207,7 @@ type refill struct {
 func New(ctx context.Context, sound Sound, out Outside, l *library.Library, q *library.Queue, offset time.Duration,
 	post func(func()), save func(string, []byte), log *slog.Logger) *Player {
 	p := &Player{Library: l, Queue: q, ctx: ctx, sound: sound, out: out, post: post, save: save, log: log,
-		paused: true, position: max(0, offset), finding: map[library.Key]bool{}, found: map[library.Key]time.Time{}, refilled: map[uint64]bool{}, missing: map[string]bool{}, telling: map[*telling]bool{}}
+		paused: true, position: max(0, offset), finding: map[library.Key]bool{}, found: map[library.Key]time.Time{}, refilled: map[uint64]bool{}, missing: map[string]bool{}, looking: map[string]chan string{}, telling: map[*telling]bool{}}
 	p.anew()
 	l.Unlock(time.Now().Add(-lockedFor))
 	if e, ok := q.Current(); ok {
@@ -231,10 +251,19 @@ func (p *Player) PlayAll(keys []library.Key, i int, of library.Origin) {
 	p.begin(0, false, true, false)
 }
 
+// settleSong follows a switch that the sound has made but not told us
+// about yet, even if it happened while we waited for the position.
+func (p *Player) settleSong() {
+	p.account(p.sound.Settle)
+	if p.takeSwitch() {
+		p.account(p.sound.Settle)
+	}
+}
+
 // leaving is where the song stands that is left now, below zero where the
 // queue is over.
 func (p *Player) leaving() time.Duration {
-	p.account(p.sound.Settle)
+	p.settleSong()
 	over := p.Queue.Left() == 0 && p.length > 0 && p.position >= p.length-time.Second // as after a restart
 	if p.atEnd || p.waiting || over {
 		return -1
@@ -261,6 +290,39 @@ func (p *Player) PlayNow(k library.Key) {
 	p.anew()
 	p.Queue.PlayNow(k, p.leaving())
 	p.begin(0, false, true, false)
+}
+
+// Point has the song at k opened, as the listener points at it: a press then
+// has its sound at once, and those near it looked up. Nothing is looked for or
+// said about them otherwise, and where a press would first have to find the
+// song nothing is done.
+func (p *Player) Point(k library.Key, near ...library.Key) {
+	if p.closed || p.gen != 0 && k == p.current().Key { // it is in hand by itself where the queue is shown
+		return
+	}
+	if time.Now().Before(p.quiet) || time.Now().Before(p.noFinds) { // a source asked for it
+		return
+	}
+	opens := func(k library.Key) (src engine.Source) {
+		if !p.Library.Has(k) || p.gen != 0 && k == p.current().Key {
+			return src
+		}
+		if at := p.places(k, true); len(at) > 0 {
+			if o := p.Library.Place(at[0]); o.Whole() {
+				src = engine.Source{Location: where(o), Duration: o.Length}
+			}
+		}
+		return src
+	}
+	var others []string
+	for _, k := range near[:min(len(near), 3)] {
+		if src := opens(k); src.Location != "" {
+			others = append(others, src.Location)
+		}
+	}
+	if src := opens(k); src.Location != "" || len(others) > 0 {
+		p.sound.Poise(src, others...)
+	}
 }
 
 // Back goes on in the list that was left, where it was left.
@@ -363,6 +425,8 @@ func (p *Player) Play() {
 	}
 }
 
+const trying = ". Trying again…" // what a note ends with while that is so
+
 // Pause stands still. A song that is only waited for is not tried further.
 func (p *Player) Pause() {
 	if p.paused || p.closed {
@@ -382,17 +446,20 @@ func (p *Player) Pause() {
 	default:
 		p.paused = true
 	}
+	if strings.HasSuffix(p.note, trying) { // nothing is any more
+		p.note = ""
+	}
 }
 
 // Next and Previous are the steps through the queue.
 func (p *Player) Next() {
-	p.account(p.sound.Settle)
+	p.settleSong()
 	p.note, p.over = "", 0
 	p.follow(p.Queue.Next(), p.waiting && p.paused, false)
 }
 
 func (p *Player) Previous() {
-	p.account(p.sound.Settle)
+	p.settleSong()
 	p.note, p.over = "", 0
 	p.back = backPlace{p.position, p.listened, p.counted}
 	if p.listened > 3*time.Second { // also where it was sought back since
@@ -469,9 +536,19 @@ func (p *Player) SetAutoplay(on bool) {
 // Changed is called after a change to the library: it is saved soon.
 func (p *Player) Changed() {
 	p.changed()
-	if p.saving == nil && !p.closed {
-		p.saving = p.after(p.ctx, keepLibrary, func() { p.unsaved.library = true })
+	p.saveWithin(keepLibrary)
+}
+
+// saveWithin has the library saved after that while, or sooner if it was to be.
+func (p *Player) saveWithin(wait time.Duration) {
+	at := time.Now().Add(wait)
+	if p.closed || p.saving != nil && !at.Before(p.savesAt) {
+		return
 	}
+	if p.saving != nil {
+		p.saving()
+	}
+	p.saving, p.savesAt = p.after(p.ctx, wait, func() { p.unsaved.library = true }), at
 }
 
 // Asked is Changed for what the listener did: it is saved with this turn.
@@ -519,7 +596,7 @@ func (p *Player) tells(ctx context.Context, k library.Key) (its context.Context,
 // --- the end of a turn ---
 
 // dirty says what this turn has changed.
-type dirty struct{ queue, library, settings bool }
+type dirty struct{ queue, place, library, settings bool }
 
 // EndTurn is called on the loop after all that is done there. What follows
 // from a change is done here and nowhere else: the next song is made ready,
@@ -563,10 +640,17 @@ func (p *Player) store() {
 		raw, err := p.Library.Encode(p.Queue.Save().All())
 		p.write("library", raw, err)
 	}
-	if p.unsaved.queue {
+	if p.unsaved.queue || p.unsaved.place && p.kept == "" {
 		p.savedAt = time.Now()
 		raw, err := state.EncodeQueue(p.Library, p.Queue.Save(), p.position)
 		p.write("queue", raw, err)
+		if p.kept = ""; err == nil {
+			p.kept = state.Mark(raw)
+		}
+	} else if p.unsaved.place {
+		p.savedAt = time.Now()
+		raw, err := state.EncodePlace(p.kept, p.position)
+		p.write("place", raw, err)
 	}
 	if p.unsaved.settings {
 		raw, err := p.settings()
@@ -706,6 +790,12 @@ func (p *Player) open(natural bool) {
 			}
 		}
 	}
+	if k := t.part; k != "" && t.chosen && !t.partly { // better than nothing
+		t.partly = true
+		delete(t.tried, k)
+		p.open(natural)
+		return
+	}
 	if _, named := p.nameOnly(e.Key); named && t.broken != nil && classify(t.broken) != passing && !p.paused && (!errors.Is(t.broken, errLater) || time.Now().Before(p.noFinds)) {
 		// Nobody can be asked for it now. Those behind it that have a place play.
 		if p.beyond("") {
@@ -794,7 +884,7 @@ func (p *Player) here(k library.Key) bool {
 }
 
 // probe asks the source that doesn't give the song about it, to know whether
-// there is a connection at all.
+// there is a connection at all, or whether the song is still public.
 func (p *Player) probe(t *try, at library.Place) {
 	t.probed, t.probing, t.looking = true, true, true
 	p.unsaved.queue = true
@@ -811,6 +901,9 @@ func (p *Player) probe(t *try, at library.Place) {
 			if err == nil || source.KindOf(err) == source.Missing { // no other answer says anything of the song
 				p.Library.Answered(at.Key, got)
 				p.Changed()
+				if now := p.Library.Place(at.Key); now.Public && now.Address != at.Address { // it moved
+					delete(t.tried, at.Key)
+				}
 			}
 			p.open(false)
 		})
@@ -1070,9 +1163,10 @@ func (p *Player) current() library.Entry {
 	return e
 }
 
-// retry waits and tries all places again. After the last wait, or where a
-// source asks for quiet, the song keeps its place and playing stops, unless
-// another source did answer: then the songs after it are likely to play.
+// retry waits and tries all places again. When that has gone on for retryFor,
+// or where a source asks for quiet, the song keeps its place and playing stops.
+// If another source did answer, the songs after it are likely to play: then it
+// is passed over after the first waits.
 func (p *Player) retry(t *try) {
 	if now := time.Now(); errors.Is(t.broken, errLater) && !p.paused && !now.Before(p.noFinds) {
 		// No source asked for quiet: it is looked for as soon as the minute allows.
@@ -1089,18 +1183,32 @@ func (p *Player) retry(t *try) {
 		})
 		return
 	}
-	if p.paused || t.waits >= len(retryWaits) || classify(t.broken) != passing {
-		if !p.passOver(t) {
-			p.hold(t.broken)
-		}
-		return
+	if t.waits == 0 {
+		t.since = time.Now()
 	}
-	wait := retryWaits[t.waits]
+	wait := retryEvery
+	if t.waits < len(retryWaits) {
+		wait = retryWaits[t.waits]
+	}
+	passes := !p.paused && classify(t.broken) == passing
+	if !passes || t.waits >= len(retryWaits) {
+		if p.passOver(t) {
+			return
+		}
+		if !passes || t.broke > len(retryWaits) || t.gone()+wait > retryFor {
+			p.hold(t.broken)
+			return
+		}
+	}
 	t.waits++
-	p.note = cmp.Or(t.down, "No connection") + ". Trying again…"
+	p.note = cmp.Or(t.down, "No connection") + trying
+	broken, down := t.broken, t.down
 	t.broken, t.down = nil, ""
 	p.after(t.ctx, wait, func() {
-		if p.try == t {
+		if p.try == t && !p.paused && t.gone() > retryFor { // the computer slept meanwhile
+			t.broken, t.down = broken, down
+			p.hold(broken)
+		} else if p.try == t {
 			clear(t.tried)
 			t.asked, t.refused, t.probed, p.note = false, false, false, ""
 			p.open(false)
@@ -1115,6 +1223,8 @@ func (p *Player) hold(err error) {
 		p.note = p.try.down + ". Play goes on from here."
 	case class == silent:
 		p.note = "There is no sound output. Play goes on from here."
+	case class == full:
+		p.note = "This computer's disk or memory is full, so no song can be opened. Play goes on from here."
 	case class == away:
 		p.note = "The file isn't there. Is its drive connected? Play goes on from here."
 	case errors.Is(err, errLater) && !time.Now().Before(p.noFinds): // it stands still, and is looked for once it is to play
@@ -1144,7 +1254,7 @@ func (p *Player) pass() {
 	at := p.Library.Place(e.Key)
 	why := ""
 	if p.try != nil && p.try.lacks != "" {
-		why = ", " + p.try.lacks + " isn't installed"
+		why = ", " + p.without(p.try.lacks)
 	} else if p.try != nil && p.try.down != "" {
 		why = ", " + p.try.down
 	} else if !at.Locked.IsZero() {
@@ -1161,7 +1271,7 @@ func (p *Player) pass() {
 		}
 	}
 	// Worth a word to Afloat's makers is what nothing explains that will be over or that the listener can change.
-	if t := p.try; t != nil && t.broken == nil && t.down == "" && t.lacks == "" && (why == "" || why == ", only encrypted") && folderGone(e.Key) == "" {
+	if t := p.try; t != nil && t.broken == nil && t.down == "" && t.lacks == "" && (why == "" || why == ", only encrypted") && p.folderGone(e.Key) == "" {
 		p.unplayable = unplayable{p.unplayable.n + 1, e.Key, t.denied}
 	}
 	couldNot := "Could not play" + why + ": "
@@ -1189,6 +1299,21 @@ func (p *Player) pass() {
 	}
 }
 
+// without says why a program that a place needs isn't here, as part of a
+// sentence.
+func (p *Player) without(program string) string {
+	if p.kit != nil {
+		if t := p.kit(); t.Program == program && t.Kept && t.Trouble != "" { // the rest stands with its source
+			why, _, _ := strings.Cut(strings.TrimSuffix(t.Trouble, "."), ". ")
+			if rest, the := strings.CutPrefix(why, "The "); the {
+				why = "the " + rest
+			}
+			return strings.ReplaceAll(why, ": ", ", ")
+		}
+	}
+	return program + " isn't installed"
+}
+
 // failed goes on after the place that was loaded gave nothing, or no more.
 func (p *Player) failed(err error) {
 	t, k := p.try, p.at
@@ -1196,14 +1321,16 @@ func (p *Player) failed(err error) {
 	if p.position > t.from+10*time.Second { // it played well until here
 		clear(t.tried)
 		clear(t.again)
-		t.waits, t.refused = 0, false
+		t.waits, t.broke, t.refused = 0, 0, false
+	} else if p.started {
+		t.broke++
 	}
 	p.log.Info("a place failed", "place", k, "at", p.position, "err", err)
-	if class == silent {
+	if class == silent || class == full { // the next one would do no better
 		p.hold(err)
 		return
 	}
-	if gone := folderGone(k); gone != "" {
+	if gone := p.folderGone(k); gone != "" {
 		// Once is enough: a listener who went on doesn't want to stop at
 		// every song of it.
 		if err, class = errAway, away; p.missing[gone] && !t.chosen {
@@ -1213,10 +1340,14 @@ func (p *Player) failed(err error) {
 	}
 	over := errors.Is(err, io.EOF) && p.position > 0 // it has no more than was heard
 	switch {
+	case errors.Is(err, source.ErrExcerpt) && t.part == "": // the whole song may be elsewhere
+		p.Library.SetPreview(k, true)
+		p.Changed()
+		t.tried[k], t.again[k], t.refused, t.part = true, true, true, k
 	case (over && class != away || class == unclear) && !t.again[k]:
 		t.again[k] = true
 	case over && class != away:
-		p.follow(p.Queue.Ended(), false, false)
+		p.follow(p.Queue.Ended(), p.paused, false)
 		return
 	case (class == passing || class == limited) && library.Outside(k.Source()):
 		// Trouble at a source from outside is its own: the others' songs play on.
@@ -1253,6 +1384,11 @@ func (p *Player) failed(err error) {
 		t.tried[k], t.refused = true, t.refused || class == refused && k.Source() != library.File
 		t.denied = t.denied || class == refused
 		if class == refused && p.answers(k) && notThere(err) { // or private by now
+			if p.Library.Doubt(k) && !t.probed { // or its artist goes by another name
+				p.hidden()
+				p.probe(t, p.Library.Place(k))
+				return
+			}
 			p.Library.Answered(k, nil)
 			p.hidden()
 		}
@@ -1281,27 +1417,59 @@ func (p *Player) beyond(id library.Source) bool {
 	return false
 }
 
+const driveAnswers = 500 * time.Millisecond // what it is asked for else is long known to the system
+
+// stat may never come back, from a network drive that went away say.
+var stat = os.Stat
+
 // folderGone is the uppermost folder on the way to a file that isn't there,
-// or nothing while the file's own folder is.
-func folderGone(k library.Key) (gone string) {
+// or nothing while the file's own folder is. One whose drive doesn't answer
+// isn't there: all of the player waits here meanwhile.
+func (p *Player) folderGone(k library.Key) string {
 	if k.Source() != library.File {
 		return ""
 	}
-	for dir := filepath.Dir(k.ID()); ; dir = filepath.Dir(dir) {
-		if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
-			return gone
-		}
-		gone = dir
+	its := filepath.Dir(k.ID())
+	is := p.looking[its]
+	if is == nil || len(is) > 0 { // what came too late may be long over
+		is = make(chan string, 1)
+		go func() {
+			gone := ""
+			for dir := its; ; dir = filepath.Dir(dir) {
+				if _, err := stat(dir); !errors.Is(err, fs.ErrNotExist) {
+					is <- gone
+					return
+				}
+				gone = dir
+			}
+		}()
 	}
+	select {
+	case gone := <-is:
+		delete(p.looking, its)
+		return gone
+	case <-time.After(driveAnswers):
+	}
+	p.looking[its] = is
+	for other, is := range p.looking { // most likely on the same drive
+		if len(is) == 0 && p.missing[other] {
+			return other
+		}
+	}
+	return its
 }
 
-// Locked is told when a page turned out to be offered only encrypted, also
-// where only the next song was looked up.
-func (p *Player) Locked(page string) {
+// NotWhole is told when a page turned out to be offered only encrypted, or only
+// an excerpt of it, also where only the next song was looked up.
+func (p *Player) NotWhole(page string, excerpt bool) {
 	for _, e := range p.Queue.Entries()[max(0, p.Queue.Pos()):] {
 		for _, k := range p.Library.Places(e.Key) { // a name plays at another one
-			if at := p.Library.Place(k); at.Address == page && at.Locked.IsZero() {
-				p.Library.SetLocked(k, time.Now())
+			if at := p.Library.Place(k); at.Address == page && at.Whole() {
+				if excerpt {
+					p.Library.SetPreview(k, true)
+				} else {
+					p.Library.SetLocked(k, time.Now())
+				}
 				p.Changed()
 				return
 			}
@@ -1369,6 +1537,9 @@ func (p *Player) nowPlays() {
 	p.updateLength()
 }
 
+// opening says that a song is being opened, and hasn't sounded yet.
+func (p *Player) opening() bool { return p.gen != 0 && !p.started && !p.paused }
+
 // Busy says that Tick has something to do.
 func (p *Player) Busy() bool { return !p.closed && !p.paused && (p.started || p.waiting) }
 
@@ -1378,7 +1549,7 @@ func (p *Player) Tick() {
 	if p.started && !p.paused {
 		p.account(func(time.Duration) engine.Reading { return p.sound.Heard() })
 		if time.Since(p.savedAt) >= keepPlace {
-			p.unsaved.queue = true
+			p.unsaved.place = true
 		}
 		p.autoplay() // a source may have had its quiet
 	}
@@ -1392,6 +1563,7 @@ func (p *Player) account(read func(time.Duration) engine.Reading) {
 		return
 	}
 	if r := read(20 * time.Millisecond); r.Gen == p.gen {
+		p.still = r.Still >= standsStill
 		p.updateLength()
 		p.position = max(0, r.Pos)
 		if p.length > 0 {
@@ -1416,6 +1588,10 @@ func (p *Player) hear(pos time.Duration) {
 	// A seek isn't listening: a step larger than the time that passed isn't counted.
 	if d := pos - p.heardAt; d > 0 && (!p.afterSeek || d <= now.Sub(p.heardTime)+time.Second) {
 		p.listened += d
+		if pos > time.Minute && p.Library.Place(p.at).Preview { // no excerpt is that long: all of it is offered again
+			p.Library.SetPreview(p.at, false)
+			p.Changed()
+		}
 		if p.Heard != nil {
 			p.Heard(d)
 		}
@@ -1437,7 +1613,7 @@ func (p *Player) hear(pos time.Duration) {
 // known place plays whole. The queue stays as it is.
 func (p *Player) following(natural bool) (library.Entry, library.Key, bool) {
 	q := p.Queue.Copy()
-	o := library.Play
+	var o library.Outcome
 	if natural {
 		o = q.Ended()
 	} else {
@@ -1589,12 +1765,21 @@ type Status struct {
 	Note     string
 }
 
+// standsStill is how long nothing new of a song may come before that is said.
+const standsStill = 3 * time.Second
+
 // Now reports it.
 func (p *Player) Now() Status {
 	if p.started && !p.paused {
 		p.account(func(time.Duration) engine.Reading { return p.sound.Heard() })
 	}
 	s := Status{Playing: p.started && !p.paused, Waiting: !p.paused && !p.started, Position: p.position, Length: p.length, Note: p.note}
+	if s.Playing && p.still {
+		s.Playing, s.Waiting = false, true
+		if s.Note == "" {
+			s.Note = "Waiting for the rest of the song…"
+		}
+	}
 	if e, ok := p.Queue.Current(); ok {
 		s.Song = p.Library.Place(e.Key)
 		if s.At = p.at; p.gen == 0 {

@@ -7,13 +7,13 @@ import (
 	"io"
 	"math"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"afloat/internal/patient"
 )
 
 func TestPlantedSeekStartsFinalSecond(t *testing.T) {
@@ -61,7 +61,7 @@ func plantedSeekEvent(t *testing.T, r *rig, kind Kind) {
 		if e.Kind != kind || e.Err != nil {
 			t.Fatalf("playback event %v (%v), want %v", e.Kind, e.Err, kind)
 		}
-	case <-time.After(time.Second):
+	case <-patient.Context(t, time.Second).Done():
 		t.Fatalf("no playback event %v", kind)
 	}
 }
@@ -70,7 +70,7 @@ func plantedResume(t *testing.T, r *rig, n int) [][2]float64 {
 	t.Helper()
 	from := r.f.count()
 	r.p.SetPaused(false)
-	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+	for over := patient.For(time.Second); !over(); time.Sleep(time.Millisecond) {
 		heard := r.f.heardFrom(from)
 		for i, frame := range heard {
 			if frame != [2]float64{} {
@@ -154,7 +154,7 @@ func TestPlantedProgressivePlaybackStaysContinuous(t *testing.T) {
 	for _, mode := range []string{"cut_range", "repeated_whole_file_cuts", "short_range"} {
 		t.Run(mode, func(t *testing.T) {
 			r := makeRig(t, false, nil)
-			data := plantedFixture(t, "short.wav")
+			data := formsFixture(t, "short.wav")
 			var answers atomic.Int32
 			r.s.setHook(func(w http.ResponseWriter, req *http.Request) bool {
 				if req.URL.Path != "/short.wav" {
@@ -214,17 +214,8 @@ func plantedCut(w http.ResponseWriter, prefix []byte) {
 	panic(http.ErrAbortHandler)
 }
 
-func plantedFixture(t *testing.T, name string) []byte {
-	t.Helper()
-	data, err := os.ReadFile(filepath.Join(fixtures(t), name))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return data
-}
-
 func TestPlantedMP3SeekIgnoresMetadata(t *testing.T) {
-	data := plantedFixture(t, "src.mp3")
+	data := formsFixture(t, "src.mp3")
 	if len(data) < 10 || string(data[:3]) != "ID3" {
 		t.Fatal("MP3 fixture has no ID3 header")
 	}

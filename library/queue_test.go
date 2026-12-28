@@ -86,14 +86,14 @@ func TestQueueRules(t *testing.T) {
 		{"end/one/last", RepeatOne, 2, ended, Play, 2},
 		{"end/all/middle", RepeatAll, 1, ended, Play, 2},
 		{"end/all/last", RepeatAll, 2, ended, Play, 0},
-		// n: as natural end, but repeat one doesn't hold.
+		// Next: as natural end, but repeat one doesn't hold.
 		{"n/off/middle", RepeatOff, 1, next, Play, 2},
 		{"n/off/last", RepeatOff, 2, next, EndOfQueue, 2},
 		{"n/one/middle", RepeatOne, 1, next, Play, 2},
 		{"n/one/last", RepeatOne, 2, next, EndOfQueue, 2},
 		{"n/all/middle", RepeatAll, 1, next, Play, 2},
 		{"n/all/last", RepeatAll, 2, next, Play, 0},
-		// p: restart after more than 3 s, else previous, or restart the first.
+		// Previous: restart after more than 3 s, else previous, or restart the first.
 		{"p/off/late", RepeatOff, 1, prevAt(3100 * time.Millisecond), Play, 1},
 		{"p/off/early", RepeatOff, 1, prevAt(3 * time.Second), Play, 0},
 		{"p/off/first", RepeatOff, 0, prevAt(time.Second), Play, 0},

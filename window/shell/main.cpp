@@ -3,7 +3,12 @@
 #include "window.h"
 #include <QDir>
 #include <QFontDatabase>
+#ifdef INVENTED
 #include <QGuiApplication>
+#else
+#include "tray.h"
+#include <QApplication>
+#endif
 #include <cstdio>
 #include <cstring>
 
@@ -24,7 +29,12 @@ int main(int n, char **a)
 #ifdef _WIN32 // one button in the taskbar with what the start menu opens (internal/programs)
     SetCurrentProcessExplicitAppUserModelID(L"Afloat.Afloat");
 #endif
+#ifdef INVENTED
     QGuiApplication app(n, a);
+#else
+    QApplication app(n, a);
+    app.setQuitOnLastWindowClosed(false); // the player answers a close, including while the tray menu is open
+#endif
     app.setApplicationName("Afloat");
     app.setDesktopFileName("afloat");
 #ifdef INVENTED // for looking: a library that isn't there, its pictures from a folder
@@ -56,10 +66,15 @@ int main(int n, char **a)
     QObject::connect(&again, &QTimer::timeout, &app, [&] { player.open(socket); });
     QObject::connect(&player, &Player::closed, &again, qOverload<>(&QTimer::start));
     QObject::connect(&player, &Player::opened, &again, &QTimer::stop);
-    QObject::connect(&player, &Player::ended, &app, &QCoreApplication::quit);
+    QObject::connect(&player, &Player::ended, &app, [] { QCoreApplication::exit(); });
     QObject::connect(&app, &QCoreApplication::aboutToQuit, &window, [&] { window.scene.ends(); });
     player.open(socket);
+#ifdef INVENTED
+    window.remember({}); // first and bare are preview modes, never file names
+#else
     window.remember(app.arguments().value(2));
+    Tray tray(window, player);
+#endif
     window.show();
     return app.exec();
 }

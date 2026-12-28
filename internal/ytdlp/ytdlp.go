@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 
@@ -129,24 +128,24 @@ func Prepare(cache, real string) (Copy, error) {
 	if err != nil {
 		return Copy{}, err
 	}
-	if err := unzipTo(zr, tmp); err != nil {
-		os.RemoveAll(tmp)
+	defer func() {
+		if err != nil {
+			os.RemoveAll(tmp)
+		}
+	}()
+	if err = unzipTo(zr, tmp); err != nil {
 		return Copy{}, err
 	}
-	if err := ready(c, tmp); err != nil {
-		os.RemoveAll(tmp)
+	if err = ready(c, tmp); err != nil {
 		return Copy{}, err
 	}
-	if err := toDisk(tmp); err != nil {
-		os.RemoveAll(tmp)
+	if err = toDisk(tmp); err != nil {
 		return Copy{}, err
 	}
-	if err := os.Chmod(tmp, 0o755); err != nil {
-		os.RemoveAll(tmp)
+	if err = os.Chmod(tmp, 0o755); err != nil {
 		return Copy{}, err
 	}
-	if err := disk.Rename(tmp, c.app); err != nil {
-		os.RemoveAll(tmp)
+	if err = disk.Rename(tmp, c.app); err != nil {
 		return Copy{}, err
 	}
 	return c, nil
@@ -219,13 +218,4 @@ func removeOthers(root string, keep ...string) {
 			os.RemoveAll(filepath.Join(root, e.Name()))
 		}
 	}
-}
-
-// LookAbs finds name on PATH as an absolute path.
-func LookAbs(name string) (string, error) {
-	p, err := exec.LookPath(name)
-	if err != nil {
-		return "", err
-	}
-	return filepath.Abs(p)
 }

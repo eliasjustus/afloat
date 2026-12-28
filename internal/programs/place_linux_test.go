@@ -205,7 +205,6 @@ func TestHalfADownload(t *testing.T) {
 		t.Errorf("a link is taken: %v", err)
 	}
 	from = download(t, "1.0")
-	os.Remove(p.Folder.in("1.0", "x"))
 	os.Chmod(string(p.Folder), 0o500)
 	defer os.Chmod(string(p.Folder), 0o700)
 	if err := putIn(p, from, "1.0"); !errors.Is(err, fs.ErrPermission) {
@@ -278,5 +277,23 @@ func TestTidyLeavesWhatIsBeingFetched(t *testing.T) {
 	}
 	if gone(); !f.Runs("1.1") || f.Running() != "" {
 		t.Error("the version is gone, or counts as running")
+	}
+}
+
+func TestNewestDownloadWaits(t *testing.T) {
+	p := usual(t, t.TempDir())
+	for _, v := range []string{"1.0", "1.3", "1.2"} {
+		if err := putIn(p, download(t, v), v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if v := p.Folder.At(Next); v != "1.3" {
+		t.Errorf("%s would run first", v)
+	}
+	if err := os.Remove(p.Folder.in("1.3", whole)); err != nil {
+		t.Fatal(err)
+	}
+	if err := putIn(p, download(t, "1.2"), "1.2"); err != nil || p.Folder.At(Next) != "1.2" {
+		t.Errorf("a broken download is in the way: %v, %q", err, p.Folder.At(Next))
 	}
 }

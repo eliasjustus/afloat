@@ -78,7 +78,6 @@ func (b *backend) SetEven(on bool) {
 	b.mu.Unlock()
 	for _, t := range []*track{cur, next} {
 		if t != nil {
-			t.aimLevel()
 			t.measure(0)
 		}
 	}
@@ -99,11 +98,37 @@ func (t *track) aimLevel() (known bool) {
 	return ok
 }
 
-// measure finds a track's loudness, once, after wait: the whole song read by
-// a decoder of its own, as fast as it comes.
+// given is how long the sound is that its source gives. An excerpt and its song
+// have one page, and the caller may know the length of the other.
+func (t *track) given() time.Duration {
+	if long := t.source().length; long > 0 {
+		return long
+	}
+	return t.known
+}
+
+// findDrops gives the track its drops, where they are known.
+func (t *track) findDrops() (known bool) {
+	drops := commands(t.ctx).Drops
+	if drops == nil {
+		return true
+	}
+	found, ok := drops(t.page, t.given())
+	if ok {
+		t.drops.Store(&found)
+	}
+	return ok
+}
+
+// measure finds a track's loudness and its drops, once, after wait: the whole
+// song read by a decoder of its own, as fast as it comes.
 func (t *track) measure(wait time.Duration) {
-	told := commands(t.ctx).Measured
-	if t.aimLevel() || told == nil || !t.measuring.CompareAndSwap(false, true) {
+	c := commands(t.ctx)
+	learnt := func() bool {
+		level, drops := t.aimLevel() || c.Measured == nil, t.findDrops() || c.Dropped == nil
+		return level && drops
+	}
+	if learnt() || !t.measuring.CompareAndSwap(false, true) {
 		return
 	}
 	go func() {
@@ -115,31 +140,36 @@ func (t *track) measure(wait time.Duration) {
 			return
 		case <-timer.C:
 		}
-		if t.aimLevel() {
+		if learnt() {
 			return
 		}
-		if lufs, ok := t.b.loudness(t.ctx, t); ok {
-			told(t.page, lufs)
-			t.aimLevel()
+		long := t.given()
+		loud, drops, ok := t.b.listen(t.ctx, t)
+		if !ok {
+			return
 		}
+		if lufs, ok := loud.integrated(); ok && c.Measured != nil {
+			c.Measured(t.page, lufs)
+		}
+		if c.Dropped != nil {
+			c.Dropped(t.page, long, drops.drops())
+		}
+		learnt()
 	}()
 }
 
-// loudness reads all of t's song. ok is false when it could not be read to
-// its end, or is silent.
-func (b *backend) loudness(ctx context.Context, t *track) (lufs float64, ok bool) {
+// listen reads all of t's song. ok is false when it could not be read to its
+// end.
+func (b *backend) listen(ctx context.Context, t *track) (loud loudnessMeter, drops dropMeter, ok bool) {
 	m := b.newTrack(ctx, t.load, t.page, t.known, t.source(), 0)
 	defer m.close()
 	r, err := m.start(m.ctx, 0)
 	if err != nil {
-		return 0, false
+		return
 	}
 	m.r = r
-	meter := newLoudnessMeter()
-	if m.whole(meter.add) != nil {
-		return 0, false
-	}
-	return meter.integrated()
+	ok = m.whole(func(p [][2]float64) { loud.add(p); drops.add(p) }) == nil
+	return
 }
 
 // whole reads a track that nobody hears to its end, as fast as it comes.
@@ -242,8 +272,6 @@ func (f *kFilter) weigh(x float64) float64 {
 	f.z2, f.z1 = f.z1, z
 	return z
 }
-
-func newLoudnessMeter() *loudnessMeter { return &loudnessMeter{} }
 
 func (m *loudnessMeter) add(p [][2]float64) {
 	for _, s := range p {

@@ -37,6 +37,9 @@ func standsIn() {
 	if bytes.HasSuffix(self, []byte("fails in its place")) && !strings.Contains(os.Getenv("AFLOAT_KEPT"), "afloat-try-") {
 		os.Exit(3)
 	}
+	if _, err := os.Stat(os.Getenv("AFLOAT_STANDS_IN") + "-late"); err == nil {
+		time.Sleep(time.Minute)
+	}
 	of := "one"
 	if bytes.HasSuffix(self, []byte("two")) {
 		of = "two"
@@ -45,6 +48,7 @@ func standsIn() {
 	os.MkdirAll(kept, 0o700)
 	os.WriteFile(filepath.Join(kept, "mine"), []byte("kept"), 0o600)
 	os.WriteFile(filepath.Join(kept, "folders"), []byte(os.Getenv("AFLOAT_CACHE")+"\n"+os.Getenv("AFLOAT_LENT")), 0o600)
+	os.WriteFile(filepath.Join(kept, "songs"), []byte(os.Getenv("AFLOAT_SONGS")), 0o600)
 	s := source.Server{Version: of, Source: source.Source{ID: id, Name: "Stand-in", Search: func(_ context.Context, words string) ([]library.Place, error) {
 		return []library.Place{{Key: library.KeyOf(id, "1"), Address: "https://" + string(id) + ".example/1", Title: of + " " + words}}, nil
 	}}}
@@ -233,6 +237,9 @@ func TestSignInGoesWithItsSource(t *testing.T) {
 			t.Fatal(id, err)
 		}
 		folders, _ := os.ReadFile(filepath.Join(r.now.shelf.Kept(library.Source(id)), "folders"))
+		if n, _ := os.ReadFile(filepath.Join(r.now.shelf.Kept(library.Source(id)), "songs")); string(n) != "50000" {
+			t.Errorf("%s is told that %q songs at once are taken", id, n)
+		}
 		if cache, lent, _ := strings.Cut(string(folders), "\n"); id == "youtube" {
 			youtubes = cache
 		} else if lent != youtubes || lent == "" {
@@ -371,6 +378,53 @@ func TestOutsiderThatFailsInItsPlace(t *testing.T) {
 		t.Fatal("it starts without an end")
 	}
 	r.finds("one song")
+}
+
+// A new version isn't up in time at a busy start: it is taken again.
+func TestOutsiderThatIsLateOnce(t *testing.T) {
+	r := trialOf(t)
+	g := r.giver()
+	if _, err := r.now.Add(t.Context(), g.gives(r, "1.0", "", r.key), false); err != nil {
+		t.Fatal(err)
+	}
+	g.gives(r, "1.1", "two", r.key)
+	newer := func() {
+		t.Helper()
+		if a, err := r.now.Update(t.Context(), library.YouTube); err != nil || a.Next != "1.1" {
+			t.Fatalf("%+v, %v", a, err)
+		}
+	}
+	newer()
+	late := r.fails + "-late"
+	os.WriteFile(late, nil, 0o600)
+	r.starts()
+	os.Remove(late)
+	newer()
+	r.starts()
+	r.finds("two song")
+}
+
+// Afloat ends while a new version starts: that says nothing of it.
+func TestOutsiderAtTheEnd(t *testing.T) {
+	r := trialOf(t)
+	g := r.giver()
+	if _, err := r.now.Add(t.Context(), g.gives(r, "1.0", "", r.key), false); err != nil {
+		t.Fatal(err)
+	}
+	g.gives(r, "1.1", "two", r.key)
+	if _, err := r.now.Update(t.Context(), library.YouTube); err != nil {
+		t.Fatal(err)
+	}
+	late := r.fails + "-late"
+	os.WriteFile(late, nil, 0o600)
+	r.anew()
+	ctx, end := context.WithCancel(r.now.ctx)
+	r.now.ctx = ctx
+	time.AfterFunc(300*time.Millisecond, end)
+	r.now.startAll()
+	os.Remove(late)
+	r.starts()
+	r.finds("two song")
 }
 
 // What is known of SoundCloud can't be read: it is damaged, and can be taken

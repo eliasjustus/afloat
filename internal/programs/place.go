@@ -50,6 +50,14 @@ func same(a, b string) bool {
 	return err == nil && failed == nil && x == y
 }
 
+// directory uses the usual location when the environment names no absolute path.
+func directory(home, name, usual string) string {
+	if d := os.Getenv(name); filepath.IsAbs(d) {
+		return d
+	}
+	return filepath.Join(home, usual)
+}
+
 // Is says that the place's folder is f.
 func (p Place) Is(f Folder) bool { return same(string(p.Folder), string(f)) }
 
@@ -128,12 +136,52 @@ func (p Place) Put(from Folder, v, program string) error {
 			return err
 		}
 	}
-	if now := to.At(Now); to.Runs(v) && v != now && (now == "" || version.Newer(v, now)) {
+	if to.Runs(v) && to.CanQueue(v) {
 		if err := to.Point(Next, v); err != nil {
 			return err
 		}
 	}
 	return p.Lead()
+}
+
+// Renew has version v, which runs, replace the starter of an older one: an
+// update brings only the version's own folder, and whoever installed 0.1 has
+// a starter that nobody signed. While a newer version is there the starter is
+// that one's to replace. Unless it gives an error there is nothing left to do.
+func (p Place) Renew(v string) error {
+	f := p.Folder
+	raw, err := os.ReadFile(f.Program(v, Starter+"-starter"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil // it brings none
+	}
+	if err != nil {
+		return err
+	}
+	late := time.Now().Add(10 * time.Second)
+	free, err := f.Lock(func() bool { time.Sleep(50 * time.Millisecond); return time.Now().Before(late) })
+	if err != nil {
+		return err
+	}
+	defer free()
+	for _, other := range f.Versions() {
+		if version.Newer(other, v) {
+			return nil
+		}
+	}
+	if !f.Came(v) {
+		return errors.New("this version didn't come up yet")
+	}
+	is := func() bool { b, err := os.ReadFile(p.starter()); return err == nil && bytes.Equal(b, raw) }
+	if is() {
+		return nil
+	}
+	if err := instead(p.starter(), raw); err != nil {
+		return err
+	}
+	if !is() {
+		return errors.New("the one before still runs")
+	}
+	return nil
 }
 
 // Part is a new folder in f for a version that isn't whole yet. It is left alone
@@ -168,7 +216,7 @@ func (f Folder) copied(from Folder, v string) error {
 	return f.Add(part, v)
 }
 
-// copyTree copies files, folders and links that stay inside, but no marks.
+// copyTree copies files and folders without links or marks.
 func copyTree(from, to string) error {
 	return filepath.WalkDir(from, func(path string, e fs.DirEntry, err error) error {
 		if err != nil {
@@ -299,7 +347,7 @@ func (p Place) Remove() error {
 	for _, path := range []string{p.starter(), filepath.Join(string(p.Folder), "afloat.svg")} { // likewise
 		gone(path + fresh)
 	}
-	errs = append(errs, away(p.starter()))
+	errs = append(errs, away(p.starter()), p.Folder.Starting())
 	for _, name := range []string{Notes, Now, Before, Next, Now + ".new", Before + ".new", Next + ".new", "afloat.svg", "lock"} {
 		gone(filepath.Join(string(p.Folder), name))
 	}

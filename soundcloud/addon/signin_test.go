@@ -275,7 +275,6 @@ type line struct {
 
 func (f folders) byHand(t *testing.T, questions ...string) line {
 	c := f.command()
-	c.Stderr = nil
 	in, _ := c.StdinPipe()
 	out, _ := c.StdoutPipe()
 	if err := c.Start(); err != nil {
@@ -326,11 +325,12 @@ func TestAfloatKilledWhileItRenews(t *testing.T) {
 				select { // longer than it takes to say once more that it is at it, to nobody
 				case err := <-over:
 					t.Error("it didn't wait for the one before:", err)
+					c.goOn <- true
 				case <-time.After(4 * time.Second):
-				}
-				c.goOn <- true
-				if err := <-over; err != nil {
-					t.Error(err)
+					c.goOn <- true
+					if err := <-over; err != nil {
+						t.Error(err)
+					}
 				}
 				if err := a.cmd.Wait(); err != nil {
 					t.Error("the one before:", err)

@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"afloat/library"
 )
 
 type nothing struct{}
@@ -18,10 +20,7 @@ func (nothing) Import(path string) (*types.Package, error) {
 	return types.NewPackage(path, filepath.Base(path)), nil
 }
 
-// Every struct{ *Control; ... } is a feature of Control: a type in files of its
-// own. What it knows is its own, and so are its methods: the others call those,
-// or nudge it. By whatever name they get hold of it.
-func TestFeaturesKeepToThemselves(t *testing.T) {
+func playerTypes(t *testing.T) (*gotoken.FileSet, []*ast.File, *types.Info, *types.Package) {
 	fset := gotoken.NewFileSet()
 	var files []*ast.File
 	names, _ := filepath.Glob("*.go")
@@ -39,11 +38,19 @@ func TestFeaturesKeepToThemselves(t *testing.T) {
 	known := types.Config{Importer: nothing{}, Error: func(error) {}} // what other packages have doesn't matter here
 	pkg, _ := known.Check("player", fset, files, info)
 
+	return fset, files, info, pkg
+}
+
+// Every struct{ *Control; ... } is a feature of Control: a type in files of its
+// own. What it knows is its own, and so are its methods: the others call those,
+// or nudge it. By whatever name they get hold of it.
+func TestFeaturesKeepToThemselves(t *testing.T) {
+	fset, files, info, pkg := playerTypes(t)
 	control := pkg.Scope().Lookup("Control").Type()
 	file := func(o gotoken.Pos) string { return fset.Position(o).Filename }
 	more := map[string][]string{ // what has more than the file its type is in
 		"shelf":   {"addon.go"},
-		"windows": {"lists.go", "import.go"},
+		"windows": {"lists.go", "import.go", "made.go"},
 	}
 	owner := map[types.Object]string{} // of each field
 	in := map[string][]string{}
@@ -117,20 +124,10 @@ func TestOnlyTheEndOfATurnSavesAndPrepares(t *testing.T) {
 		"write":    {"store"},
 		"save":     {"write"},
 	}
-	files, err := os.ReadDir(".")
-	if err != nil {
-		t.Fatal(err)
-	}
+	set, files, info, pkg := playerTypes(t)
+	player := pkg.Scope().Lookup("Player").Type()
 	seen := map[string]bool{}
-	for _, f := range files {
-		if !strings.HasSuffix(f.Name(), ".go") || strings.HasSuffix(f.Name(), "_test.go") {
-			continue
-		}
-		set := gotoken.NewFileSet()
-		parsed, err := parser.ParseFile(set, f.Name(), nil, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
+	for _, parsed := range files {
 		for _, d := range parsed.Decls {
 			in, ok := d.(*ast.FuncDecl)
 			if !ok {
@@ -142,7 +139,11 @@ func TestOnlyTheEndOfATurnSavesAndPrepares(t *testing.T) {
 					return true
 				}
 				who, guarded := may[s.Sel.Name]
-				if x, plain := s.X.(*ast.Ident); !guarded || !plain || x.Name != "p" && x.Name != "c" {
+				if !guarded {
+					return true
+				}
+				obj, _, _ := types.LookupFieldOrMethod(player, true, pkg, s.Sel.Name)
+				if obj == nil || info.Uses[s.Sel] != obj {
 					return true
 				}
 				seen[s.Sel.Name] = true
@@ -159,4 +160,21 @@ func TestOnlyTheEndOfATurnSavesAndPrepares(t *testing.T) {
 	if len(seen) != len(may) {
 		t.Errorf("only %v are there", seen)
 	}
+}
+
+// A music folder whose name isn't UTF-8 is still the same after a restart.
+func TestMusicFolderOfAnyBytes(t *testing.T) {
+	at(t, func(d *desk) {
+		d.keeps(func(string) ([]library.Place, error) { return nil, nil })
+		folder := filepath.Join(t.TempDir(), "M\xfcsik") // Latin-1, as on old drives
+		if err := os.Mkdir(folder, 0o700); err != nil {
+			t.Skip(err)
+		}
+		if said, err := d.music.choose(d.t.Context(), folder); err != nil {
+			t.Fatal(said, err)
+		}
+		if d.set = d.settings(); d.music.folder() != folder {
+			t.Errorf("chosen %q, saved %q", folder, d.settings().Folder)
+		}
+	})
 }

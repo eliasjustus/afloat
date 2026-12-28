@@ -86,6 +86,24 @@ else
 	rm -r "$new/build"
 fi
 chmod 755 "$new" "$new/afloat" "$new/afloat-window"
+# The download's own ffmpeg and ffprobe, where tools/pack has made them: they start in 2 ms, those of most systems in 50.
+# Without them Afloat uses the computer's.
+if [ -n "${AFLOAT_BUILT-}" ]; then
+	set -- "$AFLOAT_BUILT/parts"
+else
+	main=$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || :) # of a worktree, too
+	set -- "$repo"/tmp/pack/out/ffmpeg-* "${main%/.git}"/tmp/pack/out/ffmpeg-*
+fi
+for made; do
+	if "$made/ffmpeg" -version >/dev/null 2>&1 && "$made/ffprobe" -version >/dev/null 2>&1; then
+		mkdir "$new/parts"
+		for part in ffmpeg ffprobe; do
+			strip -o "$new/parts/$part" "$made/$part" 2>/dev/null || cp "$made/$part" "$new/parts/$part"
+			chmod 755 "$new/parts/$part"
+		done
+		break
+	fi
+done
 
 if [ ! -d "$before" ]; then
 	rm -rf "$before.part"

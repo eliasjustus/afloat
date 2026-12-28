@@ -1,5 +1,5 @@
 // For looking at the bottle without a window, with a player that is invented and sends nothing: bottle_look FOLDER WIDTH HEIGHT COVERS|first STEP...
-// Steps: run=SECONDS shot=NAME due=first|passing|back wish=TEXT failed=NAME refuses=WHY type=TEXT enter send esc press=N (a spot of the bottle's) point=X,Y click song=N light still time=SECONDS
+// Steps: run=SECONDS shot=NAME due=first|passing|back wish=TEXT failed=NAME refuses=WHY type=TEXT enter send esc press=N (a spot of the bottle's) point=X,Y song=N light still time=SECONDS
 #include "../world/testing.h"
 #include "invented.h"
 #include "scene.h"

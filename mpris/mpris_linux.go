@@ -298,9 +298,7 @@ func (s *Service) Update(st State) error {
 			return fail(err)
 		}
 	}
-	if err := s.props.set(playerIface, "Position", st.Position.Microseconds(), false); err != nil {
-		return fail(err)
-	}
+	s.props.set(playerIface, "Position", st.Position.Microseconds(), false)
 	s.last = st
 	return nil
 }

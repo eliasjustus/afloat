@@ -457,14 +457,14 @@ func (q *Queue) Ended() Outcome {
 	return q.advance(true)
 }
 
-// Next is the n key: the natural-end rules, except that repeat one doesn't
+// Next follows the natural-end rules, except that repeat one doesn't
 // hold the track. It clears the failure budget.
 func (q *Queue) Next() Outcome {
 	q.ClearBudget()
 	return q.advance(false)
 }
 
-// Previous is the p key, given how much of the current track has played: more
+// Previous depends on how much of the current track has played: more
 // than 3 s restarts it; otherwise it goes to the previous track, or restarts
 // the first one. An added song whose turn has only just come waits again. It
 // clears the failure budget.
@@ -532,7 +532,7 @@ func (q *Queue) Backtracking() bool { return q.backtracking }
 
 // Failed carries a backward opening through earlier entries only. With none
 // left it returns to the entry it set out from, once. Otherwise
-// it skips by the rules for n, within
+// it skips by the rules for Next, within
 // a budget of the queue's length plus one refill batch, set at the first
 // failure and spent one per failed track.
 func (q *Queue) Failed() Outcome {
@@ -652,16 +652,7 @@ func (q *Queue) following(holdOne bool) (Outcome, int) {
 // the failure budget either): the outcome, and for Play the entry that
 // would become current.
 func (q *Queue) PeekEnded() (Outcome, Entry) {
-	return q.peekFollowing(true)
-}
-
-// PeekNext is what Next would decide now, without changing the queue.
-func (q *Queue) PeekNext() (Outcome, Entry) {
-	return q.peekFollowing(false)
-}
-
-func (q *Queue) peekFollowing(holdOne bool) (Outcome, Entry) {
-	o, pos := q.following(holdOne)
+	o, pos := q.following(true)
 	if o != Play {
 		return o, Entry{}
 	}
@@ -712,7 +703,7 @@ func (q *Queue) TurnBack(i int) bool {
 	return true
 }
 
-// Remove is x on a queue row: it removes the played or upcoming entry at
+// Remove deletes the played or upcoming entry at
 // index i. The current entry can't be removed.
 func (q *Queue) Remove(i int) bool {
 	if q.pos < 0 || i == q.pos || i < 0 || i >= len(q.entries) {
@@ -837,12 +828,8 @@ func Restore(s Saved) (*Queue, bool) {
 		s.Shuffled && len(s.Original) != n || !s.Shuffled && s.Original != nil {
 		return NewQueue(), false
 	}
-	seen := make([]bool, n)
-	for _, i := range s.Original {
-		if i < 0 || i >= n || seen[i] {
-			return NewQueue(), false
-		}
-		seen[i] = true
+	if !validOrder(s.Original, n) {
+		return NewQueue(), false
 	}
 	q := NewQueue()
 	q.Repeat, q.Autoplay = s.Repeat, s.Autoplay
@@ -871,8 +858,12 @@ func (a *Away) consistent() bool {
 	if a.Pos < 0 || a.Pos >= n || a.Offset < 0 || a.One || a.Original != nil && len(a.Original) != n {
 		return false
 	}
+	return validOrder(a.Original, n)
+}
+
+func validOrder(order []int, n int) bool {
 	seen := make([]bool, n)
-	for _, i := range a.Original {
+	for _, i := range order {
 		if i < 0 || i >= n || seen[i] {
 			return false
 		}
@@ -881,9 +872,47 @@ func (a *Away) consistent() bool {
 	return true
 }
 
+// Move has a song that stands at from stand at to: its file was moved.
+func (q *Queue) Move(from, to Key) (news bool) {
+	for i := range q.entries {
+		if q.entries[i].Key == from {
+			q.entries[i].Key, news = to, true
+		}
+	}
+	if q.away != nil && slices.Contains(q.away.Songs, from) {
+		away := *q.away
+		away.Songs = replaced(away.Songs, from, to)
+		q.away, news = &away, true
+	}
+	if news {
+		q.version++
+	}
+	return news
+}
+
 // Forget takes the way back to the list that was left. It is said where what an
 // account showed goes from here: that list would keep it.
 func (q *Queue) Forget() { q.away = nil; q.version++ }
 
 // Unname takes the name of the list that was started, for the same reason.
 func (q *Queue) Unname() { q.origin.ID, q.origin.Name = "", ""; q.version++ }
+
+// Rename has a list the queue was started with, or that was left, go by the ID
+// and the name it has now. It reports whether there is news.
+func (q *Queue) Rename(id string, to Origin) (news bool) {
+	if id == "" {
+		return false
+	}
+	if q.origin.ID == id && q.origin != to {
+		q.origin, news = to, true
+	}
+	if q.away != nil && q.away.ID == id && q.away.Origin != to {
+		away := *q.away
+		away.Origin = to
+		q.away, news = &away, true
+	}
+	if news {
+		q.version++
+	}
+	return news
+}

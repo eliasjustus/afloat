@@ -18,7 +18,7 @@
 class Invented : public QObject {
 public:
     struct Song { QString title, artist; double length; bool liked; };
-    struct List { QString title; QList<int> songs; bool kept = false; };
+    struct List { QString title; QList<int> songs; bool kept = false; bool own = false; QString id{}, was{}; double since = 0; };
 
     QList<Song> songs;
     QList<List> lists;
@@ -28,8 +28,9 @@ public:
     int like = -1;              // or the song it began with
     QString left; bool leaves = false; // the list that was left
     QList<int> whys;            // of the queue, 0 where it says nothing
-    bool own = false;
     double slow = 0; // seconds till a list of others is there
+    double late = 0; // and till a song's words are
+    bool deaf = false; // it hears, and answers nothing
     QList<int> queue;
     QList<quint64> ids;
     int at = 0;
@@ -126,6 +127,80 @@ public:
                 return tellSources("server", {{"server", now}});
             }
     }
+    // Playlists of one's own, as player/made.go has them.
+    QList<QList<List>> before;
+    double changes = 1000; // when the last one was
+    QString idOf(int i) const { return !lists[i].id.isEmpty() ? lists[i].id : lists[i].kept ? "other:" + lists[i].title : QString::number(i); }
+    int own(const QString &title, const QList<int> &songs)
+    {
+        lists.prepend({title, songs, false, true, "own:" + QString::number(++made_), {}, ++changes});
+        return 0;
+    }
+    void changesOwn(const QString &what, const QJsonObject &o)
+    {
+        const auto tells = [&](const QString &text, const QString &id, bool undo, bool there = false) {
+            tellLists();
+            say({{"changed", QJsonObject{{"id", id}, {"text", text}, {"undo", undo}, {"there", there}}}});
+        };
+        const auto called = [&](const QString &t) { return "“" + t + "”"; };
+        if (what == "undo") {
+            if (before.isEmpty())
+                return tells("There is nothing to take back.", {}, false);
+            const bool back = before.last().size() > lists.size();
+            lists = before.takeLast();
+            return tells(back ? "It is back" : "Taken back", lists.isEmpty() ? QString() : idOf(0), false);
+        }
+        const QList<List> was = lists;
+        QList<int> songs;
+        for (const auto &k : o["keys"].toArray())
+            songs << number(k);
+        if (what == "make") {
+            const QString name = o["text"].toString().simplified();
+            own(name.isEmpty() ? "New playlist" : name, songs);
+            before << was;
+            return tells(songs.isEmpty() ? QString() : "In " + called(lists[0].title) + " now", lists[0].id, true);
+        }
+        int i = 0;
+        while (i < lists.size() && idOf(i) != o["list"].toString())
+            ++i;
+        if (i == lists.size() || !lists[i].own)
+            return tells("That list isn't there any more.", {}, false);
+        List &l = lists[i];
+        const int n = o["n"].toInt();
+        QString text;
+        if (what == "putin") {
+            int went = 0;
+            for (const int s : songs)
+                if (o["on"].toBool() || !l.songs.contains(s))
+                    l.songs << s, ++went;
+            if (!went)
+                return tells("Already in " + called(l.title), {}, false, true);
+            text = went == 1 ? "In " + called(l.title) + " now" : QString::number(went) + " songs are in " + called(l.title) + " now";
+        } else if (what == "rename") {
+            l.title = o["text"].toString().simplified();
+            text = "Called " + called(l.title) + " now";
+        } else if (what == "takeout" && n < l.songs.size() && l.songs[n] == songs.value(0)) {
+            l.songs.remove(n);
+            text = "Taken out of " + called(l.title);
+        } else if (what == "shift" && n < l.songs.size() && l.songs[n] == songs.value(0)) {
+            l.songs.move(n, std::clamp(int(o["to"].toInt()), 0, int(l.songs.size()) - 1));
+            text = "Moved";
+        } else if (what == "discard") {
+            text = "Deleted " + called(l.title);
+            const QString id = idOf(i);
+            lists.remove(i);
+            before << was;
+            return tells(text, id, true);
+        } else
+            return tells("That list isn't there any more.", {}, false);
+        before << was;
+        l.since = ++changes;
+        if (l.id.startsWith("from-file:")) { // it is the listener's now
+            l.was = l.id;
+            l.id = "own:" + QString::number(++made_);
+        }
+        tells(text, l.id, true);
+    }
     void rename(int song, const QString &title)
     {
         songs[song].title = title;
@@ -196,10 +271,12 @@ public:
                 return;
             const double t = position + since_.elapsed() / 1000., b = std::fmod(t, 60 / 124.), quiet = std::fmod(t, 30) > 26.8 ? .15 : 1;
             say({{"levels", QJsonArray{QJsonArray{(.25 + .6 * std::exp(-b * 9)) * quiet, .3 + .15 * std::sin(t * .7), .2 + .1 * std::sin(t * 1.3)}}}});
+            for (const double half : {0., 30 / 124.}) // told a tenth of a second ahead
+                if (const double in = std::fmod(half - b + 60 / 124., 60 / 124.); in > .1 - 1 / 30. && in <= .1)
+                    say({{"strokes", QJsonArray{QJsonArray{in, half ? -.5 * quiet : .8 * quiet}}}});
         });
     }
     QString socket() const { return server_.fullServerName(); }
-    QSet<int> away;  // songs no source has now
     QSet<int> apart; // songs whose artist has no page
     QString why;     // an artist's page can't be read
     static QString pageOf(const QString &artist) { return "soundcloud:@" + artist.toLower().replace(' ', '-').remove('&'); }
@@ -221,7 +298,7 @@ public:
             n << qint64(ids[i]);
             w << whys.value(i);
         }
-        QJsonObject q{{"at", queue.isEmpty() ? -1 : at}, {"ids", n}, {"keys", k}, {"why", w}, {"from", from}, {"here", own}};
+        QJsonObject q{{"at", queue.isEmpty() ? -1 : at}, {"ids", n}, {"keys", k}, {"why", w}, {"from", from}, {"here", false}};
         if (like >= 0)
             q["like"] = key(like);
         if (leaves)
@@ -232,7 +309,7 @@ public:
     {
         QJsonArray l;
         for (int i = 0; i < lists.size(); ++i)
-            l << QJsonObject{{"id", lists[i].kept ? "other:" + lists[i].title : QString::number(i)}, {"title", lists[i].title}, {"keys", keysOf(lists[i].songs)}, {"kept", lists[i].kept}};
+            l << QJsonObject{{"id", idOf(i)}, {"title", lists[i].title}, {"keys", keysOf(lists[i].songs)}, {"kept", lists[i].kept}, {"own", lists[i].own}, {"since", lists[i].since}, {"was", lists[i].was}};
         say({{"lists", l}});
     }
     void tellNow(const QString &note = {})
@@ -273,6 +350,7 @@ private:
     QTimer beat_;
     QElapsedTimer since_;
     quint64 nextId_ = 1;
+    int made_ = 0;
 
     struct Left { QList<int> queue, whys; QList<quint64> ids; int at = 0; QString from; double position = 0; } was_;
 
@@ -306,7 +384,7 @@ private:
         for (qsizetype from = 0; from < which.size(); from += 200) {
             QJsonArray a;
             for (int i : which.mid(from, 200))
-                a << QJsonObject{{"key", key(i)}, {"title", songs[i].title}, {"artist", songs[i].artist}, {"length", songs[i].length}, {"liked", songs[i].liked}, {"version", i % 6 == 4 ? "slowed · reverb" : ""}, {"preview", i % 11 == 7}, {"away", away.contains(i)}, {"by", apart.contains(i) ? QString() : pageOf(songs[i].artist)}};
+                a << QJsonObject{{"key", key(i)}, {"title", songs[i].title}, {"artist", songs[i].artist}, {"length", songs[i].length}, {"liked", songs[i].liked}, {"version", i % 6 == 4 ? "slowed · reverb" : ""}, {"preview", i % 11 == 7}, {"away", false}, {"by", apart.contains(i) ? QString() : pageOf(songs[i].artist)}};
             say({{"songs", a}});
         }
     }
@@ -336,6 +414,8 @@ private:
     void take(const QJsonObject &o)
     {
         asked << o;
+        if (deaf && !o.contains("Words"))
+            return;
         const QString what = o["do"].toString();
         const auto keys = o["keys"].toArray();
         if (o.contains("Words")) {
@@ -395,7 +475,7 @@ private:
             ids.clear();
             whys.clear();
             like = -1;
-            leaves = own = false;
+            leaves = false;
             for (const auto &k : keys)
                 put(queue.size(), number(k));
             from = o["text"].toString();
@@ -415,6 +495,8 @@ private:
             for (const List &l : others)
                 if ("other:" + l.title == o["text"].toString())
                     QTimer::singleShot(int(slow * 1000), this, [this, l] { say({{"opened", QJsonObject{{"id", "other:" + l.title}, {"keys", keysOf(l.songs)}, {"done", true}, {"note", ""}}}}); });
+        } else if (what == "make" || what == "putin" || what == "rename" || what == "takeout" || what == "shift" || what == "discard" || what == "undo") {
+            changesOwn(what, o);
         } else if (what == "keep") {
             const auto same = [&](const List &l) { return "other:" + l.title == o["text"].toString(); };
             lists.removeIf(same);
@@ -570,7 +652,11 @@ private:
             for (int round = 0; round < 4; ++round)
                 for (const QString &s : verse(queue[at]))
                     l << QJsonObject{{"at", double(l.size()) * 3.4}, {"text", s}};
-            say({{"words", QJsonObject{{"key", key(queue[at])}, {"lines", l}, {"note", l.isEmpty() ? "No words for this song" : ""}, {"from", l.isEmpty() ? QString() : wordsFrom}}}});
+            const QJsonObject all{{"words", QJsonObject{{"key", key(queue[at])}, {"lines", l}, {"note", l.isEmpty() ? "No words for this song" : ""}, {"from", l.isEmpty() ? QString() : wordsFrom}}}};
+            if (late > 0)
+                QTimer::singleShot(int(late * 1000), this, [this, all] { say(all); });
+            else
+                say(all);
         } else if (what == "cover")
             for (const auto &k : keys) {
                 const int i = number(k);

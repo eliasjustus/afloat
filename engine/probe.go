@@ -8,17 +8,6 @@ import (
 	"time"
 )
 
-// ProbeStream checks a failed track without opening a device, asking a
-// decoder to play it, or taking the next track's look-ahead. Reachability
-// means that a fresh lookup and a read from the media host both worked,
-// not that the whole track will decode.
-func ProbeStream(ctx context.Context, page string, at time.Duration) error {
-	client := newClient()
-	defer client.CloseIdleConnections()
-	b := &backend{client: client}
-	return b.probeStream(ctx, page, at)
-}
-
 func (b *backend) probeStream(ctx context.Context, page string, at time.Duration) error {
 	ctx, cancel := context.WithTimeout(b.with(ctx), 8*time.Second)
 	defer cancel()

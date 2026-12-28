@@ -11,8 +11,7 @@ constexpr float beyondX = .2f, beyondY = .3f;
 
 struct Folds {
     int w = 0, h = 0;
-    std::vector<float> light, soft; // of the fold, and of what lies around it
-    float mean = .15f;
+    std::vector<float> light;
     int toneW = 64, toneH = 36;
     std::vector<float> tone; // the cover's own colour without its light, bent the same way; three to a place
 };

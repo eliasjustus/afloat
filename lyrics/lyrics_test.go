@@ -47,7 +47,7 @@ func TestFind(t *testing.T) {
 		"Tessel/Hum":             {{Track: "Hum", Artist: "Tessel", Duration: 100, Instrumental: true}},
 		"Tessel/Both":            {{Track: "Both", Artist: "Tessel", Duration: 100, Instrumental: true}, words("Both", "Tessel", 102)},
 		"Ann/Ann":                {words("Ann", "Joanna", 100)},
-		"Tessel/Long":            {{Track: "Long", Artist: "Tessel", Duration: 100, Synced: strings.Repeat("a", mostText+1)}},
+		"Tessel/Long":            {{Track: "Long", Artist: "Tessel", Duration: 100, Synced: timed + strings.Repeat("a", mostText+1-len(timed))}},
 		"Tessel/Nought":          {{Track: "Nought", Artist: "Tessel", Duration: 100, Synced: "[00:01]a\x00b"}},
 		"Мира/Где ты":            {words("где ты", "Мира", 100)},
 		"Tessel/The Same Things": {words("Tessel - The Same Things", "Tessel", 100)},
@@ -62,6 +62,7 @@ func TestFind(t *testing.T) {
 		"Lee/Night":              {words("Night", "Ann Lee", 200)},
 		"Lee/Day":                {words("Day", "Otto feat. Lee", 200)},
 		"Otto/Only Times":        {{Track: "Only Times", Artist: "Otto", Duration: 200, Synced: "[00:05.00]second\n[00:01.00]first"}},
+		"Otto/No Times":          {{Track: "No Times", Artist: "Otto", Duration: 200, Synced: "[ar:Otto]\nInvented line", Plain: "Invented line"}},
 		"Otto/Quiet Bell":        {{Track: "Quiet Bell", Artist: "Otto", Duration: 200, Instrumental: true}},
 	}
 	for _, c := range []struct {
@@ -80,6 +81,7 @@ func TestFind(t *testing.T) {
 		{"slowed down, recorded by", "Slow Bell slowed + reverb", "tapes", 236, Plain, 2, "Otto", "Invented line"},
 		{"sped up", "Slow Bell (sped up)", "Otto", 160, Plain, 2, "", "Invented line"},
 		{"slowed down, only words with times", "Only Times (slowed)", "Otto", 230, Plain, 2, "", "first\nsecond"},
+		{"times that can't be read, and plain words", "No Times", "Otto", 200, Plain, 1, "", "Invented line"},
 		{"slowed down, without words", "Quiet Bell (slowed)", "Otto", 230, Instrumental, 2, "", ""},
 		{"slowed down but shorter", "Slow Bell (slowed)", "Otto", 150, None, 2, "", ""},
 		{"sped up but longer", "Slow Bell (sped up)", "Otto", 230, None, 2, "", ""},

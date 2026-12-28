@@ -5,11 +5,15 @@ Every request Afloat makes, and to whom. The short version is in the [README](..
 - What you type to look for goes to SoundCloud and YouTube, from two characters on and as soon as you stop typing for a moment.
 - Your SoundCloud profile, if you gave one, is read again every few hours, and a sign-in is renewed at SoundCloud.
 - Songs, covers and similar songs are fetched from the service they are on.
-- To show a song's words, also the line under the song that plays, its title and artist go to [LRCLIB](https://lrclib.net). When a song
+- A song that you point at for a moment, or that the keys have in hand, is made ready to play, so that it starts at once when you press: the service
+  it is on is asked for it as if you played it, and for the address of up to three songs beside it. These are at most twelve such questions at once and then one
+  every half minute, and none for ten minutes after a service asked for quiet. Nobody else is asked, and nothing is noted as played.
+- To show a song's words, also the line under the song that plays, its title and artist go to [LRCLIB](https://lrclib.net). With “Find lyrics on
+  lrclib.net” turned off in the settings nothing goes there, and Lyrics shows only words from your own files and those found before. When a song
   can't be played where it is, they go to SoundCloud and YouTube to find it elsewhere. A song that SoundCloud calls private is named to
   nobody else, and a file of yours that is on neither isn't named at all. A YouTube video counts as public, an unlisted one too.
 - A playlist from a file is only names. Once you say yes to it, the title and artist of a song from it go to YouTube and SoundCloud when it is to
-  play, and to LRCLIB for its words. Songs that Spotify calls files of your own aren't named, and nothing else in Spotify's zip is read.
+  play, and to LRCLIB for its words unless finding lyrics is turned off. Songs that Spotify calls files of your own aren't named, and nothing else in Spotify's zip is read.
 - If the name of a file in your music folder ends in a number of 6 to 15 digits in square brackets, as in `Song [123456789].mp3`, SoundCloud
   is asked about that number: downloads from there are often named like that. The rest of the name stays here.
 - A home server, if you connect one, is asked for what you look for, its songs, its covers and every few hours for your likes and playlists there.
@@ -20,7 +24,7 @@ Every request Afloat makes, and to whom. The short version is in the [README](..
 - An Afloat that was downloaded ready-made asks once a day, or some hours after nobody answered, whether there is a newer one, where "Afloat" in the settings says. Nothing about you, your
   music or your version is said there; as with every request, the other side sees your address on the internet. What comes is taken only if it is
   signed as Afloat's, and at the next start. There it can be turned off, too, or with `afloat updates off`. One built from source never asks.
-- github.com is asked for a newer yt-dlp when a YouTube song plays, at most once a day, and when one can't be played, at most once an hour, or once a
+- github.com is asked for a newer yt-dlp when a YouTube song plays or is made ready, at most once a day, and when one can't be played, at most once an hour, or once a
   minute while there is none at all. Nothing about you or the song is said there. Not while YouTube is off, or yt-dlp left to you.
 - SoundCloud or YouTube is asked nothing at all while it isn't added or is turned off. Its songs stay in your lists, and play from elsewhere where they can.
 - What you write to the makers of Afloat ("Message in a bottle", at the upper right) goes to their inbox at

@@ -3,18 +3,19 @@ package ytdlp
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
 
 	"afloat/internal/childproc"
+	"afloat/internal/ytdlp/query"
 	"afloat/source"
 )
 
@@ -23,22 +24,6 @@ type Looker struct {
 	*Keeper
 	Groups, Temp string // folders: of the records of what runs, and of its temporary files
 }
-
-// way is how yt-dlp is to ask for a song; the zero one leaves that to it.
-type way struct{ format, args string }
-
-// format prefers direct HTTP(S) audio over HLS.
-const format = "bestaudio[protocol=https]/bestaudio[protocol=http]/bestaudio[protocol!=m3u8_native][protocol!=m3u8]/bestaudio/best"
-
-// YouTube is asked in one way instead of in all that yt-dlp knows: about two
-// seconds instead of five. Of some addresses it gives only the first megabyte
-// and refuses the rest (HTTP error 403). A fresh one is mostly whole, and what
-// it gives in pieces was never cut off. yt-dlp's own choice comes last: what
-// it named was refused from the first byte (all seen in December 2026).
-var (
-	whole  = way{format, "youtube:player_client=visionos;skip=hls,dash,translated_subs"}
-	pieces = way{"bestaudio[protocol^=m3u8]", "youtube:player_client=visionos;skip=dash,translated_subs"}
-)
 
 // before is the start of a way (source.Want) that has the yt-dlp before the
 // one of that version asked.
@@ -74,19 +59,16 @@ func (l *Looker) Played(ctx context.Context, by, way string) error {
 // of yt-dlp in all.
 func (l *Looker) Stream(ctx context.Context, w source.Want) (source.Stream, error) {
 	ctx = under(ctx, w.Way)
-	ways := []way{whole, pieces, {}}
-	if w.CutOff {
-		ways = []way{pieces, whole, {}}
-	}
-	if !strings.HasPrefix(w.Address, "https://www.youtube.com/watch?") {
-		ways = ways[2:]
-	}
+	ways := query.Ways(w.Address, w.CutOff)
+	quiet := false
 	for try := 1; ; try++ {
 		s, err := l.run(ctx, w.Address, ways[0])
+		quiet = quiet || err != nil && strings.Contains(err.Error(), "HTTP error 429")
+		s.Quiet = quiet
 		if errors.Is(err, ErrNone) {
 			return s, source.Lacks{Program: "yt-dlp"}
 		}
-		if err == nil || ctx.Err() != nil {
+		if err == nil || ctx.Err() != nil || w.Early {
 			return s, err
 		}
 		if len(ways) > 1 {
@@ -98,7 +80,7 @@ func (l *Looker) Stream(ctx context.Context, w source.Want) (source.Stream, erro
 }
 
 // run is one yt-dlp: the page in a private file, nothing downloaded.
-func (l *Looker) run(ctx context.Context, page string, in way) (s source.Stream, err error) {
+func (l *Looker) run(ctx context.Context, page string, in query.Way) (s source.Stream, err error) {
 	path, args, by, err := l.Command(ctx)
 	if err != nil {
 		return s, cmp.Or(ctx.Err(), ErrNone)
@@ -109,18 +91,14 @@ func (l *Looker) run(ctx context.Context, page string, in way) (s source.Stream,
 	}
 	env, clean, err := childproc.Env(l.Temp)
 	if err != nil {
-		return s, errors.New("yt-dlp: it could not be started")
+		return s, errors.New("yt-dlp: it could not be started" + childproc.Why(err))
 	}
 	defer clean()
 	file := filepath.Join(strings.TrimPrefix(env[0], "TMPDIR="), "page")
 	if err := os.WriteFile(file, []byte(page+"\n"), 0o600); err != nil {
-		return s, errors.New("yt-dlp: it could not be started")
+		return s, errors.New("yt-dlp: it could not be started" + childproc.Why(err))
 	}
-	args = append(args, "-f", cmp.Or(in.format, format), "--no-playlist", "--no-warnings", "--socket-timeout", "15",
-		"--print", "%(.{url,protocol,format_id,http_headers,cookies,duration})j", "--batch-file", file)
-	if in.args != "" {
-		args = append(args, "--extractor-args", in.args)
-	}
+	args = append(args, in.Args(file)...)
 	its, stop := context.WithTimeout(ctx, 30*time.Second)
 	defer stop()
 	out, said, err := l.program(its, append(env, "PYTHONDONTWRITEBYTECODE=1", "XDG_CACHE_HOME="+l.cache), path, args)
@@ -132,9 +110,15 @@ func (l *Looker) run(ctx context.Context, page string, in way) (s source.Stream,
 	case err != nil:
 		return s, failure(err, said)
 	}
-	found, err := read(out)
-	found.By = by
-	return found, err
+	v, err := query.Read(out)
+	if err != nil {
+		return s, err
+	}
+	hls, err := v.HLS()
+	if err != nil {
+		return s, err
+	}
+	return source.Stream{By: by, URL: v.URL, Plain: true, HLS: hls, Length: v.Length(), Headers: v.Headers, Cookies: v.Cookies}, nil
 }
 
 // program runs until it ends or ctx does, in a group of its own, which is gone
@@ -181,14 +165,19 @@ func (h *head) String() string { return string(h.b) }
 // in every spelling. An HTTP status is kept, too.
 var words = []string{"requested format is not available", "drm protected", "drm-protected", "encrypted-only", "only encrypted", "urlopen error", "timed out", "timeout",
 	"name resolution", "name or service not known", "network is unreachable", "connection refused", "connection reset", "connection aborted", "remote end closed connection",
-	"remotedisconnected", "incompleteread", "eof occurred in violation of protocol", "no route to host", "temporary failure", "unsupported url"}
+	"remotedisconnected", "incompleteread", "eof occurred in violation of protocol", "no route to host", "temporary failure", "unsupported url",
+	"video unavailable", "private video", "this video is not available", "this video has been removed", "sign in to confirm your age", "try again", notABot}
+
+// notABot is what YouTube asks for when it was asked too much: of any song,
+// for a while. So it counts as an HTTP error 429.
+const notABot = "not a bot"
 
 var status = regexp.MustCompile(`http error (\d{3})`)
 
 // failure is how it ended and which of words it said, never its text, which
 // may quote an address, a header or a cookie.
 func failure(err error, said string) error {
-	why := "it failed"
+	why := "it failed" + childproc.Why(err)
 	var exit *exec.ExitError
 	if errors.As(err, &exit) {
 		why = fmt.Sprintf("exit status %d", exit.ExitCode())
@@ -199,42 +188,13 @@ func failure(err error, said string) error {
 	said = strings.ToLower(said)
 	if m := status.FindStringSubmatch(said); m != nil {
 		why += ": HTTP error " + m[1]
+	} else if strings.Contains(said, notABot) || strings.Contains(said, "rate-limited") {
+		why += ": HTTP error 429"
 	}
-	for _, w := range words {
+	for _, w := range slices.Concat(words, childproc.Full) {
 		if strings.Contains(said, w) && !strings.Contains(why, w) {
 			why += ": " + w
 		}
 	}
 	return errors.New("yt-dlp: " + why)
-}
-
-// read is yt-dlp's answer: exactly one stream, in a protocol that Afloat
-// fetches. Afloat checks its address, headers and cookies before it uses them.
-func read(text string) (source.Stream, error) {
-	text = strings.TrimSpace(text)
-	if text == "" || strings.Contains(text, "\n") || len(text) >= 64<<10 {
-		return source.Stream{}, errors.New("yt-dlp: looking up the stream: not one stream")
-	}
-	var v struct {
-		URL      string            `json:"url"`
-		Protocol string            `json:"protocol"`
-		Headers  map[string]string `json:"http_headers"`
-		Cookies  string            `json:"cookies"`
-		Duration float64           `json:"duration"`
-	}
-	if json.Unmarshal([]byte(text), &v) != nil {
-		return source.Stream{}, errors.New("yt-dlp: looking up the stream: unreadable answer")
-	}
-	s := source.Stream{URL: v.URL, Plain: true, Headers: v.Headers, Cookies: v.Cookies}
-	switch v.Protocol {
-	case "http", "https":
-	case "m3u8", "m3u8_native":
-		s.HLS = true
-	default:
-		return source.Stream{}, errors.New("yt-dlp: looking up the stream: a protocol not played")
-	}
-	if v.Duration > 0 && v.Duration < 1e6 {
-		s.Length = time.Duration(v.Duration * float64(time.Second))
-	}
-	return s, nil
 }

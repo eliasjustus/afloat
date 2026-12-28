@@ -61,7 +61,8 @@ func (c *Control) updates(_ context.Context, _, what string) (string, error) {
 		if t.Keeps == "" && what != "" && c.AddOns == nil {
 			return "", problem("This Afloat doesn't update itself. " + kept(t))
 		}
-		switch strings.ToLower(what) {
+		what = strings.ToLower(what)
+		switch what {
 		case "":
 		case "on", "off":
 			c.keepUpToDate(what == "on")

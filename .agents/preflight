@@ -1,16 +1,286 @@
 #!/usr/bin/env python3
-"""All tests and vet, offline and in a home of their own. Without a graphics card the river's test takes minutes."""
+"""All tests and vet, offline and in a home of their own. Without a graphics card the river's test takes minutes.
+
+Everything runs, whatever failed before it, and what failed is named at the end. A test program that passed today isn't
+run again in this folder while nothing it can meet has changed: see surroundings. With --all everything runs again."""
 
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
+import fcntl
+import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
+
+WINDOW = ("window/",)
+READ_BY_BOTH = "window/player/testdata/"
+
+
+def files():
+    """Every file of the working tree with what is in it. None: it is gone."""
+    listed = subprocess.check_output(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"]).split(b"\0")
+    found = {}
+    for name in sorted({os.fsdecode(n) for n in listed if n}):
+        path = Path(name)
+        if path.is_symlink():
+            found[name] = "to " + os.readlink(path)
+        else:
+            found[name] = (oct(path.stat().st_mode), hashlib.sha256(path.read_bytes()).hexdigest()) if path.is_file() else None
+    return found
+
+
+def touched(names):
+    """When each file was last written or replaced, and each folder above one: a change shows here also where it was
+    taken back."""
+    when, watched = {}, {".", *names}
+    for name in names:
+        while (name := os.path.dirname(name)) and name not in watched:
+            watched.add(name)
+    for name in watched:
+        try:
+            state = os.lstat(name)
+            when[name] = state.st_ino, state.st_ctime_ns
+        except OSError:
+            when[name] = None
+    return when
+
+
+def system(env):
+    """The day, the system and its packages, every program on the way, the graphics cards and the variables that steer
+    programs or compilers."""
+    steering = re.compile(r"TZ|LANG|LANGUAGE|LC_\w+|(GO|QT_|MESA_|LIBGL_|EGL_|__\w*GL|LD_|CMAKE_|CGO_)\w*|C|CC|CXX|(CPP|C|CXX|LD)FLAGS")
+    facts = [time.strftime("%F"), *os.uname(), *(f"{k}={v}" for k, v in sorted(env.items()) if steering.fullmatch(k))]
+    today = time.mktime(time.strptime(facts[0], "%Y-%m-%d"))
+    for place in (*env["PATH"].split(os.pathsep), "/dev/dri"):
+        try:
+            for entry in sorted(os.scandir(place), key=lambda e: e.name):
+                state = entry.stat() if entry.is_file() else None
+                # Some are written anew all the time, with nothing new in them.
+                stamp = state and (state.st_mtime_ns if state.st_mtime < today else hashlib.sha256(Path(entry.path).read_bytes()).hexdigest())
+                facts.append((entry.name, stamp, state and state.st_size))
+        except OSError as error:
+            facts.append((place, error.errno))
+    for name in ("/var/lib/dpkg/status", "/var/lib/pacman/local", "/var/lib/rpm", "/etc/localtime"):
+        path = Path(name)
+        facts.append((name, hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else path.exists() and path.stat().st_mtime_ns))
+    return repr(facts)
+
+
+def surroundings(around, tree, window):
+    """What a test program can meet besides itself: the system and, of the repository, every file that isn't compiled
+    into it. What is compiled in is in the program. The Go tests meet of the window only the samples they share."""
+    met = {name: what for name, what in tree.items()
+           if not name.endswith((".go", ".cpp", ".h")) and name.startswith(WINDOW) <= (window or name.startswith(READ_BY_BOTH))}
+    return hashlib.sha256(repr((around, sorted(met.items()))).encode()).hexdigest()
+
+
+class Checks:
+    def __init__(self, env, kept, again):
+        self.env, self.kept, self.again = env, kept, again
+        self.failed, self.spared, self.ran = [], 0, 0
+        self.talks = threading.Lock()
+        self.before = touched(files()) # before it is read
+        self.tree = files()
+
+    def untouched(self, below=()):
+        """Whether everything stood there all the time since the start: only then does a pass hold for what is there."""
+        names = [name for name in self.tree if name.startswith(below or "")]
+        now = touched(names)
+        return now == {name: self.before[name] for name in now}
+
+    def say(self, *lines):
+        with self.talks:
+            print(*lines, sep="\n", flush=True)
+
+    def run(self, label, command, env=None, holds=()):
+        """Something that is looked at each time."""
+        self.say(f"preflight: {label}")
+        if code := subprocess.run(command, env=env or self.env, pass_fds=holds).returncode:
+            self.failed.append(f"{label} (exit {code})")
+        return not code
+
+    def test(self, label, command, around, folder=None, passed=lambda out: True, tells=lambda out: ""):
+        """A test program, unless it passed today with all it can meet as it is now."""
+        program = hashlib.sha256(Path(command[0]).read_bytes()).hexdigest()
+        record = self.kept / hashlib.sha256(repr((label, program, command[1:], around)).encode()).hexdigest()
+        with contextlib.suppress(OSError, UnicodeError): # no note, or a damaged one
+            before = record.read_text()
+            if not self.again:
+                self.spared += 1
+                return self.say(f"{label}: unchanged since it passed{before}")
+        # What runs now decides: an earlier pass counts no more, however this run ends.
+        record.unlink(missing_ok=True)
+        self.ran += 1
+        start = time.monotonic()
+        done = subprocess.run(command, env=self.env, cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+        if done.returncode or not passed(done.stdout):
+            self.failed.append(f"{label} (exit {done.returncode})")
+            return self.say(done.stdout, f"{label}: FAILED (exit {done.returncode})")
+        if self.untouched(): # written at once, for a run that is stopped
+            record.write_text(tells(done.stdout))
+        self.say(f"{label}: passed in {time.monotonic() - start:.1f} s{tells(done.stdout)}")
+
+
+def told(out):
+    """How many Go tests ran, and by name those that didn't."""
+    skipped = re.findall(r"^\s*--- SKIP: (\S+)", out, re.M)
+    return f", {len(re.findall(r'^--- PASS: ', out, re.M))} tests" + (f", skipped: {' '.join(skipped)}" if skipped else "")
+
+
+def go_tests(checks, go, packages, base, around):
+    """Each package's tests as a program: the engine's take as long as the others together, so they run beside them."""
+    out = base / "tests"
+    out.mkdir()
+    names, rounds = {}, []
+    for package in packages:
+        if not any(Path(package).glob("*_test.go")):
+            continue
+        for number in range(len(packages)): # programs of one name can't be built into one folder
+            if number == len(rounds):
+                rounds.append([])
+            if Path(package).name not in {Path(p).name for p in rounds[number]}:
+                rounds[number].append(package)
+                names[package] = out / str(number) / (Path(package).name + ".test")
+                break
+    built = {}
+    for number, some in enumerate(rounds):
+        (out / str(number)).mkdir()
+        if not checks.run(f"Go tests are built, {len(some)} packages", [go, "test", "-c", "-p=4", "-o", f"{out / str(number)}/", *some]):
+            for package in some: # the others can be tested all the same
+                if not names[package].is_file():
+                    subprocess.run([go, "test", "-c", "-p=4", "-o", str(names[package]), package], env=checks.env, stderr=subprocess.DEVNULL)
+        built.update({p: names[p] for p in some if names[p].is_file()})
+    download = out / "download.test"
+    if checks.run("the player of the download is built", [go, "test", "-c", "-tags", "download", "-o", str(download), "./cmd/afloat"]):
+        built["./cmd/afloat as built for the download"] = download
+
+    def test(package):
+        checks.test(f"{package}", [str(built[package]), "-test.paniconexit0", "-test.timeout=10m", "-test.v"], around,
+                    package.split(" ")[0], tells=told)
+
+    with ThreadPoolExecutor(2) as pool:
+        beside = pool.submit(lambda: [test(p) for p in built if p == "./engine"])
+        for package in built:
+            if package != "./engine":
+                test(package)
+        beside.result()
+
+
+def window_build(checks, kept, tree, around, hold):
+    """Built where it was built last, of this folder alone. Anew where that could be told wrong: with other tools, or
+    where a file has other contents and yet isn't newer than that build. The lock is held as long as a compiler runs,
+    also one that a run which was stopped left behind."""
+    build, note = kept / "window", kept / "window-made-of"
+    now = {f"{name} {what}": Path(name) for name, what in tree.items() if name.startswith(WINDOW)}
+    begun = time.time()
+    try:
+        tools, last, *was = note.read_text().split("\n")
+        good = tools == around and all(path.stat().st_mtime >= float(last) for line, path in now.items() if line not in was and path.exists())
+    except (OSError, ValueError):
+        good = False
+    note.unlink(missing_ok=True)
+    if not good or checks.again:
+        shutil.rmtree(build, ignore_errors=True)
+    # Nobody steps through this build, and what only a debugger needs is most of what it writes.
+    good = checks.run("the window's parts", ["cmake", "-S", "window", "-B", str(build), "-G", "Ninja", "-DCMAKE_CXX_FLAGS=-D_GLIBCXX_ASSERTIONS",
+                                             "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O2 -DNDEBUG"], holds=(hold.fileno(),))
+    good = good and checks.run("the window's parts are built", ["cmake", "--build", str(build), "-j", "4"], holds=(hold.fileno(),))
+    if good and checks.untouched(WINDOW):
+        note.write_text("\n".join([around, str(begun), *now]))
+    return good and build
+
+
+def window_tests(checks, build, around):
+    for name, label in (("player_test", "the window's end of the line"), ("kept_test", "what the window remembers"),
+                        ("drop_test", "a file dropped on it"), ("strain_test", "what it does on a slow computer"),
+                        ("things_test", "what lies in the river")):
+        checks.test(label, [str(build / name)], around)
+    # Its parts don't need each other: three at a time, the long ones first.
+    scene = str(build / "scene_test")
+    listed = subprocess.run([scene, "list"], env=checks.env, stdout=subprocess.PIPE, text=True)
+    names = listed.stdout.split()
+    if listed.returncode or len(names) < 50:
+        checks.failed.append(f"only {len(names)} parts of the window's tests are listed")
+    long = ("sources", "sings", "keeps", "server", "settings", "stays", "arrives", "adds")
+    names.sort(key=lambda name: name not in long)
+    with ThreadPoolExecutor(3) as pool:
+        list(pool.map(lambda name: checks.test(f"the player in the river, {name}", [scene, name], around,
+                                               passed=lambda out: out.split()[-1:] == ["passed"]), names))
+    checks.test("the river on a graphics card, drawn to nowhere", [str(build / "world_test")], around)
+
+
+# Side by side every whole check takes as long as all together, and tests that wait for something fail. So two run at once
+# on a computer, of all projects that do the same, and the others wait in the order in which they came, an hour at most.
+AT_ONCE = 2
+LONGEST = 3600
+
+
+def before(folder, own):
+    """Who came earlier and is still there. A ticket is locked as long as its process lives."""
+    there = []
+    for ticket in sorted(folder.glob("[0-9]*")):
+        if ticket.name >= own.name:
+            break
+        with contextlib.suppress(FileNotFoundError), open(ticket) as file:
+            try:
+                fcntl.flock(file, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                ticket.unlink()
+            except BlockingIOError:
+                there.append(file.read())
+    return there
+
+
+@contextlib.contextmanager
+def turn(folder=None, at_once=AT_ONCE, longest=LONGEST):
+    """Waits for a place, and has it while it is open. What runs inside doesn't wait again (IN_LINE)."""
+    if os.environ.get("IN_LINE"):
+        yield
+        return
+    folder = Path(folder or f"/tmp/whole-checks-{os.getuid()}")
+    came, own, file, told = time.monotonic(), None, None, None
+    try:
+        try:
+            folder.mkdir(mode=0o700, exist_ok=True)
+            if folder.is_symlink() or folder.stat().st_uid != os.getuid():
+                raise PermissionError(f"{folder} is someone else's")
+            made = folder / f"new-{os.getpid()}"
+            file = open(made, "w")
+            file.write(f"{os.getcwd()} (process {os.getpid()})")
+            file.flush()
+            fcntl.flock(file, fcntl.LOCK_EX)
+            own = made.rename(folder / f"{time.time_ns():020}-{os.getpid()}")
+            while len(others := before(folder, own)) >= at_once:
+                if time.monotonic() - came > longest:
+                    print(f"in line: waited {longest // 60} minutes, begins now all the same", flush=True)
+                    break
+                if others != told:
+                    told = others
+                    print(f"in line: {len(others)} whole checks came earlier and {at_once} run at once. This one begins by itself.",
+                          *others, sep="\n  ", flush=True)
+                time.sleep(1)
+            if told:
+                print(f"in line: begins after {time.monotonic() - came:.0f} s", flush=True)
+        except OSError as error:
+            print(f"in line: no place to wait in, begins now ({error})", flush=True)
+        os.environ["IN_LINE"] = "1"
+        yield
+    finally:
+        os.environ.pop("IN_LINE", None)
+        if own:
+            own.unlink(missing_ok=True)
+        if file:
+            file.close()
 
 
 def main():
+    if sys.argv[1:] not in ([], ["--all"]):
+        sys.exit("usage: .agents/preflight [--all]")
     root = Path(__file__).resolve().parent.parent
     os.chdir(root)
     go = shutil.which("go")
@@ -38,9 +308,11 @@ def main():
     if not scratch_parent:
         scratch_parent = root / "tmp"
         scratch_parent.mkdir(exist_ok=True)
+        if len(str(scratch_parent)) > 60: # the tests' sockets lie below, and a socket's path has 107 letters
+            scratch_parent = tempfile.gettempdir()
     if not Path(scratch_parent).is_dir() or not os.access(scratch_parent, os.W_OK | os.X_OK):
         sys.exit(f"preflight: temporary directory is not writable: {scratch_parent}")
-    with tempfile.TemporaryDirectory(prefix="afloat-preflight-", dir=scratch_parent) as scratch:
+    with tempfile.TemporaryDirectory(prefix="afloat-", dir=scratch_parent) as scratch:
         base = Path(scratch)
         env = {key: value for key, value in os.environ.items()
                if not key.startswith(("XDG_", "DBUS_", "AFLOAT_", "HYPRLAND_")) and key not in ("DISPLAY", "WAYLAND_DISPLAY")}
@@ -59,70 +331,53 @@ def main():
                    GOENV="off", GOFLAGS="-mod=readonly",
                    CGO_ENABLED="1", PYTHONDONTWRITEBYTECODE="1")
 
-        def run(label, command):
-            print(f"preflight: {label}", flush=True)
-            subprocess.run(command, env=env, check=True)
+        # What stays for the next run is this folder's own: no other version of Afloat can meet it.
+        kept = root / "tmp" / "preflight"
+        try:
+            (kept / "passed").mkdir(parents=True, exist_ok=True)
+            hold = open(kept / "lock", "w")
+        except OSError:
+            kept = base / "kept"
+            (kept / "passed").mkdir(parents=True)
+            hold = open(kept / "lock", "w")
+        try:
+            fcntl.flock(hold, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("preflight: waiting for another one in this folder", flush=True)
+            fcntl.flock(hold, fcntl.LOCK_EX)
+        for old in (kept / "passed").iterdir():
+            if old.stat().st_mtime < time.time() - 30 * 86400: # the day itself is in what they are called
+                old.unlink()
 
-        # The engine's tests take as long as the others together, so they run
-        # beside them. Verbose output exposes intentional subprocess-helper skips.
-        print("preflight: Go tests (the engine's beside the others')", flush=True)
-        parts = [["./engine"], [name for name in packages if name != "./engine"]]
-        running = []
-        for number, part in enumerate(parts):
-            output = open(base / f"tests-{number}", "w+", encoding="utf-8", errors="replace")
-            command = [go, "test", "-count=1", "-p=1", "-failfast", "-v", *part]
-            running.append((command, output, subprocess.Popen(command, env=env, stdout=output, stderr=subprocess.STDOUT)))
-        failed = None
-        for command, output, process in running:
-            code = process.wait()
-            output.seek(0)
-            shutil.copyfileobj(output, sys.stdout)
-            output.close()
-            if code:
-                failed = subprocess.CalledProcessError(code, command)
-        sys.stdout.flush()
-        if failed:
-            raise failed
-        run("Go vet", [go, "vet", *packages])
+        checks = Checks(env, kept / "passed", bool(sys.argv[1:]))
+        tree, around = checks.tree, system(env)
+        own = Path(".agents/preflight_test.py")
+        if own.is_file():
+            # Nothing of the day is in it: once for each version of the two files.
+            ways = re.findall(r"^    def (test_\w+)", own.read_text(), re.M)
+            with ThreadPoolExecutor(3) as pool:
+                list(pool.map(lambda way: checks.test(f"this check itself, {way}", [sys.executable, "-I", "-B", str(own), "-k", way],
+                                                      repr((tree[".agents/preflight"], tree[str(own)]))), ways))
+        go_tests(checks, go, packages, base, surroundings(around, tree, False))
+        checks.run("Go vet", [go, "vet", *packages])
         # The ready-made download has SoundCloud and YouTube come from outside.
-        run("Go vet, as built for the download", [go, "vet", "-tags", "download", "./cmd/afloat"])
-        run("the player of the download", [go, "test", "-count=1", "-tags", "download", "./cmd/afloat"])
-        env.update(GOOS="windows", CGO_ENABLED="0")
-        run("Go vet, as built for Windows", [go, "vet", *(name for name in packages if name != "./tools/bring")])
-        env.update(GOOS="linux", CGO_ENABLED="1")
-        window = str(base / "window")
-        run("the window's parts", ["cmake", "-S", "window", "-B", window, "-G", "Ninja"])
-        run("the window's parts are built", ["cmake", "--build", window, "-j", "4"])
-        run("the window's end of the line", [window + "/player_test"])
-        run("what the window remembers", [window + "/kept_test"])
-        run("a file dropped on it", [window + "/drop_test"])
-        run("what it does on a slow computer", [window + "/strain_test"])
-        run("what lies in the river", [window + "/things_test"])
-        # Its parts don't need each other: three at a time, the long ones first.
-        print("preflight: the player in the river", flush=True)
-        scene = window + "/scene_test"
-        names = subprocess.check_output([scene, "list"], env=env, text=True).split()
-        if len(names) < 50:
-            sys.exit(f"preflight: only {len(names)} parts of the window's tests are listed")
-        long = ("sources", "sings", "keeps", "server", "settings", "stays", "arrives", "adds")
-        names.sort(key=lambda name: name not in long)
-
-        def part(name):
-            done = subprocess.run([scene, name], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
-            good = done.returncode == 0 and done.stdout.split()[-1:] == ["passed"]
-            print(done.stdout if not good else f"{name}: passed", flush=True)
-            return good
-
-        with ThreadPoolExecutor(3) as pool:
-            if not all(list(pool.map(part, names))):
-                sys.exit("preflight: the player in the river failed")
-        run("the river on a graphics card, drawn to nowhere", [window + "/world_test"])
-    print("preflight: passed", flush=True)
+        checks.run("Go vet, as built for the download", [go, "vet", "-tags", "download", "./cmd/afloat"])
+        checks.run("Go vet, as built for Windows", [go, "vet", *(name for name in packages if name != "./tools/bring")],
+                   {**env, "GOOS": "windows", "CGO_ENABLED": "0"})
+        # A folder that was copied has a build that belongs to the first one.
+        if build := window_build(checks, kept, tree, hashlib.sha256(f"{root}\n{around}".encode()).hexdigest(), hold):
+            window_tests(checks, build, surroundings(around, tree, True))
+        if files() != tree:
+            checks.failed.append("files changed while it ran: what it says holds for neither state")
+    if checks.failed:
+        sys.exit("preflight: FAILED:\n  " + "\n  ".join(checks.failed))
+    print(f"preflight: passed ({checks.ran} test programs and parts ran, {checks.spared} unchanged since they passed)", flush=True)
 
 
 if __name__ == "__main__":
     try:
-        main()
+        with turn():
+            main()
     except subprocess.CalledProcessError as error:
         print(f"preflight: command failed (exit {error.returncode}): {error.cmd}", file=sys.stderr)
         sys.exit(error.returncode if error.returncode > 0 else 1)

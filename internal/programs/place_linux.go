@@ -22,16 +22,10 @@ type Place struct {
 
 // Usual is that place for the listener whose home it is.
 func Usual(home string) Place {
-	dir := func(name, usual string) string {
-		if d := os.Getenv(name); filepath.IsAbs(d) {
-			return d
-		}
-		return filepath.Join(home, usual)
-	}
-	data := dir("XDG_DATA_HOME", ".local/share")
+	data := directory(home, "XDG_DATA_HOME", ".local/share")
 	return Place{Folder(filepath.Join(home, ".local/lib/afloat-download")), filepath.Join(home, ".local/bin/afloat"),
 		filepath.Join(data, "applications/afloat.desktop"), filepath.Join(data, "icons/hicolor/scalable/apps/afloat.svg"),
-		filepath.Join(dir("XDG_CONFIG_HOME", ".config"), "autostart/afloat.desktop")}
+		filepath.Join(directory(home, "XDG_CONFIG_HOME", ".config"), "autostart/afloat.desktop")}
 }
 
 // Quote writes a program's path as a desktop entry's Exec needs it.

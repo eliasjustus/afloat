@@ -34,17 +34,14 @@ var ErrHidden = errors.New("this browser keeps its sign-ins in a way that can't 
 func cookies(profile, site string, names ...string) (map[string]string, error) {
 	var raw []byte
 	for _, at := range []string{"Default/Network/Cookies", "Default/Cookies"} {
-		info, err := os.Stat(filepath.Join(profile, at))
+		var err error
+		raw, err = small(filepath.Join(profile, at))
 		if err != nil {
-			continue
+			return nil, err
 		}
-		if info.Size() > cookiesLimit {
-			return nil, errTable
+		if raw != nil {
+			break
 		}
-		if raw, err = os.ReadFile(filepath.Join(profile, at)); err != nil {
-			return nil, errTable
-		}
-		break
 	}
 	if raw == nil {
 		return nil, nil

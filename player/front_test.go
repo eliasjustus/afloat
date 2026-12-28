@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -95,13 +96,7 @@ func TestTheOpenWindowComes(t *testing.T) {
 			o    *one
 			want string
 		}{{first, "a t t b f"}, {second, "c d e"}, {elsewhere, ""}} {
-			got := ""
-			for i, a := range c.o.asked {
-				if i > 0 {
-					got += " "
-				}
-				got += a
-			}
+			got := strings.Join(c.o.asked, " ")
 			if got != c.want {
 				t.Errorf("asked with %q, want %q", got, c.want)
 			}

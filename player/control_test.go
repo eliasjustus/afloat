@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"os"
@@ -32,22 +33,23 @@ import (
 
 // web stands in for both sources and the files.
 type web struct {
-	profile int64 // whose every page is; 0: another for each
-	mu      sync.Mutex
-	asked   []string
-	sc, yt  []library.Place
-	down    bool
-	list    library.List
-	lists   []soundcloud.FoundList
-	parts   []library.Part
-	broken  error // with parts
-	hold    chan struct{}
-	words   lyrics.Found
-	drawn   []float64
-	early   func(first func(library.Part, []library.Place))
-	people  []soundcloud.Person
-	me      func(access string) (int64, string, error)
-	signed  bool // the last reading was
+	profile     int64 // whose every page is; 0: another for each
+	mu          sync.Mutex
+	asked       []string
+	listQueries []string
+	sc, yt      []library.Place
+	down        bool
+	list        library.List
+	lists       []soundcloud.FoundList
+	parts       []library.Part
+	broken      error // with parts
+	hold        chan struct{}
+	words       lyrics.Found
+	drawn       []float64
+	early       func(first func(library.Part, []library.Place))
+	people      []soundcloud.Person
+	me          func(access string) (int64, string, error)
+	signed      bool // the last reading was
 }
 
 func (w *web) ask(what string) error {
@@ -129,8 +131,9 @@ func (w scSide) Library(_ context.Context, _ int64, signed bool, first func(libr
 func (w scSide) Songs(_ context.Context, numbers []string) ([]library.Place, error) {
 	return w.sc, w.ask("songs " + strings.Join(numbers, ","))
 }
-func (w scSide) SearchLists(context.Context, string) ([]soundcloud.FoundList, error) {
+func (w scSide) SearchLists(_ context.Context, q string) ([]soundcloud.FoundList, error) {
 	w.mu.Lock()
+	w.listQueries = append(w.listQueries, "lists "+q)
 	defer w.mu.Unlock()
 	if w.down {
 		return nil, youtube.ErrNetwork
@@ -162,6 +165,7 @@ func (l *level) SetEQ(name string) bool {
 }
 
 type desk struct {
+	outbound io.Writer
 	*Control
 	t     *testing.T
 	s     *sound
@@ -252,7 +256,8 @@ func TestSearchAndPlay(t *testing.T) {
 		d.want(`no: Remove which`, "remove 3")
 		d.want(`no: There is no 7`, "play 7")
 		d.want(`no: Unknown command: dance`, "dance")
-		if slices.Sort(d.w.asked); !slices.Equal(d.w.asked, []string{"sc blue", "sc the blue thing", "yt blue", "yt the blue thing"}) {
+		// The excerpt was looked for once it was in the queue: the whole song may be elsewhere.
+		if slices.Sort(d.w.asked); !slices.Equal(d.w.asked, []string{"sc blue", "sc the blue thing", "yt Someone Blue", "yt blue", "yt the blue thing"}) {
 			t.Fatalf("asked %v", d.w.asked)
 		}
 	})
@@ -454,10 +459,7 @@ func TestUnchangedFilesAreNotReadAgain(t *testing.T) {
 			p.Stamp = cmp.Or(stamp[path], "old")
 			return []library.Place{p}, nil
 		}
-		ctx, stop := context.WithCancel(d.t.Context())
-		over := make(chan struct{})
-		go func() { defer close(over); d.music.keepFiles(ctx) }()
-		defer func() { stop(); <-over }()
+		defer readingFiles(d)()
 		d.want(`song 1 of 100`, "play "+dir)
 		time.Sleep(time.Minute)
 		d.want(`song 1 of 99`, "status")
@@ -516,10 +518,7 @@ func TestFolderIsReadWhileItPlays(t *testing.T) {
 			}
 			return []library.Place{place(library.KeyOf(library.File, path), "Song "+filepath.Base(path))}, nil
 		}
-		ctx, stop := context.WithCancel(d.t.Context())
-		over := make(chan struct{})
-		go func() { defer close(over); d.music.keepFiles(ctx) }()
-		defer func() { stop(); <-over }()
+		defer readingFiles(d)()
 		begun := time.Now()
 		d.want(`song 1 of 200`, "play "+dir)
 		if took := time.Since(begun); took > time.Second {
@@ -589,15 +588,12 @@ func TestAPausedSongGetsItsLength(t *testing.T) {
 			time.Sleep(20 * time.Second)
 			return []library.Place{place(library.KeyOf(library.File, path), "Song "+path)}, nil
 		}
-		ctx, stop := context.WithCancel(d.t.Context())
-		over := make(chan struct{})
-		go func() { defer close(over); d.music.keepFiles(ctx) }()
-		defer func() { stop(); <-over }()
+		defer readingFiles(d)()
 		d.want(`Name 0`, "play "+testpath.Of("/m"))
-		d.Do(ctx, "/", []string{"pause"})
+		d.Do(d.t.Context(), "/", []string{"pause"})
 		d.want(`Name 1`, "next")
-		d.Do(ctx, "/", []string{"pause"})
-		d.Do(ctx, "/", []string{"next"})
+		d.Do(d.t.Context(), "/", []string{"pause"})
+		d.Do(d.t.Context(), "/", []string{"next"})
 		time.Sleep(time.Minute)
 		d.want(`Song .*2\.mp3(?s).*0:00 / 3:20`, "status")
 	})
@@ -627,10 +623,7 @@ func TestTheNewFolderIsReadFirst(t *testing.T) {
 			mu.Unlock()
 			return []library.Place{place(library.KeyOf(library.File, path), "Song "+path)}, nil
 		}
-		ctx, stop := context.WithCancel(d.t.Context())
-		over := make(chan struct{})
-		go func() { defer close(over); d.music.keepFiles(ctx) }()
-		defer func() { stop(); <-over }()
+		defer readingFiles(d)()
 		d.want(`song 1 of 300`, "play "+testpath.Of("/one"))
 		time.Sleep(time.Second)
 		d.want(`song 1 of 300`, "play "+testpath.Of("/two"))
@@ -657,10 +650,7 @@ func TestProfileIsReadAgain(t *testing.T) {
 			return library.Part{Name: name, Fetched: time.Now(), Likes: []library.Like{{Key: sc(1), At: time.Now()}}}
 		}
 		d.w.parts = []library.Part{part("likes"), part("playlists")}
-		ctx, stop := context.WithCancel(d.t.Context())
-		over := make(chan struct{})
-		go func() { defer close(over); d.reader.keep(ctx) }()
-		defer func() { stop(); <-over }()
+		defer reads(d)()
 		times := func() (n int) {
 			synctest.Wait()
 			d.w.mu.Lock()
@@ -704,9 +694,13 @@ func TestProfileIsReadAgain(t *testing.T) {
 		}
 		d.want(`gone from here`, "profile off")
 		close(d.w.hold)
-		<-got
-		if err := <-got; err == nil || len(d.Library.Parts()) != 0 {
-			d.t.Fatalf("%v, %v", err, d.Library.Parts())
+		for range 2 {
+			if err := <-got; err == nil {
+				d.t.Error("a canceled profile read succeeded")
+			}
+		}
+		if len(d.Library.Parts()) != 0 {
+			d.t.Fatal(d.Library.Parts())
 		}
 	})
 }
@@ -958,6 +952,34 @@ func TestLyricsOfUnsureSong(t *testing.T) {
 	}
 }
 
+// The library still calls the song public, and its page is private by now: its
+// name waits for that answer, and then stays here. One that plays is named.
+func TestLyricsOfSongThatIsOpened(t *testing.T) {
+	for _, public := range []bool{true, false} {
+		at(t, func(d *desk) {
+			d.w.words = lyrics.Found{Kind: lyrics.Plain, Text: "Hello"}
+			d.s.loaded = func(gen uint64) {
+				time.AfterFunc(500*time.Millisecond, func() {
+					ev := engine.Event{Kind: engine.Started, Gen: gen}
+					if !public {
+						ev = engine.Event{Kind: engine.Failed, Gen: gen, Err: gone}
+					}
+					d.loop.Post(func() { d.Event(ev) })
+				})
+			}
+			d.on(func() (string, error) {
+				d.Library.Put(place(sc(1), "One"))
+				d.PlayAll([]library.Key{sc(1)}, 0, library.Origin{})
+				return "", nil
+			})
+			d.Do(d.t.Context(), "/", []string{"lyrics"})
+			if named := slices.Contains(d.w.asked, "words One/Someone 3m20s"); named != public {
+				d.t.Errorf("public %v: asked %q", public, d.w.asked)
+			}
+		})
+	}
+}
+
 func TestLoopAfterItsEnd(t *testing.T) {
 	l, stop := NewLoop(), make(chan struct{})
 	close(stop)
@@ -1019,7 +1041,8 @@ func TestPrivateEndsWhatNamesTheSong(t *testing.T) {
 		d.on(func() (string, error) {
 			if l, err := library.Decode([]byte(d.saved["library"])); err != nil || saves > 2 {
 				t.Errorf("%d saves, %v", saves, err)
-			} else if l.Put(place(sc(599), "Last")); true {
+			} else {
+				l.Put(place(sc(599), "Last"))
 				if _, ok := l.Name(sc(599)); ok {
 					t.Error("the last word isn't saved")
 				}
@@ -1108,4 +1131,22 @@ func TestManyPrivateSongsTogether(t *testing.T) {
 			return "", nil
 		})
 	})
+}
+
+func TestStartupNoteSurvivesWaitingForPlayback(t *testing.T) {
+	at(t, func(d *desk) {
+		d.w.sc = []library.Place{place(sc(1), "Lake")}
+		d.on(func() (string, error) { d.Note = "Saved queue damaged"; return "", nil })
+		d.want("(?s)^▶ Lake.*Saved queue damaged", "play Lake")
+		if strings.Contains(d.want("^▶ Lake", "status"), "Saved queue damaged") {
+			t.Error("warning repeated")
+		}
+	})
+}
+
+func readingFiles(d *desk) func() {
+	ctx, stop := context.WithCancel(d.t.Context())
+	over := make(chan struct{})
+	go func() { defer close(over); d.music.keepFiles(ctx) }()
+	return func() { stop(); <-over }
 }

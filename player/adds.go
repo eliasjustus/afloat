@@ -162,7 +162,7 @@ func (s *shelf) startRemoving(id library.Source) {
 		name := s.all()[i].Name
 		s.note(id, goes, "")
 		s.last.Go(func() {
-			_, err := s.remove(s.ctx, string(id))
+			_, err := s.remove(string(id))
 			s.on(func() (string, error) {
 				if s.note(id, "", ""); err != nil {
 					s.note(id, "", err.Error())

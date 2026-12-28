@@ -164,18 +164,18 @@ func TestRoundIsTheListAlone(t *testing.T) {
 	q.Autoplay, q.Repeat = true, RepeatAll
 	q.Add("x")
 	q.AddSimilar("s", "t")
-	var heard []Key
+	var heard string
 	for range 8 {
 		e, _ := q.Current()
-		heard = append(heard, e.Key)
+		heard += string(e.Key)
 		if _, next := q.PeekEnded(); q.Ended() != Play {
 			t.Fatal("it ends")
 		} else if e, _ := q.Current(); e.ID != next.ID {
 			t.Fatalf("%v follows, not %v", e, next)
 		}
 	}
-	if got := string(slices.Concat(asBytes(heard)...)); got != "axbcabca" {
-		t.Fatalf("heard %s", got)
+	if heard != "axbcabca" {
+		t.Fatalf("heard %s", heard)
 	}
 	if q.Wants() {
 		t.Error("a list that begins anew needs no similar songs")
@@ -187,13 +187,6 @@ func TestRoundIsTheListAlone(t *testing.T) {
 	if got := now(q); got[:2] != "b|" || got[len(got)-2:] != "st" || !sameLetters(got[2:6], "cdef") {
 		t.Fatalf("shuffled: %s", got)
 	}
-}
-
-func asBytes(keys []Key) (out [][]byte) {
-	for _, k := range keys {
-		out = append(out, []byte(k))
-	}
-	return
 }
 
 // A single song is followed by what is near it, at once; another begins anew.

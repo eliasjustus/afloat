@@ -8,7 +8,7 @@ import (
 )
 
 // The real sums and their signature, of the release 2026.12.12, are taken, and
-// nothing else is: any other byte in the sums, or in what counts of the signature.
+// nothing else is: sample the sums and check every byte of the signature.
 func TestSigned(t *testing.T) {
 	sums, _ := os.ReadFile("testdata/SHA2-256SUMS")
 	sig, _ := os.ReadFile("testdata/SHA2-256SUMS.sig")
@@ -18,9 +18,9 @@ func TestSigned(t *testing.T) {
 		t.Fatalf("%v, %v", at, err)
 	}
 	for i := range sums {
-		b := slices.Clone(sums)
-		b[i] ^= 1
 		if i%97 == 0 || i == len(sums)-1 {
+			b := slices.Clone(sums)
+			b[i] ^= 1
 			if _, err := signed(key, b, sig); err == nil {
 				t.Fatalf("byte %d of the sums doesn't matter", i)
 			}

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,7 +20,6 @@ type Browser struct {
 	Folder string // where the folder of a try is made: gone with the session
 	Groups string // the record of what was started (childproc)
 	Env    []string
-	Log    *slog.Logger
 
 	program string // the browser; found by itself
 	every   time.Duration

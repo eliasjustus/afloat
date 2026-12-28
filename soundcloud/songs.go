@@ -22,12 +22,14 @@ import (
 const SearchLimit = 50
 
 const (
-	songCap   = 10_000 // songs read of one profile
+	songCap   = 50_000 // songs read of one profile: its likes, and those of all its lists
 	listCap   = 1_000  // lists read of one profile
 	pageCap   = 1_000
 	artistCap = 600 // songs shown of one artist: three questions
 	batch     = 50  // songs asked for by number at once
 )
+
+func (c *Client) most() int { return cmp.Or(c.Most, songCap) }
 
 // song is a track as api-v2 returns it. Inside a list it may be a stub with
 // little more than its number.
@@ -94,8 +96,7 @@ func withSecret(page string, secret json.RawMessage) string {
 
 var (
 	trackAddress = regexp.MustCompile(`^https://soundcloud\.com/[A-Za-z0-9_-]+/([A-Za-z0-9_-]+)$`)
-	listAddress  = regexp.MustCompile(`^https://soundcloud\.com/[A-Za-z0-9_-]+/sets/([A-Za-z0-9_-]+)$`)
-	shareToken   = regexp.MustCompile(`^s-`)
+	listAddress  = regexp.MustCompile(`^https://soundcloud\.com/[A-Za-z0-9_-]+/sets/[A-Za-z0-9_-]+$`)
 	profileName  = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 )
 
@@ -107,8 +108,7 @@ func trackPage(page string) bool {
 }
 
 func listPage(page string) bool {
-	m := listAddress.FindStringSubmatch(page)
-	return m != nil && !shareToken.MatchString(m[1])
+	return listAddress.MatchString(page)
 }
 
 // place is the song as the library keeps it. It is public only if SoundCloud
@@ -561,7 +561,7 @@ func (r *reading) list(ctx context.Context, raw json.RawMessage, secret string) 
 	if id == "" || id == "null" || l.Songs == nil {
 		return library.List{}, nil, errBadData
 	}
-	if len(l.Songs) > songCap {
+	if len(l.Songs) > r.c.most() {
 		return library.List{}, nil, errTooMany
 	}
 	hidden := secret != "" || private(l.Sharing, l.Secret, page)
@@ -748,7 +748,7 @@ func (c *Client) Library(ctx context.Context, profile int64, signed bool, first 
 var ErrOther = source.Fail(source.Other, "soundcloud: another account is signed in")
 
 // ClientID is what SoundCloud knows a guest's browser by.
-func (c *Client) ClientID(ctx context.Context) (string, error) { return c.id(ctx, "") }
+func (c *Client) ClientID(ctx context.Context) (string, error) { return c.id(ctx) }
 
 // Me is the account that access is of, or, where that is "", the one that is
 // signed in.
@@ -821,6 +821,7 @@ func (r *reading) together(ctx context.Context, _ int64) (library.Part, []librar
 		}
 		all += n
 	}
+	var bad error
 	done, seen := 0, map[string]bool{} // done: of the kinds before this one
 	for i, kind := range together {
 		n := 0
@@ -840,6 +841,9 @@ func (r *reading) together(ctx context.Context, _ int64) (library.Part, []librar
 			if errors.Is(err, ErrSignIn) || Passing(err) || ctx.Err() != nil {
 				return part, nil, err
 			}
+			if err != nil {
+				bad = err
+			}
 			if err != nil || len(got.Songs) == 0 {
 				continue // one of many
 			}
@@ -852,12 +856,15 @@ func (r *reading) together(ctx context.Context, _ int64) (library.Part, []librar
 		}
 		done += n
 	}
+	if len(part.Lists) == 0 && bad != nil { // they aren't gone by that
+		return part, nil, bad
+	}
 	return part, places, nil
 }
 
 func (r *reading) likes(ctx context.Context, profile int64) (library.Part, []library.Place, error) {
 	part := library.Part{Name: "likes", Fetched: time.Now()}
-	items, err := r.pages(ctx, fmt.Sprintf("/users/%d/track_likes", profile), songCap, func(like json.RawMessage) {
+	items, err := r.pages(ctx, fmt.Sprintf("/users/%d/track_likes", profile), r.c.most(), func(like json.RawMessage) {
 		var l struct {
 			Song json.RawMessage `json:"track"`
 		}
@@ -974,7 +981,7 @@ func (r *reading) playlists(ctx context.Context, profile int64) (library.Part, [
 			return part, nil, err
 		}
 		part.Lists, places = append(part.Lists, l), append(places, in...)
-		if len(part.Lists) > listCap || len(places) > songCap {
+		if len(part.Lists) > listCap || len(places) > r.c.most() {
 			return part, nil, errTooMany
 		}
 		if r.first != nil {

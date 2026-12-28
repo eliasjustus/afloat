@@ -143,12 +143,6 @@ QPainterPath cut(Sign what)
     case Back:
         add(p, {{16.6, 3}, {16.6, 6}, {9.9, 12}, {18.2, 19.4}, {18.2, 21.6}, {14.4, 21.6}, {5.2, 12.9}, {5.2, 11.4}, {14.8, 3}});
         return p;
-    case List: // songs beside their covers
-        for (const qreal y : {5., 12., 19.}) {
-            add(p, box(2.5, y - 2.2, 4.4, 4.4));
-            add(p, box(9.8, y - .95, 11.7, 1.9));
-        }
-        return p;
     case More: // a cross, and a stroke
         add(p, box(11.05, 4, 1.9, 16));
         [[fallthrough]];
@@ -159,6 +153,34 @@ QPainterPath cut(Sign what)
         add(p, box(1, 4.4, 20, 2.8));
         add(p, box(1, 10.4, 12, 2.8));
         add(p, box(1, 16.4, 16, 2.8));
+        return p;
+    case Give: // the lines of a list, and one more
+        add(p, box(1, 4.4, 20, 2.4));
+        add(p, box(1, 10.8, 11, 2.4));
+        add(p, box(1, 17.2, 8, 2.4));
+        add(p, box(17.05, 10.6, 1.9, 11.4));
+        add(p, box(12.3, 15.35, 11.4, 1.9));
+        return p;
+    case Pen:
+        add(p, {{2.2, 21.8}, {3.9, 15.7}, {8.3, 20.1}});
+        add(p, {{5, 14.4}, {15.6, 3.8}, {20.2, 8.4}, {9.6, 19}});
+        add(p, {{16.8, 2.6}, {18, 1.6}, {22.4, 6}, {21.4, 7.2}});
+        return p;
+    case Done:
+        add(p, {{2.6, 12.6}, {6.4, 10}, {10.2, 15.6}, {20.4, 3.2}, {21.6, 4.2}, {10.8, 20.8}, {9.2, 20.8}});
+        return p;
+    case Bin: {
+        add(p, box(2.6, 4.6, 18.8, 2.2));
+        add(p, box(8.6, 1.8, 6.8, 1.7));
+        QPainterPath in;
+        add(p, {{4.8, 8.4}, {19.2, 8.4}, {17.8, 22.4}, {6.2, 22.4}});
+        add(in, {{8.4, 10.2}, {11, 10.2}, {11, 20.6}, {9.2, 20.6}});
+        add(in, {{13, 10.2}, {15.6, 10.2}, {14.8, 20.6}, {13, 20.6}});
+        return p.subtracted(in);
+    }
+    case Grip: // up and down
+        add(p, {{12, 1.4}, {17.6, 8}, {15.4, 9}, {12, 5.8}, {8.6, 9}, {6.4, 8}});
+        add(p, {{12, 22.6}, {17.6, 16}, {15.4, 15}, {12, 18.2}, {8.6, 15}, {6.4, 16}});
         return p;
     case Bottle: // on the water, its neck up
     case Letter: { // with something in it
@@ -193,7 +215,7 @@ QPainterPath cut(Sign what)
 const QPainterPath &path(Sign what)
 {
     static const auto all = [] {
-        std::array<QPainterPath, Letter + 1> made;
+        std::array<QPainterPath, Grip + 1> made;
         for (size_t i = 0; i < made.size(); ++i)
             made[i] = cut(Sign(i));
         return made;

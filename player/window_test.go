@@ -8,11 +8,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"maps"
 	"math"
 	"net"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -20,6 +23,7 @@ import (
 	"time"
 
 	"afloat/engine"
+	"afloat/files"
 	"afloat/library"
 	"afloat/lyrics"
 	"afloat/soundcloud"
@@ -27,6 +31,7 @@ import (
 
 // view is a window as the far side of the line sees it.
 type view struct {
+	updates sync.Mutex // sources and results can change again without another request
 	d       *desk
 	conn    net.Conn
 	songs   map[library.Key]toldSong
@@ -40,6 +45,7 @@ type view struct {
 	found   *toldFound
 	people  *toldPeople
 	offer   toldOffer
+	changed []toldChange
 	words   *toldWords
 	wave    *toldWave
 	read    *toldRead
@@ -52,7 +58,11 @@ type view struct {
 	said    []string
 	covers  []toldCover
 	levels  int
+	strokes int
+	drop    *[2]float64
+	drops   int
 	over    bool // the player let go
+	stays   int  // it was closed and told to stay
 }
 
 func (d *desk) window(cover func(context.Context, []library.Place) (string, error), levels func(uint64, uint32) engine.PrintLevels) *view {
@@ -64,7 +74,11 @@ func (d *desk) window(cover func(context.Context, []library.Place) (string, erro
 	go d.windows.serve(d.t.Context(), far, cover, levels)
 	go func() {
 		defer func() { v.over = true }()
-		in := json.NewDecoder(near)
+		var input io.Reader = near
+		if d.outbound != nil {
+			input = io.TeeReader(input, d.outbound)
+		}
+		in := json.NewDecoder(input)
 		for {
 			var m message
 			if in.Decode(&m) != nil {
@@ -89,7 +103,9 @@ func (d *desk) window(cover func(context.Context, []library.Place) (string, erro
 				}
 			}
 			if m.Found != nil {
+				v.updates.Lock()
 				v.found = m.Found
+				v.updates.Unlock()
 				for _, k := range v.found.Keys {
 					if !slices.ContainsFunc(v.found.Lists, func(l toldSet) bool { return l.Key == k }) {
 						named = append(named, k)
@@ -126,7 +142,9 @@ func (d *desk) window(cover func(context.Context, []library.Place) (string, erro
 				v.more = *m.More
 			}
 			if m.Sources != nil {
+				v.updates.Lock()
 				v.sources = *m.Sources
+				v.updates.Unlock()
 			}
 			if m.Self != nil {
 				v.self = *m.Self
@@ -147,11 +165,21 @@ func (d *desk) window(cover func(context.Context, []library.Place) (string, erro
 				v.covers = append(v.covers, *m.Cover)
 			}
 			v.levels += len(m.Levels)
+			v.strokes += len(m.Strokes)
+			if m.Drop != nil {
+				v.drop, v.drops = m.Drop, v.drops+1
+			}
 			if m.Offer != nil {
 				v.offer = *m.Offer
 			}
+			if m.Changed != nil {
+				v.changed = append(v.changed, *m.Changed)
+			}
 			if m.Said != "" {
 				v.said = append(v.said, m.Said)
+			}
+			if m.Stays {
+				v.stays++
 			}
 		}
 	}()
@@ -451,6 +479,37 @@ func TestWindowSearches(t *testing.T) {
 	})
 }
 
+// The sources' answer takes nothing away that was found here before: somebody
+// may just be at it.
+func TestWindowSearchKeepsWhatIsHere(t *testing.T) {
+	at(t, func(d *desk) {
+		var places []library.Place
+		var k []library.Key
+		for i := range 50 {
+			places, k = append(places, place(sc(i+1), "Song "+strconv.Itoa(i+1))), append(k, sc(i+1))
+		}
+		d.has(places[:40])
+		d.on(func() (string, error) {
+			for i := range 40 {
+				d.Library.SetLiked(k[39-i], true, time.Now().Add(time.Duration(i)*time.Second))
+			}
+			d.Asked()
+			return "", nil
+		})
+		d.w.sc = append(slices.Clone(places[38:39]), places[40:]...) // one is known here too
+		v := d.window(nil, nil)
+		v.ask(ask{Do: "find", Text: "song"})
+		if !slices.Equal(v.found.Keys, k[:40]) {
+			t.Fatalf("%v", v.found.Keys)
+		}
+		v.ask(ask{Do: "search", Text: "song"})
+		want := slices.Concat(k[:12], k[38:39], k[40:], k[12:38], k[39:40])
+		if !v.found.Done || !slices.Equal(v.found.Keys, want) {
+			t.Errorf("%d songs: %v", len(v.found.Keys), v.found.Keys)
+		}
+	})
+}
+
 func TestWindowWords(t *testing.T) {
 	at(t, func(d *desk) {
 		places, k := some(2)
@@ -468,6 +527,106 @@ func TestWindowWords(t *testing.T) {
 		v.ask(ask{Do: "words"})
 		if v.words.Key != k[1] || len(v.words.Lines) != 0 || v.words.Note == "" || v.words.From != "" || len(d.w.asked) != n {
 			t.Errorf("a private song: %+v, asked %v", v.words, d.w.asked[n:])
+		}
+	})
+}
+
+// Turned off means that nothing about a song goes out for its words, however they are wanted.
+func TestWindowWordsTurnedOff(t *testing.T) {
+	at(t, func(d *desk) {
+		places, k := some(3)
+		for i := range places {
+			places[i].Public, places[i].Unsure = i < 2, i == 2
+		}
+		d.has(places)
+		d.w.words = lyrics.Found{Kind: lyrics.Timed, Text: "[00:01.00]one\n[00:02.50]two"}
+		v := d.window(nil, nil)
+		v.ask(ask{Do: "play", Keys: k})
+		v.ask(ask{Do: "words"})
+		v.ask(ask{Do: "sung", On: false})
+		n := len(d.w.asked)
+		v.ask(ask{Do: "words"})
+		if v.words.Key != k[0] || len(v.words.Lines) != 2 || len(d.w.asked) != n {
+			t.Errorf("words found before: %+v", v.words)
+		}
+		for range 2 {
+			v.ask(ask{Do: "next"})
+			n = len(d.w.asked)
+			v.ask(ask{Do: "words"})
+			d.want("no: .*turned off", "lyrics")
+			if len(v.words.Lines) != 0 || !strings.Contains(v.words.Note, "turned off") || len(d.w.asked) != n {
+				t.Errorf("turned off: %+v, asked %v", v.words, d.w.asked[n:])
+			}
+		}
+		v.ask(ask{Do: "previous"})
+		v.ask(ask{Do: "sung", On: true})
+		if v.words.Key != k[1] || len(v.words.Lines) != 2 || v.words.Note != "" {
+			t.Errorf("and on: %+v", v.words)
+		}
+		v.ask(ask{Do: "sung", On: false})
+		v.ask(ask{Do: "play", Keys: k[:1]})
+		n = len(d.w.asked)
+		v.ask(ask{Do: "words"})
+		if v.words.Key != k[0] || len(v.words.Lines) != 2 || len(d.w.asked) != n {
+			t.Errorf("kept from before: %+v, asked %v", v.words, d.w.asked[n:])
+		}
+	})
+}
+
+// Turned off while a song's words are looked for: nothing more goes out.
+func TestWindowWordsTurnedOffMeanwhile(t *testing.T) {
+	at(t, func(d *desk) { // while it is asked whether the song is public
+		d.w.sc = []library.Place{place(sc(1), "One")}
+		d.on(func() (string, error) {
+			d.Library.MirrorSoFar(library.SoundCloud, 7, nil, d.w.sc)
+			d.PlayAll([]library.Key{sc(1)}, 0, library.Origin{})
+			return "", nil
+		})
+		d.w.sc[0].Public = true
+		all, was := d.from.All, 0
+		for i := range all {
+			if ask := all[i].Ask; ask != nil {
+				all[i].Ask = func(ctx context.Context, k library.Place) ([]library.Place, error) {
+					was++
+					time.Sleep(2 * time.Second) // and the answer comes all the same
+					return ask(context.WithoutCancel(ctx), k)
+				}
+			}
+		}
+		v := d.window(nil, nil)
+		v.ask(ask{Do: "words"})
+		v.ask(ask{Do: "sung", On: false})
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		for _, a := range d.w.all() {
+			if strings.HasPrefix(a, "words") {
+				t.Errorf("asked after all: %q", a)
+			}
+		}
+		if was != 1 || v.words == nil || !strings.Contains(v.words.Note, "turned off") {
+			t.Errorf("asked %d times, told %+v", was, v.words)
+		}
+	})
+	at(t, func(d *desk) { // while it is asked for its words, under one name after another
+		places, k := some(1)
+		places[0].Public = true
+		d.has(places)
+		ended := false
+		d.from.Words = func(ctx context.Context, _ lyrics.Song) (lyrics.Found, error) {
+			select {
+			case <-ctx.Done():
+				ended = true
+				return lyrics.Found{}, ctx.Err()
+			case <-time.After(time.Minute):
+				return lyrics.Found{Kind: lyrics.Plain, Text: "Hello"}, nil
+			}
+		}
+		v := d.window(nil, nil)
+		v.ask(ask{Do: "play", Keys: k})
+		v.ask(ask{Do: "words"})
+		v.ask(ask{Do: "sung", On: false})
+		if !ended || v.words == nil || !strings.Contains(v.words.Note, "turned off") {
+			t.Errorf("ended %v, told %+v", ended, v.words)
 		}
 	})
 }
@@ -655,6 +814,76 @@ func TestWindowCovers(t *testing.T) {
 	})
 }
 
+// A cover whose address changes while it waits for its turn is fetched from
+// the new one.
+func TestWindowCoverMovesWhileItWaits(t *testing.T) {
+	at(t, func(d *desk) {
+		places, k := some(5)
+		d.has(places)
+		d.OnDisk = func([]library.Place) (string, bool) { return "", false }
+		hold := make(chan struct{})
+		var asked []string
+		v := d.window(func(ctx context.Context, p []library.Place) (string, error) {
+			<-hold
+			asked = append(asked, p[0].Cover)
+			return "/covers/" + p[0].Title, nil
+		}, nil)
+		v.ask(ask{Do: "cover", Keys: k[1:]}) // all four hang
+		v.ask(ask{Do: "cover", Keys: k[:1]})
+		places[0].Cover = "https://i1.sndcdn.com/new-large.jpg"
+		d.has(places[:1])
+		for range k {
+			hold <- struct{}{}
+			synctest.Wait()
+		}
+		if len(asked) != 5 || asked[4] != places[0].Cover {
+			t.Errorf("asked for %q", asked)
+		}
+	})
+}
+
+// What lies on disk comes at once, however many downloads hang, and what has
+// to be fetched is asked for in the same order as ever.
+func TestWindowCoversOnDiskDontWait(t *testing.T) {
+	at(t, func(d *desk) {
+		places, k := some(9)
+		d.has(places)
+		d.OnDisk = func(p []library.Place) (string, bool) {
+			if p[0].Key == k[0] || p[0].Key == k[1] {
+				return "/covers/" + p[0].Title, true
+			}
+			return "", false
+		}
+		var order []string
+		hold := make(chan struct{})
+		v := d.window(func(ctx context.Context, p []library.Place) (string, error) {
+			<-hold
+			order = append(order, p[0].Title)
+			return "/covers/" + p[0].Title, nil
+		}, nil)
+		v.ask(ask{Do: "cover", Keys: k[2:7]}) // four hang, one waits
+		v.ask(ask{Do: "cover", Keys: []library.Key{k[7], k[0], k[8], k[1], "soundcloud:404"}})
+		got := map[library.Key]string{}
+		for _, c := range v.covers {
+			got[c.Key] = c.Path
+		}
+		if len(v.covers) != 3 || got[k[0]] != "/covers/Song A" || got[k[1]] != "/covers/Song B" || got["soundcloud:404"] != "" {
+			t.Errorf("at once: %v", v.covers)
+		}
+		for range 7 {
+			hold <- struct{}{}
+			synctest.Wait()
+		}
+		// Whichever of the first five waited comes after what was asked for later.
+		if want := []string{"Song H", "Song I"}; len(order) != 7 || !slices.Equal(order[4:6], want) {
+			t.Errorf("order %v, want %v after the first four", order, want)
+		}
+		if len(v.covers) != 10 {
+			t.Errorf("%d answers: %v", len(v.covers), v.covers)
+		}
+	})
+}
+
 func TestWindowLevels(t *testing.T) {
 	at(t, func(d *desk) {
 		places, k := some(1)
@@ -665,7 +894,17 @@ func TestWindowLevels(t *testing.T) {
 				t.Errorf("asked after %d, want %d", after, last)
 			}
 			last++
-			l.Frames[0], l.Count = uint64(last)<<32|255<<16|51<<8, 1
+			l.Frames[0], l.Count = uint64(last)<<32|1<<24|255<<16|51<<8, 1
+			// Struck every sixth look, and each is told as long as it is near.
+			for at := int64(last) / 6 * 6; at <= int64(last)+4; at += 6 {
+				if at > 0 {
+					l.Strokes[l.Struck] = engine.Stroke{At: at, In: float64(at-int64(last)) / 30, Hard: -.5}
+					l.Struck++
+				}
+			}
+			if last > 10 {
+				l.ToDrop, l.Hard = 2.12345, .8
+			}
 			return l
 		})
 		v.ask(ask{Do: "play", Keys: k})
@@ -679,6 +918,12 @@ func TestWindowLevels(t *testing.T) {
 		synctest.Wait()
 		if v.levels < 25 || v.levels > 36 {
 			t.Errorf("%d levels in a second", v.levels)
+		}
+		if v.drop == nil || *v.drop != [2]float64{2.123, .8} || v.drops != v.levels-10 {
+			t.Errorf("drop %v, with %d of %d levels", v.drop, v.drops, v.levels)
+		}
+		if v.strokes < 4 || v.strokes > 6 {
+			t.Errorf("%d strokes in a second, want 5", v.strokes)
 		}
 		v.ask(ask{Do: "toggle"})
 		n := v.levels
@@ -812,6 +1057,144 @@ func TestWindowGoodbyeAfterQuiet(t *testing.T) {
 	})
 }
 
+// A window that was closed while the player was held up is gone before that is
+// read. It counts all the same: nobody could end the music otherwise.
+func TestCloseIsReadAfterTheWindowWent(t *testing.T) {
+	c, end := outsideABubble(t)
+	defer end()
+	quit := make(chan struct{}, 1)
+	c.Quit = func() { quit <- struct{}{} }
+	near, far := pair(t)
+	n := uint32(0)
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		c.windows.serve(t.Context(), far, nil, func(uint64, uint32) (l engine.PrintLevels) { // what it is told most often
+			n++
+			l.Frames[0], l.Count = uint64(n)<<32, 1
+			return l
+		})
+	}()
+	go io.Copy(io.Discard, near)
+	_, k := some(1)
+	fmt.Fprintf(near, "{\"do\":\"play\",\"keys\":[%q]}\n{\"do\":\"levels\",\"on\":true}\n", k[0])
+	time.Sleep(300 * time.Millisecond)
+	held := make(chan struct{})
+	c.loop.Post(func() { <-held })
+	fmt.Fprintln(near, `{"do":"volume","n":40}`)
+	time.Sleep(100 * time.Millisecond)
+	fmt.Fprintln(near, `{"do":"close"}`)
+	near.Close()
+	time.Sleep(300 * time.Millisecond)
+	close(held)
+	select {
+	case <-served:
+	case <-time.After(10 * time.Second):
+		t.Fatal("it is still served")
+	}
+	select {
+	case <-quit:
+	case <-time.After(time.Second):
+		t.Error("the close was never read: the music plays on without a window")
+	}
+}
+
+// outsideABubble is a player in real time, as sockets need it, with a song that plays once it is asked for.
+func outsideABubble(t *testing.T) (c *Control, end func()) {
+	log := slog.New(slog.DiscardHandler)
+	loop, s := NewLoop(), &sound{}
+	from := Sources{All: append(sides(&web{}), files.Source())}
+	p := New(t.Context(), s, from, library.New(), library.NewQueue(), 0, loop.Post, func(string, []byte) {}, log)
+	c = NewControl(p, loop, from, &level{}, UsualSettings(), nil, log)
+	stop, over := make(chan struct{}), make(chan struct{})
+	go func() { defer close(over); loop.Run(stop, p.Busy, p.Tick, c.EndTurn) }()
+	s.loaded = func(gen uint64) {
+		time.AfterFunc(20*time.Millisecond, func() { loop.Post(func() { p.Event(engine.Event{Kind: engine.Started, Gen: gen}) }) })
+	}
+	places, _ := some(1)
+	c.on(func() (string, error) { c.Library.Put(places...); c.Changed(); return "", nil })
+	return c, func() { loop.Do(p.Close); close(stop); <-over }
+}
+
+// pair is a line as a window has it.
+func pair(t *testing.T) (near, far net.Conn) {
+	at, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer at.Close()
+	if near, err = net.Dial("tcp", at.Addr().String()); err != nil {
+		t.Fatal(err)
+	}
+	if far, err = at.Accept(); err != nil {
+		t.Fatal(err)
+	}
+	return near, far
+}
+
+// A window that is gone before it can be told that nothing is saved ends
+// Afloat all the same: the music would play on without one.
+func TestCloseOfAGoneWindowWhileNothingCanBeSaved(t *testing.T) {
+	at(t, func(d *desk) {
+		quit := 0
+		d.trouble = func() error { return errors.New("no space left") }
+		d.Saved = func() error { time.Sleep(time.Second); return d.trouble() }
+		d.Quit = func() { quit++ }
+		v := d.window(nil, nil)
+		v.ask(ask{Do: "close"})
+		v.conn.Close()
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+		if quit != 1 {
+			t.Errorf("ended %d times", quit)
+		}
+	})
+}
+
+// While nothing can be saved a window says so, and closing the last one, or
+// Quit, ends Afloat only at the second time: what was changed would be lost.
+func TestCloseWhileNothingCanBeSaved(t *testing.T) {
+	for _, do := range []string{"close", "quit"} {
+		at(t, func(d *desk) {
+			var full error
+			quit, tries := 0, 0
+			d.trouble = func() error { return full }
+			d.Saved = func() error { tries++; return full }
+			d.Quit = func() { quit++ }
+			d.on(func() (string, error) { d.Note = "Your library was set aside."; return "", nil })
+			v := d.window(nil, nil)
+			if len(v.said) != 1 || v.said[0] != "Your library was set aside." {
+				t.Errorf("at the start it was told %q", v.said)
+			}
+			full = errors.New("no space left")
+			d.on(func() (string, error) { return "", nil }) // as the writer has it
+			synctest.Wait()
+			if v.now.Note != cantSave {
+				t.Errorf("it isn't told that nothing is saved: %q", v.now.Note)
+			}
+			v.ask(ask{Do: do})
+			if quit != 0 || v.stays != 1 || len(v.said) != 2 || tries != 1 {
+				t.Errorf("%s: ended %d times, stays %d, tried %d, said %q", do, quit, v.stays, tries, v.said)
+			}
+			v.ask(ask{Do: do})
+			if quit != 1 {
+				t.Errorf("%s again: ended %d times", do, quit)
+			}
+			full = nil // there is room, which is learned by the next try
+			d.on(func() (string, error) { return "", nil })
+			synctest.Wait()
+			if v.now.Note != "" {
+				t.Errorf("it still says %q", v.now.Note)
+			}
+			d.trouble = func() error { return errors.New("of the last try") }
+			v.ask(ask{Do: do})
+			if quit != 2 || v.stays != 1 {
+				t.Errorf("%s with room again: ended %d times, stays %d", do, quit, v.stays)
+			}
+		})
+	}
+}
+
 func TestSameScreen(t *testing.T) {
 	for _, c := range []struct {
 		a, b string
@@ -841,9 +1224,9 @@ func TestLikesAreOneList(t *testing.T) {
 		v := d.window(nil, nil)
 		v.ask(ask{Do: "play", Keys: k, N: 1, Text: "Likes", List: "likes"})
 		d.want(`Likes`, "likes")
-		d.want(`.`, "play 1")
+		d.want(`^▶`, "play 1")
 		d.on(func() (string, error) {
-			if d.Queue.Origin().Name != "Likes" || d.Queue.Len() != 3 || d.Queue.Away() != nil {
+			if d.Queue.Pos() != 0 || d.Queue.Origin().Name != "Likes" || d.Queue.Len() != 3 || d.Queue.Away() != nil {
 				t.Errorf("%+v, away %+v", d.Queue.Origin(), d.Queue.Away())
 			}
 			return "", nil

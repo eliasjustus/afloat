@@ -15,16 +15,19 @@ import (
 // is signed in there.
 type reader struct {
 	*Control
-	now    *reading // under way, or nil
-	broken bool     // the last one ended early, by what may be over soon
-	again  nudge    // broken was set, or it is another profile
+	changing chan struct{} // keep profile changes out of a removal, even while signing out
+	now      *reading      // under way, or nil
+	broken   bool          // the last one ended early, by what may be over soon
+	again    nudge         // broken was set, or it is another profile
 }
 
-func (rd *reader) begin(c *Control) { rd.Control, rd.again = c, make(nudge, 1) }
+func (rd *reader) begin(c *Control) {
+	rd.Control, rd.again = c, make(nudge, 1)
+	rd.changing = make(chan struct{}, 1)
+}
 
 func (rd *reader) profile(ctx context.Context, what string) (string, error) {
-	switch what {
-	case "":
+	if what == "" {
 		return rd.on(func() (string, error) {
 			if s := rd.signedIn(); s.ID != 0 && s.Ended {
 				return signInEnded + " You were " + s.Name + ".", nil
@@ -36,10 +39,21 @@ func (rd *reader) profile(ctx context.Context, what string) (string, error) {
 			}
 			return "Profile: " + rd.set.Profile.Name, nil
 		})
-	case "off": // and signed out, if they are in
+	}
+	return rd.chooseProfile(ctx, what, rd.profiles.asked.Add(1))
+}
+
+func (rd *reader) chooseProfile(ctx context.Context, what string, n uint64) (string, error) {
+	if what == "off" { // and signed out, if they are in
+		rd.changing <- struct{}{}
+		defer func() { <-rd.changing }()
+		if n < rd.profiles.chosen {
+			return "", context.Canceled
+		}
 		rd.door.callOff()
 		signed := false
 		if _, err := rd.on(func() (string, error) {
+			rd.profiles.chosen = n
 			rd.set.Profile = Profile{}
 			rd.Control.keep()
 			signed = rd.signedIn().ID != 0
@@ -78,14 +92,28 @@ func (rd *reader) profile(ctx context.Context, what string) (string, error) {
 	if err != nil {
 		return "", say(rd.from.account().Name, err)
 	}
-	if _, err := rd.on(func() (string, error) {
+	select {
+	case rd.changing <- struct{}{}:
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+	_, err = rd.on(func() (string, error) {
+		if ctx.Err() != nil || n < rd.profiles.chosen {
+			return "", context.Canceled
+		}
 		if s := rd.signedIn(); s.ID != 0 && s.ID != id {
 			return "", problem("You are signed in as " + s.Name + ". Sign out first.")
+		}
+		rd.profiles.chosen = n
+		if rd.now != nil && rd.now.of.ID != id {
+			rd.stop()
 		}
 		rd.set.Profile = Profile{ID: id, Name: who}
 		rd.Control.keep()
 		return "", nil
-	}); err != nil {
+	})
+	<-rd.changing
+	if err != nil {
 		return "", err
 	}
 	return rd.sync(ctx)

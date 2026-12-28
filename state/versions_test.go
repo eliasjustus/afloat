@@ -99,7 +99,7 @@ func TestGoingBack(t *testing.T) {
 }
 
 // begin is a start of version v: what it finds, what it says of the library,
-// and how many files that were set aside there are. room says whether anything
+// and how many files that were set aside there are. settles says whether anything
 // can be written once it was read.
 func begin(t *testing.T, d Dirs, v string, settles bool) (l *library.Library, q *library.Queue, said error, aside int) {
 	t.Helper()

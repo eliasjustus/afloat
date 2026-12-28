@@ -63,6 +63,8 @@ type backend struct {
 	lookPage   string
 	look       *lookAhead
 	lookClosed bool
+
+	poising
 }
 
 // Open returns the engine's backend. It opens the audio output only when
@@ -93,13 +95,20 @@ type boundKey struct{} // holds the page that a context is limited for
 // resolve looks page up and, for HLS, reads its playlist.
 func (b *backend) resolve(ctx context.Context, page string) (*source, error) {
 	ctx = bounded(ctx, page)
+	may, end := context.WithCancel(bounded(b.with(context.Background()), page)) // from before it is asked
 	src, err := lookup(ctx, page)
 	if err == nil && src.hls {
 		err = b.playlist(ctx, src)
 	}
 	if err != nil {
+		end()
+		b.heed(err)
 		return nil, err
 	}
+	if src.quiet {
+		b.quieten()
+	}
+	b.remember(may, end, page, src)
 	return src, nil
 }
 
@@ -121,17 +130,37 @@ func (b *backend) openTrack(ctx context.Context, page string, known, at time.Dur
 		ctx = other
 		t, err = b.openOnce(ctx, page, known, at, asked)
 	}
-	if err == nil && t.source().by != nil && cmds.Played != nil {
-		cmds.Played(ctx, *t.source().by)
+	if err == nil && cmds.Played != nil {
+		// A refresh can replace a named source with an unnamed one.
+		if by := t.source().by; by != nil {
+			cmds.Played(ctx, *by)
+		}
 	}
 	return t, err
 }
 
-// openOnce opens it from a held look-ahead when that is for page, else looked
-// up now. asked is set to what looked it up, where that has a name.
+// openOnce opens it from a held look-ahead when that is for page, or from a
+// lookup made lately, else looked up now. asked is set to what looked it up,
+// where that has a name.
 func (b *backend) openOnce(ctx context.Context, page string, known, at time.Duration, asked *atomic.Pointer[string]) (*track, error) {
 	ctx = bounded(ctx, page)
 	src := b.takeLookAhead(ctx, page)
+	if src == nil {
+		if !early(ctx) {
+			b.awaitNear(ctx, page)
+		}
+		if src = b.recall(page); src != nil {
+			if t, err := b.openFrom(ctx, page, known, at, asked, src); err == nil || ctx.Err() != nil || early(ctx) && !b.spend(poiseLookups) {
+				return t, err
+			}
+			src = nil // it may be the address
+		}
+	}
+	return b.openFrom(ctx, page, known, at, asked, src)
+}
+
+// openFrom opens it from src, or looked up now without one.
+func (b *backend) openFrom(ctx context.Context, page string, known, at time.Duration, asked *atomic.Pointer[string], src *source) (*track, error) {
 	var err error
 	if src != nil && src.by != nil {
 		asked.Store(src.by)
@@ -151,6 +180,7 @@ func (b *backend) openOnce(ctx context.Context, page string, known, at time.Dura
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+		b.forget(page)
 		return nil, err
 	}
 	return t, nil
@@ -202,6 +232,15 @@ func (b *backend) Play(ctx context.Context, page string, known, offset time.Dura
 			err = fmt.Errorf("%w (%w)", err, ErrOutputLost)
 		}
 		return fmt.Errorf("audio output unavailable: %w", err)
+	}
+	b.chosen(page)
+	if offset <= 0 {
+		if t := b.takePoised(ctx, page, known); t != nil {
+			if by, played := t.source().by, commands(ctx).Played; by != nil && played != nil {
+				played(ctx, *by)
+			}
+			return b.commit(t, g)
+		}
 	}
 	t, err := b.openTrack(ctx, page, known, max(0, offset))
 	if err != nil {
@@ -380,6 +419,7 @@ func (b *backend) Stop() {
 
 func (b *backend) Close() {
 	b.closeLookAhead()
+	b.closePoised()
 	b.Stop()
 	b.out.Close()
 }
@@ -628,6 +668,8 @@ func (b *backend) takeLookAhead(ctx context.Context, page string) *source {
 			var src *source
 			if l.usable() {
 				src = l.src
+			} else if l.src != nil {
+				b.forget(page)
 			}
 			l.src = nil
 			b.lookMu.Unlock()

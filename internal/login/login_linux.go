@@ -17,14 +17,8 @@ type Entry struct{ Menu, Start string }
 
 // Usual is where tools/install puts them.
 func Usual(home string) Entry {
-	dir := func(name, usual string) string {
-		if d := os.Getenv(name); filepath.IsAbs(d) {
-			return d
-		}
-		return filepath.Join(home, usual)
-	}
-	return Entry{filepath.Join(dir("XDG_DATA_HOME", ".local/share"), "applications", "afloat.desktop"),
-		filepath.Join(dir("XDG_CONFIG_HOME", ".config"), "autostart", "afloat.desktop")}
+	place := programs.Usual(home)
+	return Entry{place.Menu, place.Login}
 }
 
 // Installed says that the menu's entry opens the program self, or the starter

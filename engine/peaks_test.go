@@ -45,7 +45,7 @@ func TestPeaksOfAWholeSong(t *testing.T) {
 }
 
 func TestOneSongIsReadAtATime(t *testing.T) {
-	r := makeRig(t, false, nil)
+	r := newRig(t, nil)
 	r.pages[pagePrefix+"src.wav"] = "src.wav"
 	r.b.reading <- struct{}{} // another one is
 	ctx, stop := context.WithTimeout(t.Context(), 50*time.Millisecond)
@@ -53,8 +53,8 @@ func TestOneSongIsReadAtATime(t *testing.T) {
 	if _, err := r.p.Peaks(ctx, Source{Location: pagePrefix + "src.wav"}, 100); !errors.Is(err, context.DeadlineExceeded) || len(r.programs) != 0 {
 		t.Fatalf("%v, started %v", err, r.programs)
 	}
-	r.b.readFor = 1500 * time.Millisecond
-	time.AfterFunc(1600*time.Millisecond, func() { <-r.b.reading }) // the wait doesn't count
+	r.b.readFor = 10 * time.Second
+	time.AfterFunc(10100*time.Millisecond, func() { <-r.b.reading }) // the wait doesn't count
 	for range 2 {
 		if _, err := r.p.Peaks(t.Context(), Source{Location: pagePrefix + "src.wav"}, 100); err != nil {
 			t.Fatal(err)

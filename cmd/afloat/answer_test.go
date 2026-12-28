@@ -11,7 +11,7 @@ import (
 
 // Signing in takes as long as somebody needs; anything else has an end.
 func TestHowLongACommandTakes(t *testing.T) {
-	for word, want := range map[string]string{"signin": "in", "search": context.DeadlineExceeded.Error()} {
+	for word, want := range map[string]answer{"signin": {Text: "in"}, "search": {Error: context.DeadlineExceeded.Error()}} {
 		synctest.Test(t, func(t *testing.T) {
 			here, there := net.Pipe()
 			go answerOne(t.Context(), there, func(ctx context.Context, _ request) (string, error) {
@@ -26,7 +26,7 @@ func TestHowLongACommandTakes(t *testing.T) {
 				t.Fatal(err)
 			}
 			var a answer
-			if err := json.NewDecoder(here).Decode(&a); err != nil || a.Text+a.Error != want {
+			if err := json.NewDecoder(here).Decode(&a); err != nil || a != want {
 				t.Errorf("%s: %+v %v", word, a, err)
 			}
 			here.Close()
@@ -35,23 +35,29 @@ func TestHowLongACommandTakes(t *testing.T) {
 	}
 }
 
-// That a browser opens is said only where one does.
-func TestARefusedSignInOpensNothing(t *testing.T) {
+// The client announces the browser only when sign-in takes a while.
+func TestSignInMessage(t *testing.T) {
 	for _, c := range []struct {
-		word  string
-		after time.Duration
-		opens bool
-	}{{"signin", 0, false}, {"signin", 3 * time.Minute, true}, {"search", 3 * time.Minute, false}} {
+		word     string
+		after    time.Duration
+		reply    answer
+		announce bool
+	}{
+		{"signin", 0, answer{Error: "Sign out first."}, false},
+		{"signin", 0, answer{Text: "done"}, false},
+		{"signin", 3 * time.Minute, answer{Text: "done"}, true},
+		{"search", 3 * time.Minute, answer{Text: "done"}, false},
+	} {
 		synctest.Test(t, func(t *testing.T) {
 			here, there := net.Pipe()
 			go func() {
 				time.Sleep(c.after)
-				json.NewEncoder(there).Encode(answer{Text: "done"})
+				json.NewEncoder(there).Encode(c.reply)
 			}()
-			opened := false
-			a, err := reply(here, c.word, func() { opened = true })
-			if a.Text != "done" || err != nil || opened != c.opens {
-				t.Errorf("%+v: %+v %v, opened %v", c, a, err, opened)
+			announced := false
+			a, err := reply(here, c.word, func() { announced = true })
+			if a != c.reply || err != nil || announced != c.announce {
+				t.Errorf("%+v: %+v %v, announced %v", c, a, err, announced)
 			}
 		})
 	}

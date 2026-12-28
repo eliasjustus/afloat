@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"afloat/library"
@@ -134,15 +135,12 @@ func TestLikesKeepTheirOrderAndDates(t *testing.T) {
 }
 
 func TestPlaylistsAreReadWhole(t *testing.T) {
-	list := func(id int, more, songs string) string {
-		return fmt.Sprintf(`{"kind":"playlist","id":%d,"title":"List %d","permalink_url":"https://soundcloud.com/someone/sets/l%d","tracks":[%s]%s}`, id, id, id, songs, more)
-	}
 	c, asked := site(t, map[string]string{
-		"/users/7/playlists_without_albums?limit=200": `{"collection":[` + list(10, public, "") + "," + list(11, `,"sharing":"private"`, "") + `,{"id":12}]}`,
+		"/users/7/playlists_without_albums?limit=200": `{"collection":[` + listJSON(10, public, "") + "," + listJSON(11, `,"sharing":"private"`, "") + `,{"id":12}]}`,
 		"/users/7/playlist_likes?limit=200":           `{"collection":[{"playlist":{"id":10}},{"playlist":{"id":13}},{"playlist":{"id":14}}]}`,
-		"/playlists/10":                               list(10, public, track(1, public)+`,{"id":2},{"id":2},{"id":1}`),
-		"/playlists/13":                               list(13, `,"sharing":"private"`, track(3, public)),
-		"/playlists/14":                               list(14, public, ""),
+		"/playlists/10":                               listJSON(10, public, track(1, public)+`,{"id":2},{"id":2},{"id":1}`),
+		"/playlists/13":                               listJSON(13, `,"sharing":"private"`, track(3, public)),
+		"/playlists/14":                               listJSON(14, public, ""),
 		"/tracks?ids=2":                               `[` + track(2, public) + `]`,
 	})
 	part, places, err := c.Playlists(t.Context(), 7)
@@ -213,13 +211,15 @@ func wrap(inner http.RoundTripper, body func(*http.Request) string) idTransport 
 func TestOpenAnAddress(t *testing.T) {
 	const secret = "https://soundcloud.com/someone/t2/s-Invented"
 	const list = "https://soundcloud.com/someone/sets/l3/s-Invented"
-	c, asked := site(t, map[string]string{
+	answers := map[string]string{
+		"/users/7/tracks?limit=200":                                             `{"collection":[` + track(1, public) + `]}`,
 		"/resolve?url=https%3A%2F%2Fsoundcloud.com%2Fsomeone%2Ft1":              track(1, public),
 		"/resolve?url=https%3A%2F%2Fsoundcloud.com%2Fsomeone%2Ft2%2Fs-Invented": track(2, public), // it doesn't say that it is private
 		"/resolve?url=https%3A%2F%2Fsoundcloud.com%2Fsomeone":                   `{"kind":"user","id":7,"username":" Someone "}`,
 		"/resolve?url=https%3A%2F%2Fsoundcloud.com%2Fsomeone%2Fsets%2Fl3%2Fs-Invented": `{"kind":"playlist","id":3,"title":"Shared","sharing":"private","secret_token":"s-Invented",
  "permalink_url":"https://soundcloud.com/someone/sets/l3","tracks":[` + track(1, public) + "," + track(4, `,"sharing":"private","secret_token":"s-Own"`) + `]}`,
-	})
+	}
+	c, asked := site(t, answers)
 	_, got, err := c.Open(t.Context(), " https://soundcloud.com/someone/t1 ")
 	if want(t, got, err, "1"); !got[0].Public {
 		t.Error("a public song isn't public")
@@ -252,8 +252,13 @@ func TestOpenAnAddress(t *testing.T) {
 	if len(*asked) != before {
 		t.Error("asked SoundCloud for what isn't its own")
 	}
-	if _, _, err := c.Open(t.Context(), "https://soundcloud.com/someone"); !errors.Is(err, ErrNotFound) {
-		t.Errorf("a profile opened as a song: %v", err)
+	artist, songs, err := c.Open(t.Context(), "https://soundcloud.com/someone")
+	if want(t, songs, err, "1"); artist.Kind != "artist" || artist.ID != "soundcloud:@someone" {
+		t.Errorf("a profile opened as a song: %+v", artist)
+	}
+	delete(answers, "/users/7/tracks?limit=200")
+	if _, _, err := c.Open(t.Context(), "https://soundcloud.com/someone"); !errors.Is(err, ErrNotFound) || (*asked)[len(*asked)-1] != "/users/7/tracks?limit=200" {
+		t.Errorf("missing artist tracks: %v, asked %v", err, *asked)
 	}
 	if _, _, err := c.Profile(t.Context(), "https://soundcloud.com/someone/t1"); !errors.Is(err, ErrNotFound) {
 		t.Errorf("a song taken for a profile: %v", err)
@@ -435,5 +440,91 @@ func TestRecordedBy(t *testing.T) {
 		if p := s.place(); !ok || p.Recorded != want || p.Title != "Low Tide" || !p.Public {
 			t.Errorf("%s: %v %+v", in, ok, p)
 		}
+	}
+}
+
+// The address of a public song or list may begin as a share link's secret does.
+func TestPublicNamesLikeASecret(t *testing.T) {
+	bahn, klasse := strings.Replace(track(1, public), "someone/t1", "someone/s-bahn", 1), strings.Replace(listJSON(3, public, track(1, public)), "sets/l3", "sets/s-klasse", 1)
+	c, _ := site(t, map[string]string{
+		"/resolve?url=https%3A%2F%2Fsoundcloud.com%2Fsomeone%2Fs-bahn": bahn, "/resolve?url=https%3A%2F%2Fsoundcloud.com%2Fsomeone%2Fsets%2Fs-klasse": klasse,
+		"/users/7/track_likes?limit=200": none200, "/users/7/playlist_likes?limit=200": none200,
+		"/users/7/playlists_without_albums?limit=200": `{"collection":[{"id":3},{"id":4}]}`, "/playlists/3": klasse, "/playlists/4": listJSON(4, public, track(1, public)),
+	})
+	_, got, err := c.Open(t.Context(), "https://soundcloud.com/someone/s-bahn")
+	if want(t, got, err, "1"); !got[0].Public {
+		t.Errorf("a public song is taken for private: %+v", got[0])
+	}
+	if l, _, err := c.Open(t.Context(), "https://soundcloud.com/someone/sets/s-klasse"); err != nil || l.Private {
+		t.Errorf("a public list is taken for private: %+v, %v", l, err)
+	}
+	if parts, _, err := c.Library(t.Context(), 7, false, nil, nil); err != nil || len(parts) != 2 || len(parts[1].Lists) != 2 {
+		t.Errorf("a public list is missing without a word: %+v, %v", parts, err)
+	}
+	for page, secret := range map[string]string{"https://soundcloud.com/someone/t1/s-Hidden": "s-Hidden", "https://soundcloud.com/someone/sets/l1/s-Hidden": "s-Hidden",
+		"https://soundcloud.com/someone/s-bahn/s-Hidden": "s-Hidden", "https://soundcloud.com/someone/sets/s-klasse/": ""} {
+		if got := shareSecret(page); got != secret {
+			t.Errorf("%s: %q", page, got)
+		}
+	}
+}
+
+// An artist goes by another name now, which is in the addresses of their songs.
+// The numbers stay.
+func TestAskAfterARename(t *testing.T) {
+	now := strings.Replace(track(1, public), "com/someone/", "com/newname/", 1)
+	c, asked := site(t, map[string]string{"/tracks?ids=1": "[" + now + "]", "/tracks?ids=2": "[]", "/tracks?ids=3": "[" + track(3, `,"sharing":"private","secret_token":"s-Hidden"`) + "]"})
+	at := func(id, more string) library.Place {
+		return library.Place{Key: library.Key("soundcloud:" + id), Address: "https://soundcloud.com/someone/t" + id + more, Public: more == ""}
+	}
+	got, err := Source(c).Ask(t.Context(), at("1", ""))
+	if want(t, got, err, "1"); got[0].Address != "https://soundcloud.com/newname/t1" || !got[0].Public {
+		t.Errorf("%+v", got[0])
+	}
+	for _, p := range []library.Place{at("2", ""), at("3", ""), at("1", "/s-Hidden")} { // gone, private, and one whose secret isn't good any more
+		if got, err := Source(c).Ask(t.Context(), p); !errors.Is(err, ErrNotFound) {
+			t.Errorf("%s: %+v, %v", p.Address, got, err)
+		}
+	}
+	if n := len(*asked); n != 7 {
+		t.Errorf("asked %v", *asked)
+	}
+}
+
+// Somebody likes songs since years, and has them in many lists.
+func TestVeryLargeProfile(t *testing.T) { synctest.Test(t, veryLargeProfile) }
+func veryLargeProfile(t *testing.T) {
+	const likes, lists, each = 20_050, 45, 500
+	c := idClient(t, func(r *http.Request) (*http.Response, error) {
+		var n, id int
+		var all []string
+		switch path := r.URL.Path; {
+		case path == "/users/7/track_likes":
+			fmt.Sscan(r.URL.Query().Get("offset"), &n)
+			for i := n; i < min(n+200, likes); i++ {
+				all = append(all, `{"track":`+track(i+1, public)+`}`)
+			}
+			next := ""
+			if n+200 < likes {
+				next = fmt.Sprintf(`,"next_href":"https://api-v2.soundcloud.com/users/7/track_likes?limit=200&offset=%d"`, n+200)
+			}
+			return idResponse(200, `{"collection":[`+strings.Join(all, ",")+`]`+next+`}`)
+		case path == "/users/7/playlists_without_albums":
+			for i := range lists {
+				all = append(all, fmt.Sprintf(`{"id":%d}`, i+1))
+			}
+		case strings.HasPrefix(path, "/playlists/"):
+			fmt.Sscan(strings.TrimPrefix(path, "/playlists/"), &id)
+			for i := range each {
+				all = append(all, track(id*each+i+1, public))
+			}
+			return idResponse(200, listJSON(id, public, strings.Join(all, ",")))
+		}
+		return idResponse(200, `{"collection":[`+strings.Join(all, ",")+`]}`)
+	})
+	c.clientID = newID
+	parts, _, err := c.Library(t.Context(), 7, false, nil, nil)
+	if err != nil || len(parts) != 2 || len(parts[0].Likes) != likes || len(parts[1].Lists) != lists {
+		t.Errorf("%d parts, %v", len(parts), err)
 	}
 }

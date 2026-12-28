@@ -87,15 +87,7 @@ func New(folder string, log *slog.Logger) *Shelf {
 func (s *Shelf) Path(ctx context.Context, places []library.Place) (string, error) {
 	err := ErrNone
 	for _, p := range places {
-		source, version := p.Cover, ""
-		if p.Key.Source() == library.File {
-			source = "file:" + p.Key.ID()
-			for _, path := range append([]string{p.Key.ID()}, beside(p.Key.ID())...) {
-				if i, err := os.Stat(path); err == nil {
-					version += fmt.Sprintln(i.ModTime().UnixNano(), i.Size(), path)
-				}
-			}
-		}
+		source, version := pictureOf(p)
 		if source == "" {
 			continue
 		}
@@ -113,17 +105,75 @@ func (s *Shelf) Path(ctx context.Context, places []library.Place) (string, error
 	return "", err
 }
 
-func (s *Shelf) one(ctx context.Context, source, version string) (string, error) {
+// Here is what Path answers, where nothing has to be fetched or waited for to
+// know it; ok is false where something has.
+func (s *Shelf) Here(places []library.Place) (path string, ok bool) {
+	for _, p := range places {
+		source, version := pictureOf(p)
+		if source == "" {
+			continue
+		}
+		name, path := s.named(source, version)
+		if held(path) {
+			return path, true
+		}
+		if !s.may(source) {
+			continue
+		}
+		s.mu.Lock()
+		until := s.until[name]
+		s.mu.Unlock()
+		if !time.Now().Before(until) {
+			return "", false // a later place's picture would be another one
+		}
+	}
+	return "", true
+}
+
+// pictureOf is where the picture of a song at p comes from, "" for nowhere, and
+// for a file what tells one state of it and of the pictures beside it from another.
+func pictureOf(p library.Place) (source, version string) {
+	if p.Key.Source() != library.File {
+		return p.Cover, ""
+	}
+	for _, path := range append([]string{p.Key.ID()}, beside(p.Key.ID())...) {
+		if i, err := os.Stat(path); err == nil {
+			version += fmt.Sprintln(i.ModTime().UnixNano(), i.Size(), path)
+		}
+	}
+	return "file:" + p.Key.ID(), version
+}
+
+// named is what a picture is called, and the file it is kept in.
+func (s *Shelf) named(source, version string) (name, path string) {
 	sum := sha256.Sum256([]byte(source + "\n" + version))
-	name := hex.EncodeToString(sum[:16])
-	path := filepath.Join(s.folder, name+".jpg")
+	name = hex.EncodeToString(sum[:16])
+	return name, filepath.Join(s.folder, name+".jpg")
+}
+
+// held says whether a picture is kept at path, and that it was looked at.
+func held(path string) bool {
+	i, err := os.Lstat(path)
+	if err != nil || !i.Mode().IsRegular() || i.Size() == 0 {
+		return false
+	}
+	now := time.Now()
+	os.Chtimes(path, now, now) // the longest unused go first
+	return true
+}
+
+func (s *Shelf) may(source string) bool {
+	u, err := url.Parse(source)
+	return s.May == nil || err != nil || u.Host == "" || s.May(u.Hostname())
+}
+
+func (s *Shelf) one(ctx context.Context, source, version string) (string, error) {
+	name, path := s.named(source, version)
 	for {
-		if i, err := os.Lstat(path); err == nil && i.Mode().IsRegular() && i.Size() > 0 {
-			now := time.Now()
-			os.Chtimes(path, now, now) // the longest unused go first
+		if held(path) {
 			return path, nil
 		}
-		if u, err := url.Parse(source); s.May != nil && err == nil && u.Host != "" && !s.May(u.Hostname()) {
+		if !s.may(source) {
 			return "", ErrNone // what is here already is shown
 		}
 		s.mu.Lock()
@@ -314,6 +364,8 @@ func draw(ctx context.Context, file string, raw []byte, part float64) ([]byte, e
 			in = []string{"-f", "jpeg_pipe", "-i", "pipe:0"}
 		case bytes.HasPrefix(raw, []byte("\x89PNG\r\n")):
 			in = []string{"-f", "png_pipe", "-i", "pipe:0"}
+		case len(raw) > 12 && string(raw[:4]) == "RIFF" && string(raw[8:12]) == "WEBP": // of some home servers
+			in = []string{"-f", "webp_pipe", "-i", "pipe:0"}
 		default:
 			return nil, ErrNone
 		}

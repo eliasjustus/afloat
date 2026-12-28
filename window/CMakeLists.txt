@@ -24,7 +24,9 @@ add_library(world STATIC world/card.cpp world/current.cpp world/folds.cpp world/
 set_source_files_properties(world/world.cpp PROPERTIES OBJECT_DEPENDS "${shaders}")
 target_link_libraries(world PUBLIC gles Threads::Threads)
 
-find_package(Qt6 REQUIRED COMPONENTS Core Gui Network Test)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Network Test Widgets)
+# These read windows.h first of all there, for which near and far are nothing: so they are here, too, and a word that is one shows on every system.
+set_source_files_properties(player/player.cpp scene/draft.cpp PROPERTIES COMPILE_DEFINITIONS "near=;far=")
 add_library(player STATIC player/player.cpp player/player.h)
 set_target_properties(player PROPERTIES AUTOMOC ON)
 target_link_libraries(player PUBLIC Qt6::Core Qt6::Network)
@@ -35,18 +37,20 @@ endif()
 add_library(things STATIC things/ink.cpp things/pictures.cpp things/things.cpp)
 target_link_libraries(things PUBLIC world Qt6::Gui)
 
-add_library(scene STATIC scene/arrange.cpp scene/bottle.cpp scene/covers.cpp scene/crest.cpp scene/draft.cpp scene/ear.cpp scene/glass.cpp scene/glow.cpp scene/heard.cpp scene/layout.cpp scene/method.cpp scene/peeks.cpp scene/print.cpp scene/scene.cpp scene/scene.h scene/settings.cpp scene/shared.cpp scene/signs.cpp scene/sources.cpp scene/start.cpp scene/strand.cpp scene/sung.cpp scene/threads.cpp scene/tide.cpp scene/ties.cpp)
+add_library(scene STATIC scene/arrange.cpp scene/bottle.cpp scene/covers.cpp scene/crest.cpp scene/currents.cpp scene/draft.cpp scene/drift.cpp scene/ear.cpp scene/finger.cpp scene/glass.cpp scene/glow.cpp scene/heard.cpp scene/layout.cpp scene/method.cpp scene/peeks.cpp scene/own.cpp scene/print.cpp scene/scene.cpp scene/scene.h scene/settings.cpp scene/shared.cpp scene/signs.cpp scene/sources.cpp scene/start.cpp scene/strand.cpp scene/sung.cpp scene/threads.cpp scene/tide.cpp scene/ties.cpp)
 set_target_properties(scene PROPERTIES AUTOMOC ON)
 target_link_libraries(scene PUBLIC player things)
 
-add_executable(afloat-window shell/card.cpp shell/kept.cpp shell/main.cpp shell/names.cpp shell/window.cpp shell/window.h)
+add_executable(afloat-window shell/tray.cpp shell/card.cpp shell/kept.cpp shell/main.cpp shell/names.cpp shell/window.cpp shell/window.h)
+qt_add_resources(afloat-window "icons" PREFIX "/" BASE "../tools/install" FILES ../tools/install/afloat.ico)
 add_executable(invented-window EXCLUDE_FROM_ALL shell/card.cpp shell/kept.cpp shell/main.cpp shell/names.cpp shell/window.cpp shell/window.h)
 target_compile_definitions(invented-window PRIVATE INVENTED)
 foreach(w afloat-window invented-window)
   set_target_properties(${w} PROPERTIES AUTOMOC ON)
-  target_link_libraries(${w} PRIVATE scene)
+  target_link_libraries(${w} PRIVATE gles scene) # gles before Qt, whose own library of OpenGL may not fit the computer's driver
   target_compile_definitions(${w} PRIVATE AFLOAT_VERSION="${AFLOAT_VERSION}")
 endforeach()
+target_link_libraries(afloat-window PRIVATE Qt6::Widgets)
 
 if(WIN32)
   if(AFLOAT_RC) # its icon, and what it says of itself

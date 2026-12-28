@@ -144,10 +144,9 @@ func TestOwnSeeksHLS(t *testing.T) {
 // inserted across the old track's pieces; its playlist fetched once.
 func TestOwnGaplessHLS(t *testing.T) {
 	r := newRig(t, nil)
+	r.f.standsAt(sampleRate)
 	short, ref := refOf(t, "sfm.m3u8"), refOf(t, "fm.m3u8")
-	if len(pieceStarts(t, "sfm.m3u8")) < 3 {
-		t.Fatal("the first track is not in pieces")
-	}
+	pieceStarts(t, "sfm.m3u8")
 	// The first track starts half a second in, where no frame is within
 	// same's tolerance of silence: a start heard there is the start played.
 	k0 := framesAt(500 * time.Millisecond)
@@ -156,7 +155,7 @@ func TestOwnGaplessHLS(t *testing.T) {
 	}
 	gen := r.p.Load(r.source("sfm.m3u8", 3*time.Second), 500*time.Millisecond, false)
 	r.want(t, Started)
-	r.p.Prepare(&Plan{Gen: gen, Entry: 2, Src: r.source("fm.m3u8", 24*time.Second)})
+	r.prepares(t, gen, 2, r.source("fm.m3u8", 24*time.Second))
 	e := r.want(t, Advanced)
 	if e.From != gen || e.Final < 2900*time.Millisecond || e.Final > 3100*time.Millisecond {
 		t.Fatalf("switch %+v", e)

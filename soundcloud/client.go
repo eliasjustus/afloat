@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"afloat/library"
+	"afloat/signin"
 	"afloat/source"
 	"afloat/state"
 )
@@ -81,6 +82,7 @@ type Client struct {
 	Pace  string // the file that keeps how much it may ask, "" for none: see ReadPace
 	HTTP  *http.Client
 	Log   *slog.Logger
+	Most  int // songs that are read of one profile, 0 for as many as this Afloat takes
 	// Private, if there is one, is told of every song that any answer calls
 	// private, at once and whatever becomes of that answer.
 	Private func(library.Key)
@@ -91,6 +93,7 @@ type Client struct {
 	mu          sync.Mutex
 	clientID    string
 	rejectedIDs map[string]bool
+	doubted     string // one of them that may be good all the same
 	idLookup    *clientIDLookup
 	idErr       error
 	idRetry     time.Time
@@ -202,6 +205,9 @@ func (c *Client) signed(ctx context.Context, path string, query url.Values, out 
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if errors.Is(err, signin.ErrRenewal) {
+			return source.Fail(source.Passing, "soundcloud: the sign-in can't be renewed just now")
+		}
 		if err != nil || access == "" || access == refused {
 			return ErrSignIn
 		}
@@ -225,7 +231,7 @@ func (c *Client) ask(ctx context.Context, path string, query url.Values, out any
 
 func (c *Client) askAs(ctx context.Context, access, path string, query url.Values, out any) error {
 	for again := false; ; again = true {
-		id, err := c.id(ctx, "")
+		id, err := c.id(ctx)
 		if err != nil {
 			return fmt.Errorf("no client id: %w", err)
 		}
@@ -240,7 +246,7 @@ func (c *Client) askAs(ctx context.Context, access, path string, query url.Value
 			switch {
 			case h.Status == 401 && access != "": // the sign-in's fault, not the client id's
 			case h.Status == 401, h.Status == 403:
-				if c.reject(id) && !again {
+				if c.reject(id, h.Status) && !again {
 					continue
 				}
 			case h.Status == 404, h.Status == 410:
@@ -259,14 +265,11 @@ func (c *Client) askAs(ctx context.Context, access, path string, query url.Value
 
 // reject lets a client id go that SoundCloud refused, and reports whether to
 // look for another. One found in SoundCloud's scripts just now is kept: then
-// what was asked for is refused, not the id.
-func (c *Client) reject(id string) bool {
+// what was asked for is refused, not the id. After a 403 that isn't sure
+// either way: the id is used again if there is no other.
+func (c *Client) reject(id string, status int) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.rejectLocked(id)
-}
-
-func (c *Client) rejectLocked(id string) bool {
 	if c.clientID == id && time.Now().Before(c.idKept) {
 		return false
 	}
@@ -277,26 +280,24 @@ func (c *Client) rejectLocked(id string) bool {
 	if c.clientID == id {
 		c.clientID = ""
 	}
+	if status == 403 {
+		c.doubted = id
+	}
 	return true
 }
 
-// id returns the client id. Without rejected it is the one in memory, else
-// the one in client-id, else a discovered one. After SoundCloud rejected the
-// id rejected, it reads client-id again and uses a different id found there,
-// else discovers one. Concurrent callers share discovery.
+// id returns the client id in memory or on disk unless rejected, then
+// discovers one. Concurrent callers share discovery.
 // After one that SoundCloud answered with an error none is tried for three
 // minutes, unless another id appears in the file; without an answer the next
 // call may retry. A live waiter retries cancelled starters through
 // the same lookup path, becoming the starter when no discovery is in progress.
-func (c *Client) id(ctx context.Context, rejected string) (string, error) {
+func (c *Client) id(ctx context.Context) (string, error) {
 	for {
 		c.mu.Lock()
 		if err := ctx.Err(); err != nil {
 			c.mu.Unlock()
 			return "", err
-		}
-		if rejected != "" {
-			c.rejectLocked(rejected)
 		}
 		if c.clientID != "" {
 			id := c.clientID
@@ -342,6 +343,14 @@ func (c *Client) id(ctx context.Context, rejected string) (string, error) {
 			if writeErr := state.WriteAtomic(file, []byte(id+"\n")); writeErr != nil {
 				c.Log.Warn("client id cache write failed")
 			}
+		}
+		if err != nil && ctx.Err() == nil && c.doubted != "" {
+			c.Log.Info("no other client id was found: the one before stays", "err", err)
+			id, err, c.idKept = c.doubted, nil, time.Now().Add(idRest)
+			delete(c.rejectedIDs, id)
+		}
+		if err == nil {
+			c.doubted = ""
 		}
 		c.clientID = id
 		c.idErr = nil

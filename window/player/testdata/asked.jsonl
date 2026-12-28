@@ -7,6 +7,7 @@
 {"do":"autoplay","on":true}
 {"do":"repeat","text":"all"}
 {"do":"add","keys":["soundcloud:4"]}
+{"do":"point","keys":["soundcloud:5","soundcloud:4"]}
 {"do":"playnow","keys":["soundcloud:5"]}
 {"do":"next"}
 {"do":"previous"}
@@ -34,6 +35,14 @@
 {"do":"open","text":"l2"}
 {"do":"keep","on":true,"text":"l2"}
 {"do":"keep","on":false,"text":"l2"}
+{"do":"make","keys":["soundcloud:1","soundcloud:2"],"text":"a \"list\""}
+{"do":"putin","keys":["soundcloud:3"],"list":"own:1"}
+{"do":"putin","keys":["soundcloud:3"],"list":"own:1","on":true}
+{"do":"rename","list":"own:1","text":"夜"}
+{"do":"takeout","keys":["soundcloud:3"],"list":"own:1","n":2}
+{"do":"shift","keys":["soundcloud:3"],"list":"own:1","n":2,"to":0}
+{"do":"discard","list":"own:1"}
+{"do":"undo"}
 {"do":"signin","screen":["DISPLAY=:7"]}
 {"do":"signin","values":["one","two"]}
 {"do":"signinyes"}

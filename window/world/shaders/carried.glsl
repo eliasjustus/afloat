@@ -1,7 +1,11 @@
 R"glsl(
-// For what the water carries along: a sharp reading, the way back over the cover's rim, and the places along it.
+// For what the water carries along: a sharp reading, and what the river brings.
 in vec2 uv;
 out vec4 o;
+uniform sampler2D was, flow;
+// How far it has come, in covers, and how fast it does. It starts again after 25600, where every noise and mirror here does:
+// their scales along it have two decimals.
+uniform float gone, comes, below; // below: how far it has come under the cover, where it runs slowly
 
 vec4 cubic(sampler2D t, vec2 u)
 {
@@ -12,20 +16,32 @@ vec4 cubic(sampler2D t, vec2 u)
            + texture(t, (i + vec2(g.x, -1.)) / n) * m.x * a.y + texture(t, (i + vec2(g.x, 2.)) / n) * m.x * d.y;
     return r / (m.x * m.y + (a.x + d.x) * m.y + m.x * (a.y + d.y));
 }
-// Where the way from b to s, which lies outside the cover, last came over its rim, as a part of the way. -1: it never touched it.
-float over(vec2 b, vec2 s)
+// What the river brings along from far upstream: long streaks, before anything has touched them.
+vec2 course(vec2 u, float way)
 {
-    vec2 d = s - b;
-    d += vec2(d.x < 0. ? -1e-6 : 1e-6, d.y < 0. ? -1e-6 : 1e-6);
-    vec2 p = (-.5 - b) / d, q = (.5 - b) / d, lo = min(p, q), hi = max(p, q);
-    float in_ = max(lo.x, lo.y), out_ = min(hi.x, hi.y);
-    return out_ > max(in_, 0.) && out_ <= 1. && in_ < 1. ? out_ : -1.;
+    vec2 p = (u - .5) * size / measure;
+    p.x -= way;
+    p.y += .16 * (noise(p * vec2(.62, .9) + vec2(7., 3.)) - .5) + .06 * (noise(p * vec2(1.5, 2.3) + 4.) - .5);
+    return p;
 }
-// A place on the rim: 0 to 4, clockwise from the upper right corner.
-float side(vec2 s)
+// The river's level is the current's first value: 0 as usual. How far low water is that before a drop, high water a wave's.
+float low(vec2 u) { return smoothstep(.05, .35, -texture(flow, u).x); }
+float high(vec2 u) { return smoothstep(.08, .40, texture(flow, u).x); }
+vec2 course(vec2 u) { return course(u, gone); }
+float upstream(vec2 u) // 1: that far up, or at the river's other ends
 {
-    vec2 r = s / max(max(abs(s.x), abs(s.y)), 1e-3) * .5;
-    return abs(r.x) > abs(r.y) ? (r.x > 0. ? r.y + .5 : 2.5 - r.y) : (r.y > 0. ? 1.5 - r.x : 3.5 + r.x);
+    vec2 at = u * size / measure, e = min(u, 1. - u) * size / measure;
+    return max(1. - smoothstep(.25, .75, at.x), 1. - smoothstep(.0, .12, min(e.x, e.y)));
+}
+// Where the water here was so many covers ago, as the current is now.
+vec2 before(vec2 u, float covers, int steps)
+{
+    float dt = covers / float(steps) / comes;
+    for (int i = 0; i < steps; i++) {
+        vec2 v = textureLod(flow, u, 0.).zw * measure / size * dt;
+        u -= u.x < .02 ? vec2(comes * dt * measure / size.x, 0) : textureLod(flow, u - v * .5, 0.).zw * measure / size * dt;
+    }
+    return u;
 }
 // The mean around a place, turned a little each time, so that no pattern stays.
 vec4 around(sampler2D t, float far, float turn, float level)

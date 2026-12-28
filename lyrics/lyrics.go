@@ -271,7 +271,7 @@ func choose(records []record, q reading, seconds float64) Found {
 		}
 		found := Found{}
 		switch {
-		case fits(r.Synced):
+		case fits(r.Synced) && len(Lines(r.Synced)) > 0:
 			found = Found{Kind: Timed, Text: r.Synced}
 		case fits(r.Plain):
 			found = Found{Kind: Plain, Text: r.Plain}

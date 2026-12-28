@@ -72,6 +72,28 @@ func inbox(installed bool, dirs state.Dirs) string {
 	return ""
 }
 
+// choice leaves cancellation of a file or folder dialog silent.
+func choice(path string, err error) (string, error) {
+	if errors.Is(err, portal.ErrNone) {
+		err = nil
+	}
+	return path, err
+}
+
+const lastCalls = 10 * time.Second
+
+// inTime waits until all have ended, and says whether they did within so long.
+func inTime(all *sync.WaitGroup, within time.Duration) bool {
+	over := make(chan struct{})
+	go func() { all.Wait(); close(over) }()
+	select {
+	case <-over:
+		return true
+	case <-time.After(within):
+		return false
+	}
+}
+
 // serve is the player: it runs until it is told to quit.
 func serve(dirs state.Dirs, place string) error {
 	if os.Getenv("GOMAXPROCS") == "" {
@@ -86,6 +108,11 @@ func serve(dirs state.Dirs, place string) error {
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
 	// One player for each state, cache and meeting place.
+	defer func() { // a thread that waits for a drive that doesn't answer would hold them on
+		for _, held := range locks {
+			held.Free()
+		}
+	}()
 	for _, dir := range alones(dirs, place) {
 		if err := alone(filepath.Join(dir, "lock")); err != nil {
 			return err
@@ -133,6 +160,9 @@ func serve(dirs state.Dirs, place string) error {
 	}
 	state.Doubt(lib, aside) // the queue brings songs of its own
 	if err := dirs.Settle(version.Number, lib, queue, offset, aside, err); err != nil {
+		if lib.QueueRestricted() {
+			return fmt.Errorf("Afloat doesn't start, to keep your private songs private: %w", err)
+		}
 		log.Error("what came back couldn't be saved: the next start does it again", "err", err)
 	}
 
@@ -140,10 +170,10 @@ func serve(dirs state.Dirs, place string) error {
 	defer stop()
 	loop := player.NewLoop()
 	var p *player.Player
-	server, err := homeserver.Open(dirs.ServerFile(), log)
-	if err != nil {
-		log.Error("no home server", "err", err)
-		note += "Your home server isn't connected any more: " + err.Error() + ". "
+	server, serverErr := homeserver.Open(dirs.ServerFile(), log)
+	if serverErr != nil {
+		log.Error("no home server", "err", serverErr)
+		note += "Your home server isn't connected any more: " + serverErr.Error() + ". "
 	}
 	relay, err := server.Relay()
 	if err != nil {
@@ -192,80 +222,69 @@ func serve(dirs state.Dirs, place string) error {
 		return !outsideOnly && slices.ContainsFunc(all, func(o source.Source) bool { return o.On() && slices.Contains(o.Needs, "yt-dlp") })
 	}
 	tool := ytdlp.Keep(ctx, dirs.Cache, !outsideOnly && !set.LeaveTool, needed, log)
-	clean, err := helpers.SetUp(dirs.Cache, tool, all, func(page string) { loop.Post(func() { p.Locked(page) }) }, log)
+	clean, err := helpers.SetUp(dirs.Cache, tool, all, func(page string, excerpt bool) { loop.Post(func() { p.NotWhole(page, excerpt) }) }, log)
 	if err != nil {
 		return err
 	}
 	defer clean()
 	writer := state.NewWriter(log)
+	writer.Changed = func() { loop.Post(func() {}) } // the windows are told then
 	defer writer.Close()
-	files4 := map[string]string{"queue": dirs.QueueFile(), "library": dirs.LibraryFile(), "settings": dirs.SettingsFile()}
+	files4 := map[string]string{"queue": dirs.QueueFile(), "place": dirs.PlaceFile(), "library": dirs.LibraryFile(), "settings": dirs.SettingsFile()}
 	sound := engine.New(engine.Open(), func(ev engine.Event) { loop.Post(func() { p.Event(ev) }) })
 	sound.SetHurry(600*time.Millisecond, 300*time.Millisecond)
 	from := player.Sources{All: all, Files: files.Here(), Peaks: sound.Peaks, Words: lyrics.New().Find,
 		Shelf: &lyrics.Shelf{Own: dirs.WordsFolder(), Found: filepath.Join(dirs.Cache, "words"), Write: state.WriteAtomic},
 		Choose: func(ctx context.Context) (string, error) {
-			path, err := portal.OpenFile(ctx, "Words for this song", "Words with times (.lrc)", "*.[lL][rR][cC]")
-			if errors.Is(err, portal.ErrNone) {
-				err = nil
-			}
-			return path, err
+			return choice(portal.OpenFile(ctx, "Words for this song", "Words with times (.lrc)", "*.[lL][rR][cC]"))
 		},
 		Folder: func(ctx context.Context) (string, error) {
-			path, err := portal.OpenFolder(ctx, "Your music folder")
-			if errors.Is(err, portal.ErrNone) {
-				err = nil
-			}
-			return path, err
+			return choice(portal.OpenFolder(ctx, "Your music folder"))
 		},
 		Lists: func(ctx context.Context) (string, error) {
-			path, err := portal.OpenFile(ctx, "Playlists from a file", "Playlists (.csv, .zip, .json)", listfile.Patterns...)
-			if errors.Is(err, portal.ErrNone) {
-				err = nil
-			}
-			return path, err
+			return choice(portal.OpenFile(ctx, "Playlists from a file", "Playlists (.csv, .zip, .json)", listfile.Patterns...))
 		},
 		AddOn: func(ctx context.Context) (string, error) {
-			path, err := portal.OpenFile(ctx, "Another source", "Sources for Afloat (.afloat)", "*.afloat")
-			if errors.Is(err, portal.ErrNone) {
-				err = nil
-			}
-			return path, err
+			return choice(portal.OpenFile(ctx, "Another source", "Sources for Afloat (.afloat)", "*.afloat"))
 		}}
 	go from.Shelf.Tidy()
 	p = player.New(ctx, sound, from, lib, queue, offset, loop.Post, func(part string, raw []byte) { writer.Save(files4[part], raw) }, log)
 	c = player.NewControl(p, loop, from, sound, set, writer.Err, log)
 	c.Note, c.Saved, c.Copies = note, writer.Wait, dirs.InCopies
-	c.Server, c.Tool = server, tool
-	tool.Changed = func() { loop.Post(func() {}) } // the windows are told then
+	c.RestoreServer(server, serverErr)
+	c.Tool = tool
+	tool.OnChange(func() { loop.Post(func() {}) }) // the windows are told then
 	if added != nil {
 		c.Tool, c.AddOns = added, added
 	}
 	server.Changed = func() { loop.Post(func() {}) } // the windows are told then
 	server.Known = c.KnownAt(library.Server)
 	var newer *updates.Keeper
+	installed := false
+	var renew func() error // see programs.Place.Renew
 	if home, err := os.UserHomeDir(); err == nil {
 		if self, err := os.Executable(); err == nil {
-			newer = updates.Open(self, programs.Usual(home), !set.LeaveSelf, log)
+			usual := programs.Usual(home)
+			newer = updates.Open(self, usual, !set.LeaveSelf, log)
 			newer.Changed = func() { loop.Post(func() {}) } // the windows are told then
 			c.Newer = newer
 			beside := programs.StarterOf(self)
-			c.Goes = beside != "" && programs.Usual(home).Is(programs.Folder(filepath.Dir(beside)))
+			c.Goes = beside != "" && usual.Is(programs.Folder(filepath.Dir(beside)))
+			if c.Goes {
+				renew = func() error { return usual.Renew(filepath.Base(filepath.Dir(self))) }
+			}
 			if unread && (newer.State().Can || added != nil) { // they may have turned it off
 				c.LeaveSelf()
 				c.Note += "Afloat doesn't look for newer versions until you turn that on again. "
+			}
+			if entry := login.Usual(home); entry.Installed(self) {
+				c.Login = entry
+				installed = true
 			}
 		}
 	}
 	if sc != nil {
 		sc.Private = c.Private
-	}
-	installed := false
-	if home, err := os.UserHomeDir(); err == nil {
-		if self, err := os.Executable(); err == nil && login.Usual(home).Installed(self) {
-			c.Login = login.Usual(home)
-			installed = true
-		}
 	}
 	box, err := feedback.Open(dirs.FeedbackFile(), feedback.NewSender(inbox(installed, dirs)), loop.Post, log)
 	if err != nil { // the music doesn't wait for that
@@ -273,7 +292,7 @@ func serve(dirs state.Dirs, place string) error {
 		c.Note += "What you wrote to Afloat's makers couldn't be read. "
 	}
 	c.Feedback, p.Heard = box, box.Listen
-	browser := signin.Browser{Folder: privately(place), Groups: filepath.Join(dirs.Cache, "groups"), Log: log}
+	browser := signin.Browser{Folder: privately(place), Groups: filepath.Join(dirs.Cache, "groups")}
 	browser.Tidy()
 	defer notPrivately()
 	c.SignIn = player.SignIn{Browser: func(ctx context.Context, at source.SignInPage, screen []string, opened func()) ([]string, error) {
@@ -283,6 +302,7 @@ func serve(dirs state.Dirs, place string) error {
 	}}
 	shelf := covers.New(filepath.Join(dirs.Cache, "covers"), log)
 	shelf.May = from.Pictures
+	c.OnDisk = shelf.Here
 	shelf.Own = func(ctx context.Context, address string) (io.ReadCloser, bool, error) {
 		if !homeserver.Own(address) {
 			return nil, false, nil
@@ -304,12 +324,29 @@ func serve(dirs state.Dirs, place string) error {
 	quit := make(chan struct{})
 	var once sync.Once
 	leave := func() { once.Do(func() { close(quit) }) }
+	c.Quit = leave
 	go func() { <-signals; leave() }()
 
 	var calls sync.WaitGroup
 	calls.Go(func() { c.Keep(ctx) })
 	if newer != nil {
 		calls.Go(func() { newer.Run(ctx, 3*time.Minute) }) // a start has other things to do
+	}
+	if renew != nil {
+		calls.Go(func() {
+			for wait := time.Minute; ; wait = min(2*wait, 10*time.Minute) {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(wait):
+				}
+				err := renew()
+				if err == nil {
+					return
+				}
+				log.Info("the starter isn't this version's yet", "why", err)
+			}
+		})
 	}
 	if added != nil {
 		calls.Go(func() {
@@ -360,7 +397,9 @@ func serve(dirs state.Dirs, place string) error {
 	if n := engine.WaitCommands(3 * time.Second); n != 0 {
 		log.Error("helpers did not end in time", "count", n)
 	}
-	calls.Wait()
+	if !inTime(&calls, lastCalls) { // all is saved, and the sign-in is waited for below
+		log.Error("something didn't end in time: a drive that doesn't answer, say")
+	}
 	box.Close()
 	c.Settle()
 	log.Info("ended")

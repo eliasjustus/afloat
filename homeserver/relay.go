@@ -19,22 +19,20 @@ import (
 	"afloat/source"
 )
 
-// httpDoer is what asks: an http.Client.
-type httpDoer = *http.Client
-
 // raw asks for a song's sound or a cover as it is. The answer is no refusal
 // put in its place.
 func (c *Client) raw(ctx context.Context, where, span string) (*http.Response, error) {
 	n, what, id, ok := takes(where)
-	c.mu.Lock()
-	other := c.now == nil || c.now.Number != n
-	c.mu.Unlock()
-	if !ok || other {
+	if !ok {
 		return nil, errNone
 	}
 	r, direct, its, end, err := c.server(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if r.Number != n {
+		end()
+		return nil, errNone
 	}
 	endpoint, with := "stream", url.Values{"id": {id}, "format": {"raw"}}
 	if what == "cover" {
@@ -46,8 +44,9 @@ func (c *Client) raw(ctx context.Context, where, span string) (*http.Response, e
 	}
 	if err == nil {
 		resp.Body = &ending{resp.Body, end}
-		switch kind, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type")); kind {
-		case "text/xml", "application/xml", "application/json", "text/html", "text/plain":
+		kind, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+		if resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusResetContent ||
+			resp.ContentLength == 0 || !mediaType(kind) {
 			said, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 			resp.Body.Close()
 			err = refusal(said)
@@ -64,6 +63,15 @@ func (c *Client) raw(ctx context.Context, where, span string) (*http.Response, e
 		return nil, c.learned(r, endpoint, err)
 	}
 	return resp, nil
+}
+
+// A server can label a raw file by its container or just send bytes.
+func mediaType(kind string) bool {
+	switch kind {
+	case "", "application/octet-stream", "binary/octet-stream", "application/ogg", "application/mp4", "application/x-flac", "application/flac", "application/x-matroska", "application/x-mpegurl", "application/vnd.apple.mpegurl":
+		return true
+	}
+	return strings.HasPrefix(kind, "audio/") || strings.HasPrefix(kind, "video/") || strings.HasPrefix(kind, "image/")
 }
 
 type ending struct {
@@ -174,6 +182,7 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 // that breaks off is taken up again where it was.
 func (r *Relay) give(ctx context.Context, w http.ResponseWriter, l *lent, from, to int64) {
 	began, tries := false, 0
+	var last error
 	for {
 		want := ""
 		if from > 0 || to >= 0 {
@@ -188,6 +197,13 @@ func (r *Relay) give(ctx context.Context, w http.ResponseWriter, l *lent, from, 
 			err = source.Fail(source.Odd, "The server can't play from the middle of this song.")
 		}
 		if err == nil {
+			if last != nil { // it goes on: nothing is wrong any more
+				r.mu.Lock()
+				if l.err == last {
+					l.err = nil
+				}
+				r.mu.Unlock()
+			}
 			if !began {
 				began = true
 				for _, h := range []string{"Content-Type", "Content-Length", "Content-Range"} {
@@ -225,7 +241,7 @@ func (r *Relay) give(ctx context.Context, w http.ResponseWriter, l *lent, from, 
 			return
 		}
 		r.mu.Lock()
-		l.err = err
+		l.err, last = err, err
 		r.mu.Unlock()
 		if tries++; tries > 4 || !source.Soon(err) {
 			break

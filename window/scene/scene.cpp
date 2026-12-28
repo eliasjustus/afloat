@@ -5,7 +5,6 @@
 #include <QRandomGenerator>
 #include <QRegularExpression>
 #include <QScopedValueRollback>
-#include <QSet>
 #include <QUrl>
 #include <algorithm>
 #include <cmath>
@@ -36,6 +35,14 @@ Scene::Scene(Player &player) : Shared(player)
         gone_.clear();
         player_.hear(true);
         songChanged();
+        searched_.clear(); // whoever was asked has gone
+        turn_.words = turn_.asked = false;
+        if (place_ == Place::Search)
+            player_.find(typed_);
+        if (place_ == Place::Words)
+            player_.askForWords();
+        if (const Player::List *l = place_ == Place::Inside ? player_.list(list_) : nullptr; l && l == &player_.openedList().list && !player_.openedList().done)
+            player_.openList(list_, l->title);
         openRows();
     });
     connect(&player, &Player::queueChanged, this, [this] {
@@ -52,7 +59,7 @@ Scene::Scene(Player &player) : Shared(player)
         wake();
         const Player::Now &now = player_.now();
         if ((now.playing || now.waiting) && !was)
-            world_.pour(.3f);
+            world_.pour();
         was = now.playing || now.waiting;
         if (now.note != note && !now.note.isEmpty())
             say(now.note);
@@ -84,9 +91,16 @@ Scene::Scene(Player &player) : Shared(player)
             openRows();
     });
     connect(&player, &Player::listsChanged, this, [this] {
-        if (place_ == Place::Mine || place_ == Place::Inside)
+        ownChanged();
+        const size_t at = size_t(aim_ + .5);
+        const int64_t in = place_ == Place::Into && at < rows_.size() ? rows_[at].id : 0;
+        if (place_ == Place::Mine || (place_ == Place::Inside && !player_.changing()) || place_ == Place::Into) // while something is changed, what is shown is ahead
             openRows();
+        for (size_t i = 0; in && i < rows_.size(); ++i) // what is in hand goes nowhere else because another window changed one
+            if (rows_[i].id == in)
+                aim_ = scroll_ = double(i);
     });
+    connect(&player, &Player::changed, this, &Scene::changed);
     connect(&player, &Player::listOpened, this, [this] {
         if (place_ == Place::Inside)
             openRows();
@@ -102,6 +116,9 @@ Scene::Scene(Player &player) : Shared(player)
             say(f.note);
     });
     connect(&player, &Player::wordsChanged, this, [this] {
+        drift_.reset();
+        sung_.changed();
+        wake();
         if (place_ == Place::Words) {
             openRows();
             scroll_ = aim_ = lineNow();
@@ -123,10 +140,14 @@ Scene::Scene(Player &player) : Shared(player)
     connect(&player, &Player::coverCame, this, [this] { wake(); });
     connect(&player, &Player::heard, this, [this](float low, float middle, float high) {
         ear_.hear(low, middle, high);
-        world_.hear(music_ = ear_.take());
+        world::Music m = ear_.take();
+        m.to = player_.drop().to;
+        m.hard = player_.drop().hard;
+        world_.hear(m);
         if (const Player::Now &now = player_.now(); now.playing && now.length > 0)
             strand_.heard.hear(player_.playing().toStdString(), player_.position() / now.length, low, middle, high);
     });
+    connect(&player, &Player::struck, this, [this](double in, float hard) { world_.strike(in, hard); });
     connect(&player, &Player::closed, this, [this](const QString &why) {
         const QString now = why.isEmpty() ? "The player has gone" : why;
         reading_.clear(); // whoever read has gone
@@ -145,10 +166,12 @@ bool Scene::waits() const
 
 std::string Scene::open(int w, int h, const std::function<void(double)> &runs)
 {
-    l_ = layoutOf(float(w), float(h), true);
+    l_ = layoutOf(float(w), float(h), true, scale);
     source_ = l_.art;
     source_.x = springX();
     line_ = l_.line;
+    if (place_ == Place::Home) // the player may have said what there is before there was a size
+        openRows();
     std::string wrong = world_.open(w, h, source_);
     if (wrong.empty())
         wrong = things_.open();
@@ -158,6 +181,10 @@ std::string Scene::open(int w, int h, const std::function<void(double)> &runs)
         wrong = ties_.open();
     if (wrong.empty())
         wrong = bottle_.open();
+    if (wrong.empty())
+        wrong = openCurrents();
+    if (wrong.empty())
+        wrong = drift_.open();
     if (!wrong.empty())
         return wrong;
     world_.calm(calm);
@@ -178,6 +205,11 @@ std::string Scene::open(int w, int h, const std::function<void(double)> &runs)
 
 void Scene::close()
 {
+    drift_.close();
+    silk_.drop();
+    glDeleteTextures(1, &grain_);
+    grain_ = 0;
+    currents_.clear();
     strand_.close();
     bottle_.close();
     ties_.close();
@@ -191,9 +223,14 @@ float Scene::springX() const { return turn_.key.isEmpty() ? -l_.art.w * 1.06f : 
 void Scene::resize(int w, int h)
 {
     l_ = lays(float(w), float(h));
+    if (drifting_) {
+        drifting_ = drift_.prepare(scale, 0);
+        l_ = lays(float(w), float(h));
+    }
     source_ = l_.art;
     source_.x = springX();
     line_ = l_.line;
+    head_ = {}; // the scale alone may be another
     vx_ = vy_ = vs_ = 0;
     world_.resize(w, h);
     world_.place(source_);
@@ -217,9 +254,11 @@ QString Scene::memory() const { return QString::number(int(place_)) + (place_ ==
 void Scene::openRows()
 {
     wake();
+    if (carry_.on && place_ == Place::Inside) // the song in the hand stays where it is held
+        return;
     // What comes or goes elsewhere moves nothing under who looks at it.
     const size_t at = size_t(std::max(0., aim_ + .5));
-    const bool stays = at < rows_.size() && (place_ == Place::Likes || place_ == Place::Inside || place_ == Place::Next);
+    const bool stays = at < rows_.size() && (place_ == Place::Likes || place_ == Place::Inside || place_ == Place::Next || place_ == Place::Search);
     const int64_t hand = stays && aim_ > .5 ? rows_[at].id : 0;
     rows_.clear();
     const auto songs = [&](const QStringList &keys) {
@@ -240,7 +279,7 @@ void Scene::openRows()
     }
     switch (place_) {
     case Place::Home:
-        if (starting())
+        if (starting() && l_.w > 0) // how many depends on the room
             rows_ = origins();
         break;
     case Place::Sources:
@@ -267,6 +306,9 @@ void Scene::openRows()
         if (!rows_.empty() && player_.found().done && player_.found().text == typed_ && !later_ && lacks() && !addable().empty())
             rows_.push_back({rowOf(place_, QString("+"), 0), {}, int(rows_.size()), "+"});
         break;
+    case Place::Into:
+        layInto();
+        break;
     case Place::Who: // while one writes on, those found last stay
         if (const QString &of = player_.people().text; !waits() && !typed_.isEmpty() && !of.isEmpty() && (of.startsWith(typed_) || typed_.startsWith(of)))
             for (const Player::Person &p : player_.people().all)
@@ -279,18 +321,10 @@ void Scene::openRows()
             return go(Place::Mine);
         break;
     case Place::Mine: {
-        // Each lies under its first cover that isn't there yet.
-        QSet<QString> seen;
-        const auto first = [&](const QStringList &keys) {
-            const auto one = std::find_if(keys.begin(), keys.end(), [&](const QString &k) { return !seen.contains(k); });
-            const QString key = one == keys.end() ? keys.value(0) : *one;
-            seen.insert(key);
-            return key;
-        };
         if (!player_.likes().isEmpty())
-            rows_.push_back({rowOf(place_, QString(), 0), first(player_.likes()), -1});
+            rows_.push_back({rowOf(place_, QString(), 0), {}, -1});
         for (size_t i = 0; i < lists.size(); ++i)
-            rows_.push_back({rowOf(place_, lists[i].id, 0), first(lists[i].keys), int(i)});
+            rows_.push_back({rowOf(place_, lists[i].id, 0), {}, int(i)});
         if (!rows_.empty() && canConnect()) // else it is offered in the middle
             rows_.push_back({rowOf(place_, QString(" "), 0), {}, signsIn});
         break;
@@ -300,7 +334,8 @@ void Scene::openRows()
             rows_.push_back({rowOf(place_, e.id), e.key, int(rows_.size())});
         break;
     case Place::Words:
-        for (size_t i = 0; i < player_.words().lines.size(); ++i)
+        wheeled_ = -99;
+        for (size_t i = 0; player_.words().key == turn_.key && i < player_.words().lines.size(); ++i)
             rows_.push_back({rowOf(place_, i), player_.words().key, int(i)});
         break;
     case Place::Settings:
@@ -338,13 +373,15 @@ void Scene::openRows()
 Scene::Step Scene::stands() const
 {
     const Player::List *l = place_ == Place::Inside ? player_.list(list_) : nullptr;
-    return {place_, list_, l ? l->title : QString(), looked_, first_, from_};
+    return {place_, list_, l ? l->title : QString(), looked_, first_, from_, way_};
 }
 
 void Scene::go(Place to, bool keep, const QString &list)
 {
     if (to == place_ && to != Place::Inside)
         return;
+    done(true);
+    layDown();
     if (to != Place::Home)
         bottle_.stow(); // the paper belongs to the song's page
     kept_[memory()] = due_ >= 0 ? due_ : aim_;
@@ -374,7 +411,7 @@ void Scene::go(Place to, bool keep, const QString &list)
     if (asksOther() && !player_.others().busy && to != place_)
         player_.addOtherYes(false);
     leaves_ = false;
-    const bool writes = to == Place::Search || to == Place::Who || to == Place::Folder || to == Place::Server || to == Place::Another;
+    const bool writes = to == Place::Search || to == Place::Who || to == Place::Folder || to == Place::Server || to == Place::Another || to == Place::Into;
     if (writes && !types())
         before_ = page(to) && page(place_) ? via_ : place_;
     came_ = std::move(back.came);
@@ -389,13 +426,15 @@ void Scene::go(Place to, bool keep, const QString &list)
         drop();
     }
     searched_.clear();
-    offered_ = -1;
     pastes(0);
     entering_ = 0;
     names_ = chosen_ = asking_ = false;
     raised_ = turn_.key.isEmpty() && to != Place::Home && to != Place::Sources;
     if (place_ == Place::Server && !connecting()) // nothing of it stays here
         entered_ = {};
+    way_ = 0;
+    if (std::exchange(drifting_, false) || place_ == Place::Mine || to == Place::Mine)
+        head_ = {}; // the same title has a different width in the strip
     place_ = to;
     opened_ = moved_ = time_;
     aim_ = 1e9;
@@ -470,6 +509,7 @@ void Scene::out()
             came_ = std::move(came);
         }
         from_ = to.from;
+        way_ = to.way;
         return;
     }
     if (looked_.isEmpty())
@@ -506,6 +546,8 @@ void Scene::say(const QString &text)
 {
     said_ = text.simplified();
     saidAt_ = time_;
+    offers_ = Act::None;
+    emit spoken(said_);
     ++sayings_;
     wake();
 }
@@ -518,14 +560,17 @@ void Scene::songChanged()
     const QString key = player_.playing();
     if (key == turn_.key)
         return;
+    if (std::exchange(seeking_, false))
+        crest_.let(false);
     const bool first = turn_.key.isEmpty();
     ++songs_;
+    drift_.reset();
     turn_ = {key, time_};
     turn_.flown = false;
     landing_ = time_;
     const bool asked = time_ - fromAt_ < 6;
     fromAt_ = -99;
-    if (place_ == Place::Home) // the sources are there while nothing plays
+    if (place_ == Place::Home || (place_ == Place::Words && key.isEmpty()))
         openRows();
     if (key.isEmpty())
         return;
@@ -565,7 +610,7 @@ void Scene::turnRiver()
         const bool close = t != things_.all().end() && std::hypot(t->second.X - source_.x, t->second.Y - source_.y - source_.h / 2) < source_.w * .22f && t->second.S > source_.w * .6f;
         if (close || time_ - turn_.since > 1.6) {
             turn_.flown = true;
-            world_.pour(.62f);
+            world_.pour();
             world_.drip(source_.x + source_.w / 2, source_.y + source_.h / 2, .5f);
         }
     }
@@ -629,9 +674,12 @@ void Scene::point(float x, float y)
         lx_ = x;
         ly_ = y;
     }
-    if (!inside_ || std::hypot(x - px_, y - py_) > .5f)
+    if (!inside_ || std::hypot(x - px_, y - py_) > .5f) {
         moved_ = time_;
+        byKeys_ = false;
+    }
     wake();
+    way_ = 0;
     inside_ = true;
     px_ = x;
     py_ = y;
@@ -642,6 +690,33 @@ void Scene::point(float x, float y)
         volume(int(std::lround((px_ - l_.rail.x) / l_.rail.w * float(most_))));
     if (seeking_)
         pulled();
+    if (carry_.on && carry_.by == Carry::Hand && std::abs(py_ - carry_.y0) > 8 * l_.s)
+        carry_.pulled = true;
+}
+
+void Scene::reach()
+{
+    over_ = 0;
+    onLine_ = false;
+    if (inside_) {
+        const int64_t current = place_ == Place::Mine ? currentAtHand() : 0;
+        float best = 1e12f;
+        for (const Spot &s : spots_) {
+            if (s.act == Act::None) // that is only read: water to the hand
+                continue;
+            const auto t = things_.all().find(s.id);
+            const bool seen = (drifting_ && s.act == Act::Row) || (t != things_.all().end() && t->second.V > .3f);
+            const bool there = place_ == Place::Mine && s.act == Act::Row ? current == s.id : holds(s.box, px_, py_);
+            if (const float much = s.box.w * s.box.h; seen && there && much < best) {
+                best = much;
+                over_ = s.id;
+            }
+        }
+        for (const Spot &q : spots_) // it isn't among the things
+            if (q.id == bottleId && holds(q.box, px_, py_) && !holds({source_.x, source_.y, source_.w, source_.h}, px_, py_))
+                over_ = bottleId;
+        onLine_ = !over_ && !turn_.key.isEmpty() && player_.now().length > 0 && lineDeep_ < .3f && holds({line_.x - 6, line_.y - 4 * l_.s, line_.w + 12, line_.h + 8 * l_.s}, px_, py_);
+    }
 }
 
 double Scene::pulled() { return crest_.drag({px_, py_}, {line_.x, line_.y, line_.w, line_.h}, player_.now().length, l_.s); }
@@ -655,6 +730,7 @@ void Scene::leave()
 void Scene::press()
 {
     wake();
+    reach();
     down_ = true;
     moved_ = time_;
     world_.drip(px_, py_, onLine_ ? .18f : .55f); // there it raises a wave
@@ -667,10 +743,13 @@ void Scene::press()
         hx_ = px_;
         hy_ = py_;
     }
-    if (twice && ((over_ >= whoId && over_ < whoId + 8) || (over_ == outId && hit_ != outId) || (place_ == Place::Sources && isRow(over_))))
+    if (twice && hitCurrent_ && opened_ > time_ - .6)
+        return; // the new page may have even its play-all sign here
+    if (twice && ((over_ >= whoId && over_ < whoId + 8) || (over_ == outId && hit_ != outId) || (isRow(over_) && (place_ == Place::Sources || opened_ > time_ - .6))))
         return;
     if (over_ >= whoId && over_ < whoId + 8 && time_ - turned_ < .6) // it was another thing when the hand set out
         return;
+    hitCurrent_ = place_ == Place::Mine && isRow(over_);
     hit_ = over_;
     if (over_ && s != spots_.end()) {
         held_ = s->act;
@@ -690,6 +769,7 @@ void Scene::release()
 {
     down_ = false;
     held_ = Act::None;
+    letCarried();
     if (std::exchange(away_, false) && inSong())
         go(Place::Home);
     if (seeking_) {
@@ -709,10 +789,12 @@ void Scene::wheel(double notches)
 {
     wake();
     const double before = std::exchange(short_, 0) * (time_ - wheeled_ < 1 ? 1 : 0);
-    moved_ = wheeled_ = time_;
+    moved_ = time_;
+    if (!drifting_ || !inside_ || byRows(px_, py_))
+        wheeled_ = time_;
     if (starting()) // there is nothing to move along, and nothing is to be heard
         return;
-    if (!streams() && (atHome() || (inside_ && !holds({l_.rows.x - 30 * l_.s, l_.rows.y - 60 * l_.s, l_.w, l_.h}, px_, py_)))) {
+    if (!streams() && (atHome() || (inside_ && !byRows(px_, py_)))) {
         const int much = int(std::lround((before + notches) * 4));
         short_ = before + notches - much / 4.;
         volume(player_.now().volume - much);
@@ -721,13 +803,42 @@ void Scene::wheel(double notches)
     spin_ = spin_ * std::exp(-(time_ - spun_) / .30) + std::abs(notches); // one turned fast carries further
     spun_ = time_;
     const double far = std::min(60., 1 + std::pow(std::max(0., spin_ - 2.2) / 2.4, 2.4));
-    aim_ += notches * far; // a click is one row; what tells of less than one adds up, and settles in advance()
+    const Chart keys = place_ == Place::Keys ? chartOf(l_, int(rows_.size())) : Chart{};
+    if (place_ == Place::Keys && keys.over <= 0) // all are there
+        return;
+    const double lines = keys.over > 0 ? keys.apart * double(rows_.size() - 1) / keys.over : 1; // so many in hand pass by while one goes by
+    aim_ += notches * far * lines; // a click is one row; what tells of less than one adds up, and settles in advance()
     aim_ = std::abs(notches) < 1 ? aim_ + before : std::round(aim_);
     aim_ = std::clamp(aim_, 0., std::max(0., double(rows_.size()) - 1));
 }
 
+QStringList Scene::pointed() const
+{
+    const bool songs = place_ == Place::Next || place_ == Place::Search || place_ == Place::Inside || place_ == Place::Likes;
+    qsizetype at = -1;
+    if (!byKeys_ && inside_ && over_) {
+        const auto s = std::find_if(spots_.begin(), spots_.end(), [&](const Spot &q) { return q.id == over_; });
+        if (s != spots_.end() && s->act == Act::Forth) {
+            const int next = player_.at() + 1;
+            return next > 0 && size_t(next) < player_.queue().size() ? QStringList{player_.queue()[size_t(next)].key} : QStringList();
+        }
+        if (s != spots_.end() && s->act == Act::Row)
+            at = std::find_if(rows_.begin(), rows_.end(), [&](const Row &q) { return q.id == over_ / 8 * 8; }) - rows_.begin();
+    } else if (offered_ < 0 && !asksMore())
+        at = qsizetype(aim_ + .5);
+    QStringList keys;
+    const auto song = [&](qsizetype i) { return i >= 0 && size_t(i) < rows_.size() && rows_[size_t(i)].list.isEmpty() ? rows_[size_t(i)].key : QString(); };
+    if (!songs || changing_ || carry_.on || song(at).isEmpty()) // while a list is changed a press plays nothing
+        return keys;
+    for (const int d : {0, 1, 2, -1})
+        if (const QString k = song(at + d); !k.isEmpty())
+            keys << k;
+    return keys;
+}
+
 void Scene::by(int rows)
 {
+    byKeys_ = true;
     wheeled_ = time_;
     short_ = 0;
     enteredAt_ = -9;
@@ -764,12 +875,14 @@ void Scene::seekBy(double seconds)
 
 void Scene::back()
 {
+    if (place_ == Place::Into)
+        return leaveInto();
+    if (carry_.on)
+        return putBack();
+    if (changing_)
+        return done(false);
     if (place_ == Place::Who && names_) { // to the page itself
-        typed_.clear();
-        drop();
-        names_ = false;
-        offered_ = -1;
-        turned_ = time_;
+        leaveNames();
         return openRows();
     }
     if (place_ == Place::Search && asking_ && !player_.found().keys.isEmpty()) {
@@ -789,7 +902,7 @@ void Scene::step(int way)
     fromSide_ = way;
     fromAt_ = time_;
     if (way < 0 && player_.position() > 3)
-        world_.pour(.35f);
+        world_.pour();
     way < 0 ? player_.previous() : player_.next();
 }
 
@@ -803,6 +916,35 @@ bool Scene::key(int k, const QString &text, bool again)
     moved_ = time_;
     if (bottle_.key(k, text))
         return true;
+    // Tab alone still visits the pages directly. Enter on the song first puts
+    // the three names in hand, where Tab moves between them and Enter follows.
+    if (place_ == Place::Home && !warns() && !turn_.key.isEmpty()) {
+        const auto first = std::find_if(spots_.begin(), spots_.end(), [](const Spot &q) { return q.id == wayId; });
+        if (first != spots_.end()) {
+            if (way_ && (k == Qt::Key_Tab || k == Qt::Key_Backtab)) {
+                way_ = wayId + (way_ - wayId + (k == Qt::Key_Tab ? 1 : 2)) % 3;
+                return true;
+            }
+            if (k == Qt::Key_Return || k == Qt::Key_Enter) {
+                if (const Spot *q = inHand(); way_ && q)
+                    act(*q);
+                else
+                    way_ = wayId;
+                return true;
+            }
+        }
+        way_ = 0;
+    }
+    if (place_ == Place::Inside && k == Qt::Key_Delete)
+        return takeOut(int(aim_ + .5)), true;
+    if (k == Qt::Key_F2)
+        return change(), true;
+    const bool holds = k == Qt::Key_Shift || k == Qt::Key_Control || k == Qt::Key_Alt || k == Qt::Key_AltGr || k == Qt::Key_Meta; // Shift is let go and pressed again between two steps
+    if (carry_.on && carry_.by == Carry::Keys && k != Qt::Key_Escape && !holds) { // whatever comes next, it lies there
+        layDown();
+        if (k == Qt::Key_Return || k == Qt::Key_Enter) // that was meant
+            return true;
+    }
     const bool search = types();
     switch (k) {
     case Qt::Key_Escape:
@@ -846,7 +988,7 @@ bool Scene::key(int k, const QString &text, bool again)
             return true;
         }
         static constexpr Place round[] = {Place::Home, Place::Mine, Place::Next, Place::Words, Place::Settings};
-        Place now = search ? before_ : place_;
+        Place now = search && !changing_ ? before_ : place_;
         if (now == Place::Who || now == Place::Source)
             now = via_;
         if (now == Place::Inside || now == Place::Likes)
@@ -869,7 +1011,12 @@ bool Scene::key(int k, const QString &text, bool again)
             offered_ = offers().empty() ? -1 : 0;
         else if (place_ == Place::Folder)
             act({0, Act::Take});
-        else if (place_ == Place::Server || place_ == Place::Another)
+        else if (carry_.on)
+            layDown();
+        else if (changing_) {
+            if (player_.isOpen()) // else what is written stays till it is back
+                done(true);
+        } else if (place_ == Place::Server || place_ == Place::Another)
             act({0, Act::GoOn});
         else if (place_ == Place::Who) {
             if (pasting_) {
@@ -893,6 +1040,8 @@ bool Scene::key(int k, const QString &text, bool again)
             player_.readProfile(typed_.contains("://") ? typed_ : "https://" + typed_);
         } else if (const size_t i = size_t(aim_ + .5); i < rows_.size())
             act({rows_[i].id, Act::Row, int(i)});
+        else if (place_ == Place::Search && searched_ != typed_ && !typed_.trimmed().isEmpty())
+            player_.search(searched_ = typed_);
         return true;
     case Qt::Key_Backspace:
         if (!search) {
@@ -943,6 +1092,18 @@ bool Scene::shortcut(int k, int held)
     }
     if (noteTakes() && (held == Qt::ShiftModifier || (held == Qt::ControlModifier && (k == Qt::Key_A || k == Qt::Key_S || k == Qt::Key_R))))
         return false;
+    if (!noteTakes() && held == Qt::ShiftModifier && (k == Qt::Key_Up || k == Qt::Key_Down) && (place_ == Place::Inside || place_ == Place::Likes)) {
+        wake();
+        moved_ = time_;
+        const int at = int(aim_ + .5), to = std::clamp(at + (k == Qt::Key_Up ? -1 : 1), 0, std::max(0, int(rows_.size()) - 1));
+        if (!carry_.on)
+            pickUp(at, Carry::Keys);
+        if (!carry_.on || to == at)
+            return true;
+        by(to - at);
+        carry_.last = time_;
+        return true;
+    }
     const auto turn = [&](Place to) { go(place_ == to ? Place::Home : to); };
     const bool side = k == Qt::Key_Left || k == Qt::Key_Right;
     if (held == Qt::ShiftModifier && side)
@@ -963,6 +1124,20 @@ bool Scene::shortcut(int k, int held)
         act({0, Act::File});
     else if (held == Qt::ControlModifier && k == Qt::Key_Comma)
         openSettings();
+    else if (!noteTakes() && held == Qt::ControlModifier && k == Qt::Key_L)
+        giveThis();
+    else if (!noteTakes() && held == int(Qt::ControlModifier | Qt::ShiftModifier) && k == Qt::Key_L)
+        giveAll();
+    else if (!noteTakes() && held == Qt::ControlModifier && k == Qt::Key_N)
+        give({});
+    else if (!noteTakes() && held == Qt::ControlModifier && k == Qt::Key_Z) {
+        if (const QString was = changing_ ? called_ : QString(); (changing_ || place_ == Place::Into) && typed_ != was) { // what is written first
+            typed_ = was;
+            drop();
+            look();
+        } else
+            act({0, Act::Undo});
+    }
     else if (held == Qt::AltModifier && k == Qt::Key_L)
         turn(Place::Words);
     else if (held == Qt::AltModifier && k == Qt::Key_Left)
@@ -988,23 +1163,23 @@ const std::vector<Scene::KeyLine> &Scene::keyLines()
         {"+  −", "Louder, quieter"},
         {"any letter", "Look for a song"},
         {"hold the button", "Stir the water"},
-        {"/", "Your music"},
+        {"/", "Playlists"},
         {"↑  ↓", "Along a list, or volume"},
         {"Enter", "Play or open what is in hand"},
-        {"Tab", "From one place to the next"},
-        {"Esc", "Back"},
-        {"Alt L", "The words"},
+        {"Tab  Esc", "To the next place, back"},
+        {"Ctrl L", "Put a song into a playlist"},
+        {"Ctrl Shift L", "Put a whole list into one"},
+        {"F2  Ctrl N", "Change a playlist, make one"},
+        {"Shift ↑  ↓  Del", "Move, take out a song"},
+        {"Ctrl Z", "Take back a change to one"},
+        {"Alt L", "Lyrics"},
         {"Alt ↓", "Up next"},
-        {"Alt ↑", "The song"},
-        {"Alt ←", "Back to the list you left"},
-        {"Ctrl S", "Shuffle"},
-        {"Ctrl R", "Repeat"},
-        {"Ctrl A", "Go on with similar songs"},
-        {"Ctrl O", "Words from an .lrc file"},
-        {"Ctrl ,", "Settings"},
-        {"F11", "The whole screen"},
-        {"?", "These keys"},
-        {"Ctrl Q", "Close"},
+        {"Alt ↑  Alt ←", "The song, the list you left"},
+        {"Ctrl S  Ctrl R", "Shuffle, repeat"},
+        {"Ctrl A", "Keep playing similar songs"},
+        {"Ctrl O", "Lyrics from an .lrc file"},
+        {"F11  Ctrl ,", "The whole screen, settings"},
+        {"?  Ctrl Q", "These keys, quit Afloat"},
     };
     return all;
 }
@@ -1020,6 +1195,8 @@ void Scene::write(const QString &text)
     if ((place_ == Place::Server && connecting()) || asks() || asksOther()) // nobody waits for it
         return;
     leaves_ = false;
+    if (!types() && unheardOf())
+        return;
     if (!types())
         go(Place::Search);
     moved_ = time_;
@@ -1056,6 +1233,8 @@ void Scene::composing(const QString &text)
         return;
     if ((place_ == Place::Server && connecting()) || asks() || asksOther())
         return;
+    if (!types() && unheardOf())
+        return;
     if (!types())
         go(Place::Search);
     wake();
@@ -1069,6 +1248,10 @@ void Scene::look()
     typedAt_ = time_;
     offered_ = -1;
     asking_ = false;
+    if (place_ == Place::Into) { // here only: a name is nobody's business
+        openRows();
+        aim_ = scroll_ = 0;
+    }
     if (!looks())
         return;
     if (place_ == Place::Who)
@@ -1367,6 +1550,10 @@ void Scene::playAll(bool shuffled)
 
 const Scene::Spot *Scene::inHand() const
 {
+    if (way_) {
+        const auto s = std::find_if(spots_.begin(), spots_.end(), [&](const Spot &q) { return q.id == way_; });
+        return s == spots_.end() ? nullptr : &*s;
+    }
     const size_t i = size_t(aim_ + .5);
     if (starting() && !chosen_)
         return nullptr;
@@ -1413,6 +1600,45 @@ void Scene::act(const Spot &s)
         break;
     case Act::Artist:
         artist();
+        break;
+    case Act::Give: // the song that plays, or the row
+        if (const Row *r = row())
+            give({r->key});
+        else if (const QString key = player_.playing(); !key.isEmpty())
+            give({key});
+        break;
+    case Act::GiveAll:
+        offers_ = Act::None;
+        giveAll();
+        break;
+    case Act::Fresh:
+        give({});
+        break;
+    case Act::Change:
+        change();
+        break;
+    case Act::Discard:
+        discard();
+        break;
+    case Act::Undo:
+        offers_ = Act::None;
+        layDown();
+        player_.undo();
+        break;
+    case Act::Twice:
+        offers_ = Act::None;
+        player_.putIn(player_.nowCalled(lastInto_.first), lastInto_.second, true);
+        break;
+    case Act::Grip:
+        if (carry_.on)
+            layDown();
+        else if (row())
+            pickUp(at, held_ == Act::Grip ? Carry::Hand : Carry::Press);
+        if (carry_.on && carry_.by == Carry::Press)
+            say("Move along the list, and press where it belongs");
+        break;
+    case Act::Name:
+        typedAt_ = time_;
         break;
     case Act::Keep:
         if (const Player::List *l = player_.list(list_)) {
@@ -1661,6 +1887,8 @@ void Scene::act(const Spot &s)
     case Act::MoreRow:
         if (const Row *r = row(); !r)
             break;
+        else if (changing_)
+            takeOut(at);
         else if (place_ == Place::Next) {
             if (at != player_.at() && size_t(at) < player_.queue().size())
                 player_.remove(player_.queue()[size_t(at)].id);
@@ -1687,6 +1915,16 @@ void Scene::act(const Spot &s)
         }
         if (place_ == Place::Home)
             return openOrigin(QString(r->key));
+        if (place_ == Place::Into)
+            return putInto(Row(*r));
+        if (carry_.on) {
+            carryTo(at);
+            return layDown();
+        }
+        if (changing_) { // it plays once that is done
+            aim_ = at;
+            break;
+        }
         if (place_ == Place::Sources) {
             openSource(QString(r->key));
             return;
@@ -1785,23 +2023,40 @@ void Scene::advance(double dt)
         searched_ = typed_;
         place_ == Place::Who ? player_.searchPeople(typed_) : player_.search(typed_);
     }
-    if (place_ == Place::Words && now.playing && time_ - wheeled_ > 4)
+    // A song the hand rests on is made ready: a press has its sound at once.
+    if (const QStringList at = pointed(); at != pointed_) {
+        pointed_ = at;
+        pointedAt_ = time_;
+    } else if (!at.isEmpty() && at != ready_ && time_ - pointedAt_ > .2)
+        player_.point(ready_ = at);
+    const bool follows = place_ == Place::Words && time_ - wheeled_ > 4 && !finger_.slides;
+    const bool drift = drift_.advance(follows && !still && !rows_.empty(), scale, dt);
+    if (drift != drifting_) {
+        drifting_ = drift;
+        head_ = {};
+    }
+    world_.carry(drift);
+    if (drift)
+        scroll_ = aim_ = drift_.index();
+    else if (follows && now.playing)
         aim_ = lineNow();
-    if (place_ != Place::Words && time_ - wheeled_ > .15) { // never between two, which would both be large
+    carryOn(dt);
+    if (place_ != Place::Words && time_ - wheeled_ > .15 && !finger_.slides) { // never between two, which would both be large
         short_ += aim_ - std::round(aim_);
         aim_ = std::round(aim_);
     }
     if (held_ != Act::Volume) // it doesn't change under the hand
         most_ = now.louder ? 127 : 100;
-    scroll_ += (aim_ - scroll_) * toward(dt, onBend() && place_ != Place::Words && place_ != Place::Settings && place_ != Place::Sound ? 1 / .15 : 1 / .07);
+    scroll_ += (aim_ - scroll_) * toward(dt, onBend() && place_ != Place::Words ? 1 / .15 : 1 / .07);
     if (std::abs(aim_ - scroll_) < .0005)
         scroll_ = aim_;
 
     l_ = lays(l_.w, l_.h);
     const float d = float(dt);
-    spring(source_.x, vx_, springX(), 6, d);
-    spring(source_.y, vy_, l_.art.y, 6, d);
-    spring(source_.w, vs_, l_.art.w, 6, d);
+    const float travel = drifting_ ? 12 : 6; // clear the water before the first words surface
+    spring(source_.x, vx_, springX(), travel, d);
+    spring(source_.y, vy_, l_.art.y, travel, d);
+    spring(source_.w, vs_, l_.art.w, travel, d);
     source_.h = source_.w;
     // The line goes down where it was and comes up at its new place.
     const bool there = std::abs(l_.line.y - line_.y) < 2 && std::abs(l_.line.x - line_.x) < 2, hidden = afloat().covers();
@@ -1813,7 +2068,11 @@ void Scene::advance(double dt)
         stand();
 
     for (size_t i = 0; i < flying_.size();)
-        if (time_ - flying_[i].at > .66) {
+        if (flying_[i].sinks && time_ - flying_[i].at < 1.1)
+            ++i;
+        else if (flying_[i].sinks)
+            flying_.erase(flying_.begin() + long(i));
+        else if (time_ - flying_[i].at > .66) {
             world_.drip(source_.x + source_.w / 2, source_.y + source_.h / 2, .4f);
             flying_.erase(flying_.begin() + long(i));
         } else
@@ -1843,22 +2102,7 @@ void Scene::advance(double dt)
         turned_ = time_, offered_ = -1;
     bottle_.advance(dt);
     arrange();
-    over_ = 0;
-    onLine_ = false;
-    if (inside_) {
-        float best = 1e12f;
-        for (const Spot &s : spots_) {
-            const auto t = things_.all().find(s.id);
-            if (const float much = s.box.w * s.box.h; t != things_.all().end() && t->second.V > .3f && much < best && holds(s.box, px_, py_)) {
-                best = much;
-                over_ = s.id;
-            }
-        }
-        for (const Spot &q : spots_) // it isn't among the things
-            if (q.id == bottleId && holds(q.box, px_, py_) && !holds({source_.x, source_.y, source_.w, source_.h}, px_, py_))
-                over_ = bottleId;
-        onLine_ = !over_ && !none && now.length > 0 && lineDeep_ < .3f && holds({line_.x - 6, line_.y - 4 * l_.s, line_.w + 12, line_.h + 8 * l_.s}, px_, py_);
-    }
+    reach();
     crest_.point(onLine_ || seeking_, (px_ - line_.x) / line_.w);
     if (seeking_)
         pulled(); // the line may move under a hand that lies still
@@ -1949,14 +2193,19 @@ void Scene::pull(float dt)
         front_ = 1e9f;
 }
 
-void Scene::brings()
+void Scene::leaveNames()
 {
-    reading_.clear(); // what else is read goes on by itself
     typed_.clear();
     drop();
     names_ = false;
     offered_ = -1;
     turned_ = time_;
+}
+
+void Scene::brings()
+{
+    reading_.clear(); // what else is read goes on by itself
+    leaveNames();
     if (!still)
         swell_ = Swell::Brings, swelled_ = time_, front_ = 0;
     openRows();
@@ -1972,7 +2221,7 @@ void Scene::leak(float dt)
     const auto s = std::find_if(spots_.begin(), spots_.end(), [&](const Spot &q) { return q.id == over_; });
     if (!inside_ || !down_ || !over_ || s == spots_.end() || s->act == Act::Up || over_ == coverId + songs_ % 90) // that one does so by itself
         return glow_.holds(dt, nullptr);
-    const auto i = things_.all().find(isRow(over_) && !sheet() && place_ != Place::Words && over_ % 8 != Heart && over_ % 8 != More ? over_ / 8 * 8 : over_);
+    const auto i = things_.all().find(isRow(over_) && !sheet() && place_ != Place::Words && over_ % 8 != Heart && over_ % 8 != More && over_ % 8 != Gives ? over_ / 8 * 8 : over_);
     glow_.holds(dt, i == things_.all().end() ? nullptr : &i->second);
 }
 
@@ -1997,6 +2246,10 @@ void Scene::paint()
     if (!turn_.key.isEmpty())
         strand_.paint(world_);
     ties_.paint();
+    if (!currents_.empty())
+        paintCurrents();
+    if (drift_.opacity() > 0)
+        drift_.paint();
     things_.paint(world_, -99, 9);
     bottle_.paintPaper();
     things_.paint(world_, 9, 99);

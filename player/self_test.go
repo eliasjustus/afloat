@@ -118,3 +118,18 @@ func TestAddedSourcesAreKeptUpToDate(t *testing.T) {
 		d.want("asks example.org and sources.example every day", "updates")
 	})
 }
+
+func TestUpdateSwitchIgnoresCase(t *testing.T) {
+	at(t, func(d *desk) {
+		n := &news{version.Updates{Can: true, From: "example.org"}}
+		a := d.empties()
+		d.on(func() (string, error) { d.Newer = n; return "", nil })
+		for _, word := range []string{"ON", "Off", "On"} {
+			d.want("^Afloat", "updates "+word)
+			want := strings.EqualFold(word, "on")
+			if n.On != want || d.settings().LeaveSelf == want || len(a.renews) == 0 || a.renews[len(a.renews)-1] != want {
+				t.Errorf("%s: player %v, sources %v", word, n.On, a.renews)
+			}
+		}
+	})
+}

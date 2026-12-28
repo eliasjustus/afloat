@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"afloat/internal/patient"
 )
 
 // fakeDevice is a sound device as ALSA's are: it holds deviceFrames, plays
@@ -24,6 +26,7 @@ import (
 // is no lateness of the output's.
 type fakeDevice struct {
 	speed float64 // how many times faster than real time it plays
+	after int     // frames from it to the ear, as headphones over the air have
 
 	mu     sync.Mutex
 	played [][2]float64
@@ -33,6 +36,7 @@ type fakeDevice struct {
 	err    error // every call fails with it: the device is gone
 	stuck  bool  // it takes nothing more
 	closed bool
+	stands int // once so many frames sounded its clock stands; 0: never
 }
 
 func newFakeDevice() *fakeDevice { return &fakeDevice{speed: 1} }
@@ -44,6 +48,9 @@ func (f *fakeDevice) tick() {
 	now := time.Now()
 	past := now.Sub(f.last).Seconds() * sampleRate * f.speed
 	f.last = now
+	if f.stands > 0 {
+		past = min(past, max(0, float64(f.stands-len(f.played))+f.queued))
+	}
 	if !f.runs {
 		return
 	}
@@ -100,6 +107,19 @@ func (f *fakeDevice) Drop() {
 	f.played = f.played[:len(f.played)-int(f.queued)]
 	f.queued, f.runs = 0, false
 }
+
+func (f *fakeDevice) Behind() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.tick()
+	return int(f.queued) + f.after
+}
+
+// standsAt has the device's clock stand once n frames sounded, until goesOn:
+// what a test prepares meanwhile is in time however slow the computer is.
+func (f *fakeDevice) standsAt(n int) { f.mu.Lock(); f.stands = n; f.mu.Unlock() }
+
+func (f *fakeDevice) goesOn() { f.mu.Lock(); f.tick(); f.stands = 0; f.mu.Unlock() }
 
 func (f *fakeDevice) Close() { f.mu.Lock(); f.closed = true; f.mu.Unlock() }
 
@@ -159,9 +179,6 @@ func (f *fakeDevice) awaitFind(t *testing.T, what string, from int, ref [][2]flo
 func (f *fakeDevice) heard() [][2]float64 { return f.heardFrom(0) }
 
 func (f *fakeDevice) count() int { f.mu.Lock(); defer f.mu.Unlock(); return len(f.played) }
-
-// speakerBuf is what the device holds, in frames.
-const speakerBuf = deviceFrames
 
 // attach makes f b's device.
 func attach(b *backend, f device) { b.out.open = func() (device, error) { return f, nil } }
@@ -233,7 +250,7 @@ func codedTrack(b *backend, d *coded) *track {
 	close(fed)
 	null, _ := os.Open(os.DevNull)
 	t := b.newTrack(context.Background(), context.Background(), "coded", 0, &source{}, 0)
-	t.r = &run{dec: dec, pcm: null, rd: bufio.NewReaderSize(d, 16), stop: func() {}, fedDone: fed}
+	t.r = &run{dec: dec, pcm: null, rd: bufio.NewReaderSize(d, 16), waits: func() bool { return false }, stop: func() {}, fedDone: fed}
 	return t
 }
 
@@ -272,8 +289,8 @@ func audible(heard [][2]float64) int {
 
 func await(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	for deadline := time.Now().Add(10 * time.Second); !cond(); time.Sleep(time.Millisecond) {
-		if time.Now().After(deadline) {
+	for over := patient.For(10 * time.Second); !cond(); time.Sleep(time.Millisecond) {
+		if over() {
 			t.Fatalf("timed out waiting for %s", what)
 		}
 	}

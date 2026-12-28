@@ -8,6 +8,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"afloat/internal/patient"
 )
 
 type testAudioStream func([][2]float64) (int, bool)
@@ -51,7 +53,7 @@ func TestOwnLookAheadReusesMinuteOldAddress(t *testing.T) {
 	r.b.lookMu.Unlock()
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
+	case <-patient.Context(t, 2*time.Second).Done():
 		t.Fatal("look-ahead did not finish")
 	}
 	r.b.lookMu.Lock()

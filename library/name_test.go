@@ -353,3 +353,50 @@ func TestLockedStaysWithoutAnother(t *testing.T) {
 		t.Error(k, ok, l.Places(a))
 	}
 }
+
+func TestReplacedFileLeavesImportedName(t *testing.T) {
+	for _, test := range []struct {
+		artist string
+		length time.Duration
+	}{{"Ana Lind", 0}, {"", 0}, {"Ana Lind", 220 * time.Second}} {
+		artist := test.artist
+		l := New()
+		name := NameOnly("Blue Door", "Ana Lind", test.length, true)
+		var k Key
+		if test.length == 0 {
+			k, _ = l.Names().Put(name)
+		}
+		f := KeyOf(File, testpath.Of("/m/one.flac"))
+		p := Place{Key: f, Address: string(f), Title: "Blue Door", Artist: artist, Length: 225 * time.Second, Stamp: "1"}
+		if artist == "" {
+			p.Title = "Ana Lind - Blue Door"
+		}
+		l.Put(p)
+		if test.length != 0 {
+			k, _ = l.Names().Put(name)
+		}
+		l.KeepList(List{ID: "mix", Title: "Mix", Songs: []Key{k}})
+		raw, err := l.Encode(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if l, err = Decode(raw); err != nil {
+			t.Fatal(err)
+		}
+		if l.PlayAt(k) != f {
+			t.Fatal("not joined before replacement")
+		}
+		p.Length += time.Second
+		l.Put(p)
+		if !l.Same(k, f) {
+			t.Fatal("a more precise duration split the song")
+		}
+		p.Unread, p.Stamp = true, "2"
+		l.Put(p)
+		p.Unread, p.Title, p.Artist = false, "Green Fields", "Another"
+		l.Put(p)
+		if l.Same(k, f) || l.PlayAt(k) != k {
+			t.Errorf("new file still plays for %v: %v", k, l.Places(k))
+		}
+	}
+}

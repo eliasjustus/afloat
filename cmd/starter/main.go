@@ -24,6 +24,7 @@ import (
 )
 
 func main() {
+	os.Unsetenv("AFLOAT_UP") // only a sign made here belongs to this start
 	self, err := os.Executable()
 	if err == nil {
 		self, err = filepath.EvalSymlinks(self)
@@ -118,8 +119,16 @@ func put(from programs.Folder, place programs.Place, self string) bool {
 	return true
 }
 
-// waits says so where v, just put there, isn't taken yet.
+// waits says so where v, just put there, isn't taken yet, or isn't at all.
 func waits(f programs.Folder, v string) {
+	if why, now := f.Left(v), f.At(programs.Now); why != "" && now != v {
+		was := "Afloat " + v + " didn't start here before"
+		if why == programs.WentBack {
+			was = "You went back from Afloat " + v + " here"
+		}
+		tell(was + ", so " + now + " opens. To have " + v + " again, take " + now + " off with \"Remove Afloat\" in its settings and open this download once more. What you have saved stays.")
+		return
+	}
 	if r := f.Running(); r != "" && r != v && f.At(programs.Next) == v {
 		tell("Afloat " + v + " is ready and comes with the next start.")
 	}
@@ -157,9 +166,9 @@ func start(f programs.Folder, words []string) int {
 	}
 	// Two clicks are one start after the other.
 	late, waited := time.Now().Add(patience+5*time.Second), false
-	held, err := f.Lock(func() bool { waited = true; time.Sleep(50 * time.Millisecond); return time.Now().Before(late) })
+	held, err := f.Lock(func() bool { waited = true; pause(50 * time.Millisecond); return time.Now().Before(late) })
 	if errors.Is(err, lock.ErrHeld) {
-		if v := f.Running(); v != "" && words[0] != "before" {
+		if v := f.Running(); v != "" && words[0] != "before" && !f.HasWaiter() {
 			return become(f, v, []string{"window"})
 		}
 		tell("Afloat is still starting. Try it again in a moment.")
@@ -170,6 +179,15 @@ func start(f programs.Folder, words []string) int {
 	}
 	s := &starter{Folder: f, free: held}
 	defer func() { s.free() }()
+	if waited && words[0] == "window" {
+		if v := f.Running(); v != "" && !s.Came(v) && s.Spare(v) != "" {
+			return 0 // the click before this one is still waiting for its window
+		}
+	}
+	if err := f.Starting(); err != nil {
+		tell("Afloat is still starting. Try it again in a moment.")
+		return 1
+	}
 	if words[0] == "before" {
 		return s.before()
 	}
@@ -178,7 +196,7 @@ func start(f programs.Folder, words []string) int {
 		return 1
 	}
 	if v := f.Running(); v != "" {
-		return s.again(v, waited)
+		return s.again(v)
 	}
 	settled := f.Settle()
 	v := f.At(programs.Now)
@@ -217,6 +235,12 @@ const often = 2 // so often a new version may fail
 // patience is how long a start keeps others waiting. Tests have less.
 var patience = 20 * time.Second
 
+// Tests say themselves when patience ends, and see that a start waits for another.
+var (
+	after = time.After
+	pause = time.Sleep
+)
+
 // noWindow is why a version is left that ran and was never seen.
 const noWindow = "It showed no window."
 
@@ -228,23 +252,31 @@ type starter struct {
 
 // wait waits for a slow window, for as long as that takes, and lets others at
 // the folder meanwhile: a click, or the way back. What a window that never
-// comes is to blame for is noted before.
-func (s *starter) wait(t *try) {
+// comes is to blame for is noted before. It reports whether this start still counts.
+func (s *starter) wait(t *try) bool {
+	current := s.Waiting()
 	s.free()
 	s.free = func() {}
-	if t.more(); t.did == ended {
-		return
-	}
+	t.more()
 	late := time.Now().Add(time.Minute)
-	if held, err := s.Lock(func() bool { time.Sleep(50 * time.Millisecond); return time.Now().Before(late) }); err == nil {
+	if held, err := s.Lock(func() bool {
+		if t.did == ended {
+			return false
+		}
+		time.Sleep(50 * time.Millisecond)
+		return time.Now().Before(late)
+	}); err == nil {
 		s.free = held
-	} else {
-		t.did = ended // others are at it
+		if current() {
+			return true
+		}
 	}
+	t.did = ended // others are at it
+	return false
 }
 
 // again is a click while v runs.
-func (s *starter) again(v string, waited bool) int {
+func (s *starter) again(v string) int {
 	spare := s.Spare(v)
 	if s.Came(v) || spare == "" {
 		t := s.window(v, patience)
@@ -258,9 +290,6 @@ func (s *starter) again(v string, waited bool) int {
 		return 0
 	}
 	// It was started, and nobody has seen it yet.
-	if waited {
-		return 0 // the click before this one has said what there is to say
-	}
 	most := patience / 2 // the player is there already
 	if s.Tries(v) == 0 { // by a command, say
 		most = patience
@@ -384,8 +413,8 @@ func (s *starter) before() int {
 		return 1
 	}
 	t := s.window(spare, patience)
-	if t.did == slow {
-		s.wait(t)
+	if t.did == slow && !s.wait(t) {
+		return 0
 	}
 	if t.did == failed {
 		tell("Afloat " + spare + " doesn't start any more, so " + v + " stays. " + t.why)
@@ -433,14 +462,18 @@ func (s *starter) window(v string, most time.Duration) *try {
 			dir, gone = "", func() {}
 		}
 	}
-	said, err := paper(dir) // no pipe: it would break when this process ends
+	var said *os.File
+	var sign string
+	if dir != "" {
+		sign = filepath.Join(dir, "up")
+		said, err = paper(dir) // no pipe: it would break when this process ends
+	}
 	if err != nil {
 		if said, err = os.OpenFile(os.DevNull, os.O_RDWR, 0); err != nil {
 			gone()
 			return &try{did: failed, why: "Afloat didn't start."}
 		}
 	}
-	sign := filepath.Join(dir, "up")
 	cmd := exec.Command(s.Program(v, "afloat"), "window")
 	cmd.Env = append(os.Environ(), "AFLOAT_UP="+sign)
 	cmd.Stdout, cmd.Stderr = said, said
@@ -455,7 +488,7 @@ func (s *starter) window(v string, most time.Duration) *try {
 	go func() { over <- cmd.Wait() }()
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGINT)
-	isUp := func() bool { _, err := os.Lstat(sign); return dir != "" && err == nil }
+	isUp := func() bool { _, err := os.Lstat(sign); return err == nil }
 	t := &try{did: slow}
 	wait := func(late <-chan time.Time) {
 		look := time.NewTicker(50 * time.Millisecond)
@@ -487,7 +520,7 @@ func (s *starter) window(v string, most time.Duration) *try {
 	}
 	t.drop = func() { signal.Stop(stop); said.Close(); gone() }
 	t.more = func() { wait(nil) }
-	wait(time.After(most))
+	wait(after(most))
 	return t
 }
 

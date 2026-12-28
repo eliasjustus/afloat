@@ -33,6 +33,15 @@ public:
         QString id, title;
         QStringList keys;
         bool kept = false; // here, and can be let go
+        bool own = false;  // the listener can change it
+        qint64 since = 0;  // when they did last
+        QString was{};     // the ID it had before that
+    };
+    struct Change {     // what became of one to a list of the listener's own
+        QString id;     // the list; none: nothing was changed
+        QString text;   // in words
+        bool undo = false;  // it can be taken back
+        bool there = false; // the song is in it, and goes in once more only if that is meant
     };
     struct Set { // a list among what was found
         QString key, id, title, by;
@@ -41,7 +50,7 @@ public:
     };
     struct Opened { // a list that isn't the listener's
         List list;
-        QString by, note; // why there is nothing
+        QString note; // why there is nothing
         bool done = false;
     };
     struct Now {
@@ -57,6 +66,7 @@ public:
         QString sound;       // one of sounds()
         QString starts;      // when one logs in: on, off, or none where it can't
         bool sung = false;   // the line that is sung is shown while a song plays
+        bool background = false; // keep playing when the window closes
         bool guess = false;  // it was found by its name: it can be another song
     };
     struct Self {        // which Afloat this is
@@ -173,6 +183,8 @@ public:
     explicit Player(QObject *parent = nullptr);
 
     void open(const QString &socket);
+    bool ready() const { return told_ && isOpen(); }
+    bool connecting() const { return line_.state() == QLocalSocket::ConnectingState; }
     bool isOpen() const { return line_.state() == QLocalSocket::ConnectedState; }
 
     const Song &song(const QString &key) const;
@@ -192,9 +204,12 @@ public:
     const Feedback &feedback() const { return feedback_; }
     const More &others() const { return others_; }
     double position() const; // seconds, now
+    struct Drop { double to = 0; float hard = 0; }; // seconds to it, less than 0 after it; how much it is one, 0: none is near
+    const Drop &drop() const { return drop_; } // the nearest one, for what is heard now
     const QStringList &likes() const { return likes_; } // newest first
     const std::vector<List> &lists() const { return lists_; } // what was played first
     const List *list(const QString &id) const; // one of those, or the one opened last
+    QString nowCalled(const QString &id) const; // a list goes by another ID once the listener changes what came from a file
     const Opened &openedList() const { return opened_; }
     const Set *foundList(const QString &key) const;
     const Found &found() const { return found_; }
@@ -206,6 +221,9 @@ public:
     // seen is enough: those asked for last come first.
     QString cover(const QString &key, bool ask = true);
 
+    void setBackground(bool);
+    void leave(bool quit);
+    void shown();
     void cameToFront();
     void toggle();
     void next();
@@ -218,6 +236,7 @@ public:
     void setAutoplay(bool);
     void setRepeat(const QString &);
     void play(const QStringList &keys, int first, const QString &from = {}, const QString &list = {}); // these, from the one there; from: what they are from, list: its ID
+    void point(const QStringList &keys);          // the hand rests on the first, which may be played next; the others are near it
     void playNow(const QString &key);             // this one, and then what was added and songs like it
     void back();                                  // to the list that was left
     void add(const QStringList &keys);            // before all others, behind those added already
@@ -227,6 +246,15 @@ public:
     // One that was found, one of the listener's that may be another by now, or an artist's. title: what it is called till that is told.
     void openList(const QString &id, const QString &title = {});
     void keepList(const QString &id, bool);
+    // Lists of the listener's own; changed tells what became of it.
+    void makeList(const QString &title, const QStringList &keys = {}); // without a title it gets one
+    void putIn(const QString &id, const QStringList &keys, bool again = false); // behind the others; again: also what is there
+    void renameList(const QString &id, const QString &title);
+    void takeOut(const QString &id, int at, const QString &key);
+    void shift(const QString &id, int from, const QString &key, int to);
+    void discard(const QString &id);
+    void undo(); // the last of these
+    bool changing() const { return changes_; } // one of these isn't answered yet: the lists are as they were before
     void find(const QString &text);   // here only: nothing leaves the computer
     void search(const QString &text); // the sources too, or what an address or a path leads to
     void setTitles(bool clean);
@@ -269,14 +297,17 @@ signals:
     void opened(); // and all is told
     void closed(const QString &why); // none: it went without a word
     void wantedInFront(const QString &token); // Afloat was opened once more; cameToFront keeps another window from opening
+    void putAway(); // close to tray
+    void stays(); // it was closed, but something would be lost: that is said
     void ended(); // Afloat was ended, on purpose; closed comes too
-    void songsChanged(const QStringList &keys);
+    void songsChanged();
     void queueChanged();
     void nowChanged();
     void selfChanged();
     void likesChanged();
     void listsChanged();
     void listOpened();
+    void changed(const Player::Change &);
     void foundChanged();
     void peopleChanged();
     void accountChanged();
@@ -285,18 +316,19 @@ signals:
     void sourcesChanged();
     void feedbackChanged();
     void othersChanged();
-    void waveChanged();
     void wordsChanged();
     void coverCame(const QString &key, const QString &path);
     void profileRead(const QString &text, bool well);
     void said(const QString &); // what became of a file of words
     void heard(float low, float middle, float high); // 0 to 1, thirty times a second
+    void struck(double in, float hard); // in how many seconds it is heard; more than 0 the bass, less than 0 what lies above it, up to 1
 
 private:
     QLocalSocket line_;
     QByteArray half_;  // of a line
     qsizetype seen_ = 0; // of it, without an end
     bool told_ = false; // all of it, once
+    Drop drop_;
     QString why_;
     int turn_ = 0; // changes with every line
 
@@ -333,5 +365,7 @@ private:
     bool take(const QByteArray &);
     void say(const QString &what, QJsonObject with);
     void say(const QString &what);
+    void change(const QString &what, const QJsonObject &with);
+    int changes_ = 0;
     void end(const QString &why);
 };

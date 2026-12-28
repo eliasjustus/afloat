@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"log/slog"
 	"math/rand/v2"
 	"os"
 	"os/exec"
@@ -198,7 +197,7 @@ func pretend(t *testing.T, script string) Browser {
 	jar(t, at+"/one", [][3]string{{host, "oauth_token", sealed(host, "access")}})
 	os.Mkdir(at+"/groups", 0o700)
 	os.Mkdir(at+"/run", 0o700)
-	return Browser{Folder: at + "/run", Groups: at + "/groups", Log: slog.New(slog.DiscardHandler), program: program, every: 20 * time.Millisecond}
+	return Browser{Folder: at + "/run", Groups: at + "/groups", program: program, every: 20 * time.Millisecond}
 }
 
 var there = At{"https://soundcloud.com/signin", "soundcloud.com", []string{"oauth_token", "oauth_refresh_token"}}

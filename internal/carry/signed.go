@@ -204,14 +204,11 @@ func open(raw []byte, kind asn1.ObjectIdentifier, use x509.ExtKeyUsage) (*signed
 }
 
 // Signer looks whether file is packed with nothing but a signature for
-// Windows put to it, which holds, is for this very file and was dated while
-// its certificate held. It gives who signed. Whether Windows trusts them, and
-// who dated it, is Windows' to say, and with it whether the certificates are
-// as their issuers signed them.
+// Windows put to it, and that holds (Signed). It gives who signed.
 func Signer(packed, file []byte) (*x509.Certificate, error) {
 	at, ok := signature(bytes.NewReader(file), int64(len(file)))
 	if !ok {
-		return nil, errors.New("it isn't signed")
+		return nil, errUnsigned
 	}
 	bare := slices.Clone(file[:at.table])
 	was, _ := signature(bytes.NewReader(packed), int64(len(packed)))
@@ -223,6 +220,33 @@ func Signer(packed, file []byte) (*x509.Certificate, error) {
 	if !bytes.Equal(bare[:len(packed)], packed) {
 		return nil, errors.New("it isn't the file that was packed")
 	}
+	return Signed(file)
+}
+
+var errUnsigned = errors.New("it isn't signed")
+
+// Program tells whether b is a program or a library for Windows, whatever it
+// is called: what Windows wants to see signed.
+func Program(b []byte) bool { return bytes.HasPrefix(b, []byte("MZ")) }
+
+// Unsigned tells whether the program b has no signature at all, not even a
+// broken one.
+func Unsigned(b []byte) bool {
+	at, ok := signature(bytes.NewReader(b), int64(len(b)))
+	return !ok && at.entry != 0 && at.entry+8 <= int64(len(b)) && len(bytes.Trim(b[at.entry:at.entry+8], "\x00")) == 0
+}
+
+// Signed looks whether the program in file has one signature for Windows,
+// which holds, is for this very file and was dated while its certificate held.
+// It gives who signed. Whether Windows trusts them, and who dated it, is
+// Windows' to say, and with it whether the certificates are as their issuers
+// signed them.
+func Signed(file []byte) (*x509.Certificate, error) {
+	at, ok := signature(bytes.NewReader(file), int64(len(file)))
+	if !ok {
+		return nil, errUnsigned
+	}
+	bare := file[:at.table]
 
 	// One signature, and nothing behind it.
 	table := file[at.table:]

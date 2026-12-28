@@ -3,12 +3,14 @@ package player
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"afloat/files"
 	"afloat/internal/paths"
@@ -25,7 +27,6 @@ type music struct {
 	numbers  map[string]bool        // of files' songs at SoundCloud that were asked about
 	note     string                 // why its list isn't what is there now, or ""
 	mayEmpty bool                   // the folder was just chosen: its list may be empty then
-	chosen   int                    // how often it was
 	changed  nudge                  // it was, or should be looked at again
 	unread   nudge                  // there are files to read
 }
@@ -58,7 +59,13 @@ func (m *music) keep(ctx context.Context) {
 			case <-looked:
 				looked, slow, next = nil, nil, time.After(musicEvery)
 			case <-slow:
-				m.on(func() (string, error) { m.note = "It is still being read."; m.Changed(); return "", nil })
+				m.on(func() (string, error) {
+					if len(m.changed) == 0 { // no new folder waiting for this loop
+						m.note = "It is still being read."
+						m.Changed()
+					}
+					return "", nil
+				})
 			case <-next:
 				wait = false
 			case <-m.changed: // another one was chosen
@@ -72,9 +79,10 @@ func (m *music) keep(ctx context.Context) {
 func (m *music) look(ctx context.Context) {
 	var known map[string]string
 	var folder string
-	var anew int
+	var anew uint64
+	var were []library.Place
 	m.on(func() (string, error) {
-		folder, anew = m.folder(), m.chosen
+		folder, anew, were = m.folder(), m.folders.chosen, m.Library.At(library.File)
 		known = m.Library.Stamps()
 		for k, stamp := range m.mute {
 			known[k.ID()] = stamp
@@ -89,13 +97,31 @@ func (m *music) look(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
+	some := &files.Some{}
+	if errors.As(err, &some) {
+		err = nil
+	}
+	went := moved(were, places)
 	if err != nil && !errors.Is(err, files.ErrNone) {
 		m.log.Info("the music folder was not read", "err", err)
 	}
 	stays := false
 	m.on(func() (string, error) {
-		if stays = anew != m.chosen; stays {
+		if stays = anew != m.folders.chosen; stays {
 			return "", nil
+		}
+		for from, to := range went {
+			if !m.Library.Move(from, to) {
+				continue
+			}
+			if err := m.from.Shelf.Move(string(from), string(to)); err != nil {
+				m.log.Error("a song's own words didn't come along", "err", err)
+			}
+			if m.at == from {
+				m.at = to
+			}
+			m.unsaved.queue = m.Queue.Move(from, to) || m.unsaved.queue
+			m.Changed()
 		}
 		// A drive that isn't there, or whose folder is empty without it, takes nothing away.
 		l, there := m.Library.List(musicList)
@@ -117,6 +143,12 @@ func (m *music) look(ctx context.Context) {
 			m.note, stays = noteOnMusic(files.ErrNone), true
 		case none && folder != "":
 			m.note = "There are no songs in it."
+		default:
+			if places, stays = m.stayed(l.Songs, places, some.Away); stays {
+				m.note, stays = "A part of the folder isn't there, or can't be opened. Its songs stay in the list.", false
+			} else if some.Of > 0 {
+				m.note = fmt.Sprintf("Only the newest %d of its %d songs are in the list.", files.Most, some.Of)
+			}
 		}
 		m.mayEmpty = m.mayEmpty && stays
 		if m.note != before {
@@ -129,6 +161,9 @@ func (m *music) look(ctx context.Context) {
 	}
 	var ask []string
 	m.on(func() (string, error) {
+		if anew != m.folders.chosen {
+			return "", nil
+		}
 		places = slices.DeleteFunc(places, func(p library.Place) bool { return p.Stamp != "" && m.mute[p.Key] == p.Stamp })
 		m.songs = append([]library.Key{}, m.Library.Put(places...)...) // none is an answer too
 		for _, k := range m.songs {
@@ -154,6 +189,9 @@ func (m *music) look(ctx context.Context) {
 		return
 	}
 	m.on(func() (string, error) {
+		if anew != m.folders.chosen {
+			return "", nil
+		}
 		if m.numbers == nil {
 			m.numbers = map[string]bool{}
 		}
@@ -167,6 +205,70 @@ func (m *music) look(ctx context.Context) {
 		m.Changed()
 		return "", nil
 	})
+}
+
+// moved are the files that lie at another path than they did, by the one they
+// had: a folder was given another name, say. Size and time tell that it is
+// the same file, where only one was and only one is like that.
+func moved(were, are []library.Place) map[library.Key]library.Key {
+	like := func(p library.Place) string { // without the time of the change itself
+		f := strings.Fields(p.Stamp)
+		return strings.Join(f[:min(2, len(f))], " ")
+	}
+	known, came := map[library.Key]bool{}, map[string][]library.Place{}
+	for _, p := range were {
+		known[p.Key] = true
+	}
+	for _, p := range are {
+		if !known[p.Key] && p.Stamp != "" {
+			came[like(p)] = append(came[like(p)], p)
+		}
+	}
+	gone := map[string][]library.Place{}
+	for _, p := range were {
+		if p.Stamp == "" || len(came[like(p)]) != 1 {
+			continue
+		}
+		if _, err := os.Stat(p.Key.ID()); errors.Is(err, os.ErrNotExist) {
+			gone[like(p)] = append(gone[like(p)], p)
+		}
+	}
+	went := map[library.Key]library.Key{}
+	for its, p := range gone {
+		if is := came[its][0]; len(p) == 1 && (is.Length == 0 || p[0].Length == 0 || is.Length == p[0].Length) {
+			went[p[0].Key] = is.Key
+		}
+	}
+	return went
+}
+
+// stayed is places with those of the songs before that lie where nothing can be
+// looked into now, each behind the one it stood behind.
+func (m *music) stayed(before []library.Key, places []library.Place, away []string) (all []library.Place, some bool) {
+	if len(away) == 0 {
+		return places, false
+	}
+	is := map[library.Key]bool{}
+	for _, p := range places {
+		is[p.Key] = true
+	}
+	behind := map[library.Key][]library.Place{}
+	var last library.Key
+	for _, k := range before {
+		if is[k] {
+			last = k
+		} else if slices.ContainsFunc(away, func(a string) bool {
+			return k.ID() == a || strings.HasPrefix(k.ID(), a+string(filepath.Separator))
+		}) {
+			p := m.Library.Place(k)
+			behind[last], some = append(behind[last], p), true
+		}
+	}
+	all = append(all, behind[""]...)
+	for _, p := range places {
+		all = append(append(all, p), behind[p.Key]...)
+	}
+	return all, some
 }
 
 // numbersOf is the source whose numbers names of files hold.
@@ -207,7 +309,7 @@ func (m *music) lay() bool {
 	var songs []library.Key
 	for _, k := range m.songs {
 		p := m.Library.Place(k)
-		if _, mute := m.mute[k]; !(mute && !p.Unread) && lasts(p) {
+		if !m.silent(p) && lasts(p) {
 			m.meet(k)
 			songs = append(songs, k)
 		}
@@ -226,6 +328,9 @@ func (m *music) lay() bool {
 
 // folder is where the listener's music is, "" for nowhere.
 func (m *music) folder() string {
+	if k := library.Key(m.set.Folder); k.Source() == library.File {
+		return k.ID()
+	}
 	if m.set.Folder != "" {
 		return m.set.Folder
 	}
@@ -253,6 +358,10 @@ var opens = func(path string) error {
 
 // choose has another folder be the music folder; "" is the desktop's.
 func (m *music) choose(ctx context.Context, path string) (string, error) {
+	return m.chooseFolder(ctx, path, m.folders.asked.Add(1))
+}
+
+func (m *music) chooseFolder(ctx context.Context, path string, n uint64) (string, error) {
 	if path != "" {
 		path = filepath.Clean(path)
 		if !filepath.IsAbs(path) {
@@ -272,12 +381,17 @@ func (m *music) choose(ctx context.Context, path string) (string, error) {
 		}
 	}
 	return m.on(func() (string, error) {
+		if ctx.Err() != nil || n < m.folders.chosen {
+			return "", context.Canceled
+		}
 		if m.from.Files.Music == nil {
 			return "", problem("There is no music folder here.")
 		}
-		m.set.Folder = path
+		if m.set.Folder = path; !utf8.ValidString(path) { // which can't be written down as it is
+			m.set.Folder = string(library.KeyOf(library.File, path))
+		}
 		m.Control.keep()
-		m.chosen++
+		m.folders.chosen = n
 		m.note, m.mayEmpty = "It is being read.", true
 		m.changed.now()
 		m.Changed()
@@ -306,10 +420,12 @@ func noteOnMusic(err error) string {
 
 // windowFolder takes the music folder that a window names, or has the listener
 // choose one.
-func (m *music) windowFolder(ctx context.Context, w *window, path string) {
+func (m *music) windowFolder(ctx context.Context, w *window, a ask, n uint64) {
 	note, err := "", error(nil)
-	path = paths.Whole(path)
-	if path == "" {
+	path := paths.Whole(a.Text)
+	if a.Do == "usualfolder" {
+		path = ""
+	} else if path == "" {
 		if m.from.Folder == nil {
 			err = errors.New("nothing to choose with")
 		} else {
@@ -324,11 +440,16 @@ func (m *music) windowFolder(ctx context.Context, w *window, path string) {
 		}
 	}
 	if note == "" {
-		if note, err = m.choose(ctx, path); err != nil {
+		if note, err = m.chooseFolder(ctx, path, n); err != nil {
 			note = err.Error()
 		}
 	}
-	m.on(func() (string, error) { w.say(message{Said: note}); return "", nil })
+	m.on(func() (string, error) {
+		if ctx.Err() == nil && n >= m.folders.chosen {
+			w.say(message{Said: note})
+		}
+		return "", nil
+	})
 }
 
 // keepFiles reads the files that were found but not read yet, those that play
@@ -336,6 +457,7 @@ func (m *music) windowFolder(ctx context.Context, w *window, path string) {
 // be reached now is tried again after the next start.
 func (m *music) keepFiles(ctx context.Context) {
 	away := map[library.Key]bool{}
+	readers := make(chan struct{}, filesAtOnce+filesStuck)
 	m.unread.now()
 	for {
 		select {
@@ -352,15 +474,11 @@ func (m *music) keepFiles(ctx context.Context) {
 			}
 			read := make([]library.Place, len(keys))
 			next := make(chan int)
-			var readers sync.WaitGroup
+			var all sync.WaitGroup
 			for range min(filesAtOnce, len(keys)) {
-				readers.Go(func() {
+				all.Go(func() {
 					for i := range next {
-						if got, err := m.from.Files.Read(ctx, keys[i].ID(), nil); len(got) > 0 {
-							read[i] = got[0]
-						} else if _, there := os.Stat(keys[i].ID()); !errors.Is(err, files.ErrNone) || there != nil {
-							read[i].Unread = true
-						}
+						read[i] = m.readFile(ctx, readers, keys[i])
 					}
 				})
 			}
@@ -369,7 +487,7 @@ func (m *music) keepFiles(ctx context.Context) {
 				next <- n
 			}
 			close(next)
-			readers.Wait()
+			all.Wait()
 			if ctx.Err() != nil {
 				return
 			}
@@ -380,8 +498,48 @@ func (m *music) keepFiles(ctx context.Context) {
 
 const (
 	filesAtOnce = 4
-	filesInARow = 64 // read before they are shown
+	filesInARow = 64               // read before they are shown
+	filesStuck  = 32               // on drives that don't answer, till nothing more is read
+	fileAnswers = 30 * time.Second // longer than a slow one is read
 )
+
+// readFile reads a file; nothing if it holds no sound. A drive that doesn't
+// answer holds up neither the other files nor the end: whoever asked it is
+// left behind, still among the readers.
+func (m *music) readFile(ctx context.Context, readers chan struct{}, k library.Key) library.Place {
+	select {
+	case readers <- struct{}{}:
+	default:
+		return library.Place{Unread: true}
+	}
+	p, ok := soon(ctx, fileAnswers, func() (p library.Place) {
+		defer func() { <-readers }()
+		if got, err := m.from.Files.Read(ctx, k.ID(), nil); len(got) > 0 {
+			p = got[0]
+		} else if _, there := os.Stat(k.ID()); !errors.Is(err, files.ErrNone) || there != nil {
+			p.Unread = true
+		}
+		return p
+	})
+	p.Unread = p.Unread || !ok
+	return p
+}
+
+// soon is what f gives, if it does before ctx ends and within so long. f may
+// be reading from a drive that never answers, which nothing can end.
+func soon[T any](ctx context.Context, within time.Duration, f func() T) (what T, ok bool) {
+	is := make(chan T, 1)
+	go func() { is <- f() }()
+	late := time.NewTimer(within)
+	defer late.Stop()
+	select {
+	case what = <-is:
+		return what, true
+	case <-ctx.Done():
+	case <-late.C:
+	}
+	return what, false
+}
 
 // nextUnread are files to read now.
 func (m *music) nextUnread(away map[library.Key]bool) []library.Key {
@@ -445,5 +603,6 @@ func (m *music) haveRead(keys []library.Key, read []library.Place, away map[libr
 	}
 	m.unsaved.queue = m.unsaved.queue || gone
 	m.lay()
-	m.Changed()
+	m.Player.changed()
+	m.saveWithin(keepRead)
 }

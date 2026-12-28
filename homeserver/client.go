@@ -7,6 +7,7 @@
 package homeserver
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/md5"
@@ -34,6 +35,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"afloat/internal/alive"
 	"afloat/library"
 	"afloat/source"
 	"afloat/state"
@@ -60,6 +62,7 @@ var (
 	errAddress     = source.Fail(source.Unclear, "That isn't the address of a server. It looks like nas.local:4533 or https://music.example.org.")
 	errNotHome     = source.Fail(source.Unclear, "Without encryption (https) Afloat only connects to a server in your home network.")
 	errCertificate = source.Fail(source.Unclear, "The server's certificate isn't trusted by this computer.")
+	errGuard       = source.Fail(source.Passing, "The server can't be reached: something before it turns Afloat away.")
 	errSignIn      = source.Fail(source.SignIn, "The name or the password is wrong.")
 	errWay         = source.Fail(source.SignIn, "This server wants the password itself, which Afloat doesn't send.")
 	errOld         = source.Fail(source.Unclear, "This server is too old for Afloat.")
@@ -69,6 +72,7 @@ var (
 	errBusy        = source.Fail(source.Limited, "The server asks us to wait. Try again later.")
 	errVague       = source.Fail(source.Odd, "The server's answer isn't understood.") // it refuses, and doesn't say why
 	errOdd         = source.Fail(source.Odd, "The server's answer isn't understood.")
+	errLong        = source.Fail(source.Odd, "The server's answer is too long.")
 	errChanged     = source.Fail(source.SignIn, "Another server answers there now. Connect it again.")
 	errRedirect    = source.Fail(source.Unclear, "The server sends Afloat to another address. Use that one instead.")
 )
@@ -99,6 +103,7 @@ type Client struct {
 	mu      sync.Mutex
 	now     *record // nil: none. Never changed, only replaced
 	kept    bool    // none, and the file is a newer Afloat's
+	unsaved bool    // a refusal could not be recorded
 	open    context.Context
 	end     context.CancelFunc // all that is asked of now
 	until   time.Time          // it asked for quiet
@@ -117,15 +122,16 @@ func Open(file string, log *slog.Logger) (*Client, error) {
 	if errors.Is(err, fs.ErrNotExist) {
 		return c, nil
 	}
-	if err == nil && state.Newer(raw, 1) {
+	if err != nil {
+		return c, errors.New("the home server's file couldn't be read")
+	}
+	if state.Newer(raw, 1) {
 		c.kept = true
 		return c, errors.New("it was connected by a newer Afloat, and that is kept for it")
 	}
 	var r record
-	if err == nil {
-		if err = json.Unmarshal(raw, &r); err == nil && !r.whole() {
-			err = errors.New("it holds no server")
-		}
+	if err = json.Unmarshal(raw, &r); err == nil && !r.whole() {
+		err = errors.New("it holds no server")
 	}
 	if err != nil {
 		os.Remove(file)
@@ -144,10 +150,10 @@ func number(s string) bool {
 	return len(s) == 12 && strings.Trim(s, "0123456789abcdef") == ""
 }
 
-// set makes r the server. c.mu isn't held.
+// set changes the live server with c.mu held, or before Open returns.
+// Publish the change in the same critical section as its file.
 func (c *Client) set(r *record) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.sure, c.unsaved = nil, false
 	if c.end != nil {
 		c.end()
 		c.direct.CloseIdleConnections()
@@ -171,6 +177,9 @@ func (c *Client) State() (address, user, trouble string) {
 		trouble = errChanged.Error()
 	} else if c.now.Refused {
 		trouble = "The server doesn't take the name and password any more. Connect it again."
+	}
+	if c.unsaved {
+		trouble += " Afloat couldn't save this and may retry after restart. Disconnect before closing."
 	}
 	return c.now.Address, c.now.User, trouble
 }
@@ -218,7 +227,7 @@ var shared = netip.MustParsePrefix("100.64.0.0/10")
 // where it leads: a name can lead elsewhere the next time.
 func (c *Client) client(plain bool) *http.Client {
 	dial := &net.Dialer{Timeout: limit}
-	t := &http.Transport{Proxy: http.ProxyFromEnvironment, DialContext: dial.DialContext, ForceAttemptHTTP2: true, TLSClientConfig: &tls.Config{RootCAs: c.roots},
+	t := &http.Transport{Proxy: http.ProxyFromEnvironment, DialContext: dial.DialContext, ForceAttemptHTTP2: true, HTTP2: alive.HTTP2, TLSClientConfig: &tls.Config{RootCAs: c.roots},
 		TLSHandshakeTimeout: limit, ResponseHeaderTimeout: limit, IdleConnTimeout: 90 * time.Second, MaxIdleConnsPerHost: 4, MaxConnsPerHost: 8, MaxResponseHeaderBytes: 64 << 10}
 	if plain {
 		t.Proxy = nil
@@ -288,6 +297,9 @@ func request(ctx context.Context, direct *http.Client, r *record, endpoint strin
 		err = errRange
 	case s == http.StatusUnauthorized || s == http.StatusForbidden:
 		err = errSignIn
+		if raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10)); !bytes.Contains(raw, []byte("subsonic-response")) {
+			err = errGuard // that isn't the server's own word: a proxy's, or somebody's who has its address in this network
+		}
 	default:
 		err = errNoServer
 	}
@@ -366,6 +378,9 @@ func ask(asker context.Context, direct *http.Client, r *record, endpoint string,
 		Is json.RawMessage `json:"subsonic-response"`
 	}
 	var a answer
+	if len(raw) > answerLimit && bytes.Contains(raw[:64<<10], []byte("subsonic-response")) {
+		return errLong
+	}
 	if len(raw) > answerLimit || json.Unmarshal(raw, &said) != nil || said.Is == nil || json.Unmarshal(said.Is, &a) != nil {
 		return errNoServer
 	}
@@ -401,6 +416,10 @@ func (c *Client) Connect(ctx context.Context, address, user, password string, pl
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
 	c.mu.Lock()
+	if ctx.Err() != nil {
+		c.mu.Unlock()
+		return ctx.Err()
+	}
 	if c.pending != nil {
 		c.pending()
 	}
@@ -469,13 +488,11 @@ func (c *Client) Connect(ctx context.Context, address, user, password string, pl
 		c.mu.Unlock()
 		return ctx.Err()
 	}
-	err = c.write(c.file, raw)
-	c.mu.Unlock()
-	if err != nil {
+	if !c.saved(raw) {
+		c.mu.Unlock()
 		return errors.New("The server couldn't be saved on this computer.")
 	}
 	c.set(&r)
-	c.mu.Lock()
 	c.sure = c.now // its songs were just looked at
 	c.mu.Unlock()
 	c.changed()
@@ -513,7 +530,7 @@ const looks = 8
 // many are other songs now, and how many are gone. It ends early once enough
 // fit and none speaks against it. Not every server says of a song that is gone
 // that this is why it refuses: that counts where others do fit.
-func look(ctx context.Context, direct httpDoer, r *record, n string, known []library.Place, enough int) (fit, other, gone int, err error) {
+func look(ctx context.Context, direct *http.Client, r *record, n string, known []library.Place, enough int) (fit, other, gone int, err error) {
 	var vague error
 	for i := range min(looks, len(known)) {
 		p := known[i*len(known)/min(looks, len(known))]
@@ -556,7 +573,7 @@ func numbered(known []library.Place) map[string][]library.Place {
 // makes a new one. No server says a lasting number of itself, so it is asked
 // for some of the songs. Some may have changed or be gone since: what the
 // listener liked of all the others would be lost with the number.
-func (c *Client) same(ctx context.Context, direct httpDoer, r *record, known []library.Place) (string, error) {
+func (c *Client) same(ctx context.Context, direct *http.Client, r *record, known []library.Place) (string, error) {
 	all := numbered(known)
 	numbers := slices.SortedFunc(maps.Keys(all), func(a, b string) int { return cmp.Or(cmp.Compare(len(all[b]), len(all[a])), cmp.Compare(a, b)) })
 	for _, n := range numbers[:min(5, len(numbers))] {
@@ -577,7 +594,7 @@ func (c *Client) same(ctx context.Context, direct httpDoer, r *record, known []l
 // first question after a start or after it was away: another one, or the same
 // one set up anew, can have other songs under the same numbers. One song that
 // is there is enough, and one or two that are gone say nothing by themselves.
-func (c *Client) still(ctx context.Context, direct httpDoer, r *record) error {
+func (c *Client) still(ctx context.Context, direct *http.Client, r *record) error {
 	sure := func(now bool) bool {
 		c.mu.Lock()
 		defer c.mu.Unlock()
@@ -620,34 +637,39 @@ func (c *Client) CallOff() {
 
 // Leave forgets the server and what opens it.
 func (c *Client) Leave() error {
-	c.CallOff()
 	c.mu.Lock()
-	err := c.erase()
-	c.mu.Unlock()
-	if err != nil {
+	if c.pending != nil {
+		c.pending()
+	}
+	if err := c.erase(); err != nil {
+		c.mu.Unlock()
 		return errors.New("What opens the server couldn't be deleted from this computer.")
 	}
 	c.set(nil)
+	c.mu.Unlock()
 	c.changed()
 	return nil
 }
 
-// erase takes the file away, and what a write that was broken off left of it.
-func (c *Client) erase() (err error) {
+// Remove interrupted writes first. If one cannot be removed, the active
+// connection and its saved record still agree and Leave can be retried.
+func (c *Client) erase() error {
 	dir, name := filepath.Split(c.file)
-	all, _ := os.ReadDir(filepath.Clean(dir))
-	files := []string{c.file}
+	all, err := os.ReadDir(filepath.Clean(dir))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
 	for _, e := range all {
 		if strings.HasPrefix(e.Name(), "."+name+".") && strings.HasSuffix(e.Name(), ".tmp") {
-			files = append(files, filepath.Join(dir, e.Name()))
+			if err := os.Remove(filepath.Join(dir, e.Name())); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return err
+			}
 		}
 	}
-	for _, f := range files {
-		if e := os.Remove(f); e != nil && !errors.Is(e, fs.ErrNotExist) {
-			err = e
-		}
+	if err := os.Remove(c.file); !errors.Is(err, fs.ErrNotExist) {
+		return err
 	}
-	return err
+	return nil
 }
 
 func (c *Client) changed() {
@@ -691,6 +713,65 @@ func (c *Client) server(ctx context.Context) (*record, *http.Client, context.Con
 	return c.now, c.direct, its, func() { stop(); end() }, nil
 }
 
+// A directory sync can fail after WriteAtomic has installed the file.
+// Keep the live connection with the record a restart would read.
+func (c *Client) saved(raw []byte) bool {
+	if c.write(c.file, raw) == nil {
+		return true
+	}
+	read, err := os.ReadFile(c.file)
+	if err != nil || !bytes.Equal(read, raw) {
+		return false
+	}
+	c.log.Warn("home server saved but folder sync failed")
+	return true
+}
+
+// On a full disk, forget the rejected sign-in rather than retry it at start.
+// In a read-only directory the original file itself can still be writable.
+// Only update that same, verified record. A partial write must not reopen it.
+func (c *Client) refuse(old, refused *record) bool {
+	raw, err := json.Marshal(refused)
+	if err != nil {
+		return false
+	}
+	if c.saved(raw) {
+		return true
+	}
+	if err := os.Remove(c.file); err == nil || errors.Is(err, fs.ErrNotExist) {
+		return true
+	}
+	info, err := os.Lstat(c.file)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	f, err := os.OpenFile(c.file, os.O_RDWR, 0)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	at, err := f.Stat()
+	if err != nil || !os.SameFile(info, at) {
+		return false
+	}
+	before, _ := json.Marshal(old)
+	have := make([]byte, len(before))
+	if at.Size() != int64(len(before)) {
+		return false
+	}
+	if _, err := f.ReadAt(have, 0); err != nil || !bytes.Equal(have, before) {
+		return false
+	}
+	// The refusal adds fields after the old ones. As soon as the last
+	// brace changes even a partial write can no longer be used to sign in.
+	atEnd := len(before) - 1
+	if !bytes.HasPrefix(raw, before[:atEnd]) {
+		return false
+	}
+	_, err = f.WriteAt(raw[atEnd:], int64(atEnd))
+	return err == nil && f.Sync() == nil
+}
+
 // learned looks at what became of a question. A sign-in that was refused isn't
 // shown again by itself: some servers shut everybody out after a few.
 func (c *Client) learned(r *record, endpoint string, err error) error {
@@ -702,7 +783,7 @@ func (c *Client) learned(r *record, endpoint string, err error) error {
 			c.until = time.Now().Add(quiet)
 		}
 		c.mu.Unlock()
-	case errors.Is(err, errAway): // whoever is there next may be another one
+	case errors.Is(err, errAway), errors.Is(err, errGuard): // whoever is there next may be another one
 		c.mu.Lock()
 		if c.sure == r {
 			c.sure = nil
@@ -717,8 +798,9 @@ func (c *Client) learned(r *record, endpoint string, err error) error {
 		refused := *r
 		refused.Refused, refused.Other = true, errors.Is(err, errChanged)
 		c.now = &refused
-		if raw, e := json.Marshal(refused); e == nil {
-			c.write(c.file, raw)
+		c.unsaved = !c.refuse(r, &refused)
+		if c.unsaved {
+			c.log.Warn("the home server refusal could not be saved")
 		}
 		c.mu.Unlock()
 		c.changed()
@@ -726,12 +808,15 @@ func (c *Client) learned(r *record, endpoint string, err error) error {
 	return err
 }
 
-func (c *Client) ask(ctx context.Context, endpoint string, with url.Values, out any) (*record, error) {
+func (c *Client) ask(ctx context.Context, expected *record, endpoint string, with url.Values, out any) (*record, error) {
 	r, direct, its, end, err := c.server(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer end()
+	if expected != nil && expected != r {
+		return nil, errNone
+	}
 	if err = c.still(its, direct, r); err == nil {
 		err = ask(its, direct, r, endpoint, with, out)
 	}

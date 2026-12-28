@@ -233,20 +233,26 @@ func TestNoneAddedIsSaidOfASearch(t *testing.T) {
 	})
 }
 
+func signedSource(d *desk) (*standin, *counter) {
+	d.t.Helper()
+	o := signs(d)
+	n := d.empties()
+	n.slot.Put(&n.is)
+	synctest.Wait()
+	d.w.parts = []library.Part{{Name: "likes"}, {Name: "playlists"}}
+	o.left <- struct{}{}
+	if _, err := o.here(); err != nil {
+		d.t.Fatal(err)
+	}
+	d.rest(time.Second)
+	return o, n
+}
+
 // A SoundCloud whose program is damaged can't say who is signed in. What came
 // with that goes all the same when it is taken off.
 func TestDamagedSourceGoesWithWhatItShowed(t *testing.T) {
 	at(t, func(d *desk) {
-		o := signs(d)
-		n := d.empties()
-		n.slot.Put(&n.is)
-		synctest.Wait()
-		d.w.parts = []library.Part{{Name: "likes"}, {Name: "playlists"}}
-		o.left <- struct{}{}
-		if _, err := o.here(); err != nil {
-			t.Fatal(err)
-		}
-		d.rest(time.Second)
+		_, n := signedSource(d)
 		if len(d.Library.Parts()) == 0 {
 			t.Fatal("nothing was read")
 		}
@@ -263,16 +269,7 @@ func TestDamagedSourceGoesWithWhatItShowed(t *testing.T) {
 // signed out, with what came with that.
 func TestSignOutWithoutTheSource(t *testing.T) {
 	at(t, func(d *desk) {
-		o := signs(d)
-		n := d.empties()
-		n.slot.Put(&n.is)
-		synctest.Wait()
-		d.w.parts = []library.Part{{Name: "likes"}, {Name: "playlists"}}
-		o.left <- struct{}{}
-		if _, err := o.here(); err != nil {
-			t.Fatal(err)
-		}
-		d.rest(time.Second)
+		_, n := signedSource(d)
 		n.slot.Put(nil)
 		n.left, n.fails = true, errors.New("the file with the sign-in can't be erased")
 		d.want("^no: You aren't signed out: the file with the sign-in can't be erased.$", "signout")
@@ -289,16 +286,7 @@ func TestSignOutWithoutTheSource(t *testing.T) {
 // start. So nobody is signed out and nothing goes, and that is said.
 func TestSignOutThatCannotBeSaved(t *testing.T) {
 	at(t, func(d *desk) {
-		o := signs(d)
-		n := d.empties()
-		n.slot.Put(&n.is)
-		synctest.Wait()
-		d.w.parts = []library.Part{{Name: "likes"}, {Name: "playlists"}}
-		o.left <- struct{}{}
-		if _, err := o.here(); err != nil {
-			t.Fatal(err)
-		}
-		d.rest(time.Second)
+		o, n := signedSource(d)
 		full := errors.New("no space left on device")
 		d.Saved = func() error { return full }
 		for what, want := range map[string]string{"signout": "You aren't signed out", "profile off": "You aren't signed out", "sources remove soundcloud": "SoundCloud isn't gone"} {
@@ -327,16 +315,7 @@ func TestSignOutThatCannotBeSaved(t *testing.T) {
 func TestSourceGoesFromTheCopiesToo(t *testing.T) {
 	for way, what := range map[string]string{"whole": "sources remove soundcloud", "damaged": "sources remove soundcloud", "gone": "signout"} {
 		at(t, func(d *desk) {
-			o := signs(d)
-			n := d.empties()
-			n.slot.Put(&n.is)
-			synctest.Wait()
-			d.w.parts = []library.Part{{Name: "likes"}, {Name: "playlists"}}
-			o.left <- struct{}{}
-			if _, err := o.here(); err != nil {
-				t.Fatal(err)
-			}
-			d.rest(time.Second)
+			o, n := signedSource(d)
 			places, keys := some(1)
 			copy := library.New()
 			copy.Mirror(library.SoundCloud, 7, []library.Part{{Name: "likes", SignedIn: true, Likes: []library.Like{{Key: keys[0]}}}}, places)

@@ -49,7 +49,23 @@ func TestRadio(t *testing.T) {
 	if got, err := c.Further(t.Context(), "abcdefghij1"); err != nil || len(got) != 0 {
 		t.Fatalf("behind the last: %+v, %v", got, err)
 	}
-	if got, err := c.Further(t.Context(), "abcdefghij9"); err != nil || len(got) != 0 {
-		t.Fatalf("one that wasn't asked for: %+v, %v", got, err)
+	if got, err := (&Client{HTTP: c.HTTP}).Further(t.Context(), "abcdefghij1"); err != nil || len(got) != 2 {
+		t.Fatalf("one that doesn't know any more where it was: %+v, %v", got, err)
+	}
+}
+
+// YouTube Music pairs a song with its video. They are one song.
+func TestRadioOfPairs(t *testing.T) {
+	song := func(id, title string) string {
+		return `{"playlistPanelVideoRenderer":{"videoId":"` + id + `","title":{"runs":[{"text":"` + title + `"}]},"longBylineText":{"runs":[{"text":"One"}]},"lengthText":{"runs":[{"text":"3:00"}]}}}`
+	}
+	c := &Client{HTTP: &http.Client{Transport: answers(func(*http.Request, string) string {
+		return `{"contents":[{"playlistPanelRenderer":{"contents":["odd",` + song("abcdefghij1", "First") + `,{"playlistPanelVideoWrapperRenderer":{"primaryRenderer":` + song("abcdefghij2", "Second") +
+			`,"counterpart":[{"counterpartRenderer":` + song("abcdefghij3", "Second (Official Video)") + `}]}}]}}]}`
+	})}}
+	for range 20 { // in whatever order the parts of an answer are looked through
+		if got, err := c.Radio(t.Context(), "abcdefghij1"); err != nil || len(got) != 2 || got[1].Key != "youtube:abcdefghij2" {
+			t.Fatalf("%+v, %v", got, err)
+		}
 	}
 }

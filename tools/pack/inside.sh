@@ -46,18 +46,13 @@ cp tools/install/afloat.svg "$in/afloat.svg"
 
 # The window's lettering, in the weights it uses (window/things/ink.cpp); other scripts come from the computer.
 mkdir "$to/fonts"
-for font in Serif/IBMPlexSerif-Regular Serif/IBMPlexSerif-Medium Serif/IBMPlexSerif-SemiBold Serif/IBMPlexSerif-Italic Sans/IBMPlexSans-Regular; do
-	unzip -qjo /get/plex-6.1.1.zip "TrueType/IBM-Plex-$font.ttf" -d "$to/fonts"
-done
-for font in Regular Medium SemiBold; do
-	cp "/usr/share/fonts/opentype/inter/Inter-$font.otf" "$to/fonts/"
-	echo "/usr/share/fonts/opentype/inter/Inter-$font.otf" >>/tmp/taken
-done
+. ./tools/pack/common.sh
+copy_fonts /get /usr/share/fonts/opentype/inter "$to/fonts" /tmp/taken
 
 # Qt's parts for X11 and Wayland and for covers, which are JPEG, and what they need.
 from=$(qmake6 -query QT_INSTALL_PLUGINS)
 for part in platforms/libqxcb.so platforms/libqwayland-generic.so platforms/libqwayland-egl.so xcbglintegrations wayland-shell-integration \
-	wayland-graphics-integration-client wayland-decoration-client platforminputcontexts imageformats/libqjpeg.so; do
+	wayland-graphics-integration-client wayland-decoration-client platforminputcontexts imageformats/libqjpeg.so imageformats/libqico.so; do
 	[ -e "$from/$part" ] || { echo "Qt has no $part" >&2; exit 1; }
 	mkdir -p "$to/plugins/$(dirname "$part")"
 	cp -rL "$from/$part" "$to/plugins/$(dirname "$part")/"
@@ -76,6 +71,7 @@ while read -r name path; do
 done </tmp/needed
 find "$from" -name '*.so' >>/tmp/taken
 strip --strip-unneeded "$to"/lib/*
+sh tools/pack/icu.sh "$to"/lib/libicudata.so.*
 for f in "$to"/lib/*; do patchelf --set-rpath '$ORIGIN' "$f"; done
 find "$to/plugins" -name '*.so' | while read -r f; do patchelf --set-rpath "\$ORIGIN/$(realpath --relative-to="$(dirname "$f")" "$to/lib")" "$f"; done
 patchelf --set-rpath '$ORIGIN/lib' "$to/afloat-window"
@@ -103,15 +99,22 @@ done </tmp/packages | sort -u >/tmp/sources
 	echo
 	echo "IBM Plex 6.1.1, https://github.com/IBM/plex/releases/tag/v6.1.1, unchanged."
 	echo
-	echo "From Debian 12, unchanged; the source of each lies at https://snapshot.debian.org/package/ under its name and version:"
+	echo "From Debian 12, unchanged but for ICU's data, of which tools/pack/icu.sh leaves out what Afloat never asks for; the source of each lies at https://snapshot.debian.org/package/ under its name and version:"
 	sed 's/^/  /' /tmp/sources
 	[ -z "$KEY" ] || printf '\nNewer versions come from %s, signed with %s.\n' "$FROM" "$KEY"
 } >"$to/licences/SOURCES"
 
 oldest() { programs | xargs -r objdump -T 2>/dev/null | grep -oE "$1_[0-9.]+" | sort -uV | tail -1; }
 echo "asks for $(oldest GLIBC), $(oldest GLIBCXX); left to the computer: $(programs | while read -r f; do ldd "$f"; done | awk '$2 == "=>" {print $1}' | sort -u | while read -r n; do [ -e "$to/lib/$n" ] || printf '%s ' "$n"; done)"
+# The window draws with the computer's libGLESv2. The libOpenGL beside it is only there for Qt: on an older system it doesn't fit the driver, and the window ended at once.
+needs=$(objdump -p "$to/afloat-window" | awk '$1 == "NEEDED" {print $2}')
+case "$needs" in *libOpenGL*) echo "the window asks for libOpenGL" >&2; exit 1 ;; *libGLESv2*) ;; *) echo "the window doesn't ask for libGLESv2" >&2; exit 1 ;; esac
 [ "$(env -i "$to/afloat" version)" = "Afloat $VERSION" ]
 [ "$(env -i "$to/afloat-window" --version)" = "Afloat $VERSION" ]
 echo "$VERSION" >"$to/whole"
 ln -s "$VERSION" "$in/now"
-tar -C /out --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" -cf - Afloat | gzip -9n >"/out/afloat-$VERSION-x86_64.tar.gz"
+tar -C /out --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" -cf - Afloat >/out/all.tar
+gzip -9nc /out/all.tar >"/out/afloat-$VERSION-x86_64.tar.gz" &
+xz -9ec /out/all.tar >"/out/afloat-$VERSION-x86_64.tar.xz" # a third smaller; the updates of versions up to 0.1 know only the other one
+wait $!
+rm /out/all.tar
